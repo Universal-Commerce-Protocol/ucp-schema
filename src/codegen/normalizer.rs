@@ -437,24 +437,28 @@ pub fn normalize_def_schema(schema: &Value, current_def: &str, parent_name: Opti
     val
 }
 
+pub(crate) fn is_response_only_envelope(schema: &Value) -> bool {
+    let Some(ucp_prop) = schema
+        .get("properties")
+        .and_then(|p| p.get("ucp"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    !ucp_prop.contains_key("ucp_request")
+        && ucp_prop
+            .get("$ref")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.contains("response_") || r.starts_with("#/$defs/Response"))
+}
+
 /// Returns `true` when `schema` contains any `ucp_request` or `ucp_response` annotation
 /// in schema position (ignoring instance data inside `const`, `enum`, `default`, `examples`),
 /// unless `schema` is a response-only capability envelope (`properties.ucp.$ref` points to a
 /// `response_*_schema` without `ucp_request`).
 pub fn has_directional_annotations(schema: &Value) -> bool {
-    if let Some(ucp_prop) = schema
-        .get("properties")
-        .and_then(|p| p.get("ucp"))
-        .and_then(Value::as_object)
-    {
-        if !ucp_prop.contains_key("ucp_request")
-            && ucp_prop
-                .get("$ref")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.contains("response_") || r.starts_with("#/$defs/Response"))
-        {
-            return false;
-        }
+    if is_response_only_envelope(schema) {
+        return false;
     }
     let mut found = false;
     for_each_schema_object(schema, &mut |obj| {
@@ -495,20 +499,41 @@ pub fn slice_directional_schemas(
     raw_schema: &Value,
     base_name: &str,
 ) -> Result<Vec<(String, Value)>, ResolveError> {
-    let mut out = Vec::new();
-    let supports_complete = schema_supports_complete(raw_schema);
+    slice_directional_schemas_with_complete(
+        raw_schema,
+        base_name,
+        schema_supports_complete(raw_schema),
+    )
+}
 
+pub(crate) fn slice_single_request_schema(
+    raw_schema: &Value,
+    base_name: &str,
+    suffix: &str,
+    op: &str,
+) -> Result<(String, Value), ResolveError> {
+    let resolved = resolve(raw_schema, &ResolveOptions::new(Direction::Request, op))?;
+    let slice_name = format!("{base_name}{suffix}");
+    let mut normalized = normalize_def_schema(&resolved, &slice_name, Some(base_name));
+    update_request_slice_metadata(&mut normalized, &slice_name, base_name, op);
+    Ok((slice_name, normalized))
+}
+
+pub(crate) fn slice_directional_schemas_with_complete(
+    raw_schema: &Value,
+    base_name: &str,
+    include_complete: bool,
+) -> Result<Vec<(String, Value)>, ResolveError> {
+    let mut out = Vec::new();
     let mut req_ops = vec![("CreateRequest", "create"), ("UpdateRequest", "update")];
-    if supports_complete {
+    if include_complete {
         req_ops.push(("CompleteRequest", "complete"));
     }
 
     for (suffix, op) in req_ops {
-        let resolved = resolve(raw_schema, &ResolveOptions::new(Direction::Request, op))?;
-        let slice_name = format!("{base_name}{suffix}");
-        let mut normalized = normalize_def_schema(&resolved, &slice_name, Some(base_name));
+        let (slice_name, normalized) =
+            slice_single_request_schema(raw_schema, base_name, suffix, op)?;
         if is_non_empty_request_slice(&normalized) {
-            update_request_slice_metadata(&mut normalized, &slice_name, base_name, op);
             out.push((slice_name, normalized));
         }
     }
@@ -554,13 +579,20 @@ fn is_non_empty_request_slice(val: &Value) -> bool {
         .get("properties")
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty());
-    let has_composition = ["allOf", "oneOf", "anyOf"].iter().any(|k| {
+    let has_composition = ["allOf", "oneOf", "anyOf", "prefixItems"].iter().any(|k| {
         obj.get(*k)
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(is_non_empty_request_slice))
     });
-    let has_ref = obj.get("$ref").is_some_and(Value::is_string);
-    has_props || has_composition || has_ref
+    let has_ref = obj.get("$ref").is_some_and(Value::is_string)
+        || obj
+            .get("then")
+            .and_then(|t| t.get("$ref"))
+            .is_some_and(Value::is_string);
+    let has_nested = ["additionalProperties", "items"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(is_non_empty_request_slice));
+    has_props || has_composition || has_ref || has_nested
 }
 
 pub(crate) fn update_request_slice_metadata(
@@ -2421,15 +2453,10 @@ mod tests {
             "title": "Totals",
             "type": "array",
             "items": {
-                "allOf": [
-                    { "$ref": "total.json" },
-                    {
-                        "type": "object",
-                        "properties": {
-                            "type": { "ucp_request": "omit" }
-                        }
-                    }
-                ]
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "ucp_request": "omit" }
+                }
             },
             "allOf": [
                 { "contains": { "properties": { "type": { "const": "total" } } } }
@@ -2438,6 +2465,29 @@ mod tests {
         let totals_slices = slice_directional_schemas(&totals_like, "Totals").unwrap();
         assert_eq!(totals_slices.len(), 1);
         assert_eq!(totals_slices[0].0, "Totals");
+
+        // Array schema whose items reference another schema keeps its request slices
+        let list_like = json!({ "type": "array", "items": { "$ref": "#/$defs/Thing" } });
+        let list_names: Vec<String> = slice_directional_schemas(&list_like, "ThingList")
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            list_names,
+            [
+                "ThingListCreateRequest",
+                "ThingListUpdateRequest",
+                "ThingList"
+            ]
+        );
+        let tuple_like = json!({ "type": "array", "prefixItems": [{ "$ref": "#/$defs/Thing" }] });
+        assert_eq!(
+            slice_directional_schemas(&tuple_like, "ThingPair")
+                .unwrap()
+                .len(),
+            3
+        );
 
         // Schema without description receives default request description without trailing space,
         // and internal #/$defs/base is qualified with base_name ("ItemBase"), not slice_name
