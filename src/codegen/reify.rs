@@ -310,7 +310,7 @@ pub(crate) fn extract_const_or_single_enum_str(prop_val: &Value) -> Option<Strin
         .flatten()
 }
 
-fn split_pascal_words(s: &str) -> Vec<String> {
+pub(crate) fn split_pascal_words(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     for ch in s.chars() {

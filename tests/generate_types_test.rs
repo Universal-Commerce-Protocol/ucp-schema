@@ -3731,3 +3731,813 @@ fn container_capabilities_seed_crud_and_complete_requests_with_directional_child
         ],
     );
 }
+
+#[test]
+fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_containers() {
+    let build_corpus = |dir: &Path, reverse_filenames: bool| {
+        let common_types = dir.join("common/types");
+        let shopping_dir = dir.join("shopping");
+        let shopping_types = shopping_dir.join("types");
+        let lodging_dir = dir.join("lodging");
+        std::fs::create_dir_all(&common_types).unwrap();
+        std::fs::create_dir_all(&shopping_types).unwrap();
+        std::fs::create_dir_all(&lodging_dir).unwrap();
+        let write_json = |path: &Path, val: &Value| {
+            std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+        };
+
+        write_json(
+            &dir.join("ucp.json"),
+            &serde_json::json!({
+                "$defs": {
+                    "base": { "type": "object", "properties": { "version": { "type": "string" } } },
+                    "response_checkout_schema": { "$ref": "#/$defs/base" },
+                    "response_cart_schema": { "$ref": "#/$defs/base" },
+                    "response_order_schema": { "$ref": "#/$defs/base" },
+                    "response_catalog_schema": { "$ref": "#/$defs/base" }
+                }
+            }),
+        );
+        write_json(
+            &common_types.join("policy.json"),
+            &serde_json::json!({
+                "title": "Policy",
+                "type": "object",
+                "required": ["type", "description"],
+                "properties": {
+                    "type": { "type": "string" },
+                    "description": { "type": "string" }
+                }
+            }),
+        );
+        write_json(
+            &shopping_types.join("variant.json"),
+            &serde_json::json!({
+                "title": "Variant",
+                "type": "object",
+                "required": ["id", "title"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "title": { "type": "string" }
+                }
+            }),
+        );
+        write_json(
+            &shopping_types.join("product.json"),
+            &serde_json::json!({
+                "title": "Product",
+                "type": "object",
+                "required": ["id", "variants"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "variants": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "$ref": "variant.json" }
+                    },
+                    "policies": {
+                        "type": "array",
+                        "items": { "$ref": "../../common/types/policy.json" }
+                    }
+                }
+            }),
+        );
+        write_json(
+            &shopping_types.join("line_item.json"),
+            &serde_json::json!({
+                "title": "Line Item",
+                "type": "object",
+                "required": ["id", "quantity"],
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "ucp_request": { "create": "omit", "update": "optional", "complete": "required" }
+                    },
+                    "quantity": { "type": "integer" },
+                    "audit_tag": { "type": "string", "ucp_request": "omit" }
+                }
+            }),
+        );
+        write_json(
+            &shopping_dir.join("checkout.json"),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.checkout",
+                "title": "Checkout",
+                "type": "object",
+                "required": ["ucp", "id", "line_items"],
+                "properties": {
+                    "ucp": { "$ref": "../ucp.json#/$defs/response_checkout_schema", "ucp_request": "omit" },
+                    "id": {
+                        "type": "string",
+                        "ucp_request": { "create": "omit", "update": "required", "complete": "required" }
+                    },
+                    "line_items": {
+                        "type": "array",
+                        "items": { "$ref": "types/line_item.json" },
+                        "ucp_request": { "create": "required", "update": "required", "complete": "optional" }
+                    },
+                    "policies": {
+                        "type": "array",
+                        "items": { "$ref": "../common/types/policy.json" },
+                        "ucp_request": "omit"
+                    }
+                }
+            }),
+        );
+        write_json(
+            &shopping_dir.join("cart.json"),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.cart",
+                "title": "Cart",
+                "type": "object",
+                "required": ["ucp", "id", "line_items"],
+                "properties": {
+                    "ucp": { "$ref": "../ucp.json#/$defs/response_cart_schema", "ucp_request": "omit" },
+                    "id": { "type": "string", "ucp_request": { "create": "omit", "update": "required" } },
+                    "line_items": {
+                        "type": "array",
+                        "items": { "$ref": "types/line_item.json" },
+                        "ucp_request": "required"
+                    },
+                    "policies": {
+                        "type": "array",
+                        "items": { "$ref": "../common/types/policy.json" },
+                        "ucp_request": "omit"
+                    }
+                }
+            }),
+        );
+        write_json(
+            &shopping_dir.join("order.json"),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.order",
+                "title": "Order",
+                "type": "object",
+                "required": ["ucp", "id"],
+                "properties": {
+                    "ucp": { "$ref": "../ucp.json#/$defs/response_order_schema" },
+                    "id": { "type": "string" },
+                    "policies": {
+                        "type": "array",
+                        "items": { "$ref": "../common/types/policy.json" },
+                        "ucp_request": "omit"
+                    }
+                }
+            }),
+        );
+        write_json(
+            &shopping_dir.join("catalog_search.json"),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.catalog.search",
+                "$defs": {
+                    "search_request": { "type": "object", "properties": { "query": { "type": "string" } } },
+                    "search_response": {
+                        "type": "object",
+                        "required": ["ucp", "products"],
+                        "properties": {
+                            "ucp": { "$ref": "../ucp.json#/$defs/response_catalog_schema" },
+                            "products": { "type": "array", "items": { "$ref": "types/product.json" } },
+                            "policies": { "type": "array", "items": { "$ref": "../common/types/policy.json" } }
+                        }
+                    }
+                }
+            }),
+        );
+        write_json(
+            &shopping_dir.join("catalog_lookup.json"),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.catalog.lookup",
+                "$defs": {
+                    "lookup_variant": {
+                        "allOf": [
+                            { "$ref": "types/variant.json" },
+                            {
+                                "required": ["inputs"],
+                                "properties": { "inputs": { "type": "array", "items": { "type": "string" } } }
+                            }
+                        ]
+                    },
+                    "detail_product": {
+                        "type": "object",
+                        "allOf": [{ "$ref": "types/product.json" }],
+                        "properties": { "selected_sku": { "type": "string" } }
+                    },
+                    "lookup_request": { "type": "object", "properties": { "ids": { "type": "array", "items": { "type": "string" } } } },
+                    "lookup_response": {
+                        "type": "object",
+                        "required": ["ucp", "products"],
+                        "properties": {
+                            "ucp": { "$ref": "../ucp.json#/$defs/response_catalog_schema" },
+                            "products": {
+                                "type": "array",
+                                "items": {
+                                    "allOf": [
+                                        { "$ref": "types/product.json" },
+                                        { "properties": { "variants": { "items": { "$ref": "#/$defs/lookup_variant" } } } }
+                                    ]
+                                }
+                            },
+                            "policies": { "type": "array", "items": { "$ref": "../common/types/policy.json" } }
+                        }
+                    },
+                    "get_product_request": { "type": "object", "properties": { "id": { "type": "string" } } },
+                    "get_product_response": {
+                        "type": "object",
+                        "required": ["ucp", "product"],
+                        "properties": {
+                            "ucp": { "$ref": "../ucp.json#/$defs/response_catalog_schema" },
+                            "product": { "$ref": "#/$defs/detail_product" },
+                            "policies": { "type": "array", "items": { "$ref": "../common/types/policy.json" } }
+                        }
+                    }
+                }
+            }),
+        );
+
+        let (ret_file, sub_file, inp_file, ful_file) = if reverse_filenames {
+            (
+                "z_policy_return.json",
+                "m_purchase_options.json",
+                "b_item_inputs.json",
+                "a_fulfillment.json",
+            )
+        } else {
+            (
+                "a_policy_return.json",
+                "b_purchase_options.json",
+                "m_item_inputs.json",
+                "z_fulfillment.json",
+            )
+        };
+
+        write_json(
+            &shopping_dir.join(ret_file),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.policy.return",
+                "$defs": {
+                    "return_policy": {
+                        "title": "Return Policy",
+                        "allOf": [
+                            { "$ref": "../common/types/policy.json" },
+                            {
+                                "type": "object",
+                                "required": ["type"],
+                                "properties": {
+                                    "type": { "type": "string", "const": "dev.ucp.shopping.policy.return" },
+                                    "window_days": { "type": "integer" }
+                                }
+                            }
+                        ]
+                    },
+                    "policies_item": {
+                        "allOf": [
+                            { "$ref": "../common/types/policy.json" },
+                            {
+                                "if": { "properties": { "type": { "const": "dev.ucp.shopping.policy.return" } }, "required": ["type"] },
+                                "then": { "$ref": "#/$defs/return_policy" }
+                            }
+                        ]
+                    },
+                    "product": {
+                        "allOf": [
+                            { "$ref": "types/product.json" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } }
+                                }
+                            }
+                        ]
+                    },
+                    "search_response": {
+                        "allOf": [
+                            { "$ref": "catalog_search.json#/$defs/search_response" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } } } }
+                        ]
+                    },
+                    "lookup_response": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/lookup_response" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } } } }
+                        ]
+                    },
+                    "get_product_response": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/get_product_response" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } } } }
+                        ]
+                    },
+                    "dev.ucp.shopping.cart": {
+                        "allOf": [
+                            { "$ref": "cart.json" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" } } }
+                        ]
+                    },
+                    "dev.ucp.shopping.checkout": {
+                        "allOf": [
+                            { "$ref": "checkout.json" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" } } }
+                        ]
+                    },
+                    "dev.ucp.shopping.order": {
+                        "allOf": [
+                            { "$ref": "order.json" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" } } }
+                        ]
+                    },
+                    "dev.ucp.shopping.catalog.search": { "$defs": { "search_response": { "$ref": "#/$defs/search_response" } } },
+                    "dev.ucp.shopping.catalog.lookup": {
+                        "$defs": {
+                            "lookup_response": { "$ref": "#/$defs/lookup_response" },
+                            "get_product_response": { "$ref": "#/$defs/get_product_response" }
+                        }
+                    }
+                }
+            }),
+        );
+
+        write_json(
+            &shopping_dir.join(sub_file),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.purchase_options",
+                "$defs": {
+                    "subscription_policy": {
+                        "title": "Subscription Policy",
+                        "allOf": [
+                            { "$ref": "../common/types/policy.json" },
+                            {
+                                "type": "object",
+                                "required": ["type"],
+                                "properties": {
+                                    "type": { "type": "string", "const": "dev.ucp.shopping.policy.subscription" },
+                                    "cadence": { "type": "string" }
+                                }
+                            }
+                        ]
+                    },
+                    "policies_item": {
+                        "allOf": [
+                            { "$ref": "../common/types/policy.json" },
+                            {
+                                "if": { "properties": { "type": { "const": "dev.ucp.shopping.policy.subscription" } }, "required": ["type"] },
+                                "then": { "$ref": "#/$defs/subscription_policy" }
+                            }
+                        ]
+                    },
+                    "purchase_options_line_item": {
+                        "allOf": [
+                            { "$ref": "types/line_item.json" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "purchase_options": { "type": "array", "items": { "type": "string" }, "ucp_request": "omit" },
+                                    "selected_purchase_option_id": {
+                                        "type": "string",
+                                        "ucp_request": { "create": "optional", "update": "optional", "complete": "omit" }
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    "purchase_options_variant": {
+                        "allOf": [
+                            { "$ref": "types/variant.json" },
+                            { "type": "object", "properties": { "purchase_options": { "type": "array", "items": { "type": "string" } } } }
+                        ]
+                    },
+                    "purchase_options_lookup_variant": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/lookup_variant" },
+                            { "type": "object", "properties": { "purchase_options": { "type": "array", "items": { "type": "string" } } } }
+                        ]
+                    },
+                    "purchase_options_product": {
+                        "allOf": [
+                            { "$ref": "types/product.json" },
+                            { "type": "object", "properties": { "variants": { "type": "array", "items": { "$ref": "#/$defs/purchase_options_variant" } } } }
+                        ]
+                    },
+                    "purchase_options_lookup_product": {
+                        "allOf": [
+                            { "$ref": "types/product.json" },
+                            { "type": "object", "properties": { "variants": { "type": "array", "items": { "$ref": "#/$defs/purchase_options_lookup_variant" } } } }
+                        ]
+                    },
+                    "purchase_options_detail_product": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/detail_product" },
+                            { "type": "object", "properties": { "variants": { "type": "array", "items": { "$ref": "#/$defs/purchase_options_variant" } } } }
+                        ]
+                    },
+                    "product": {
+                        "allOf": [
+                            { "$ref": "types/product.json" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } } } }
+                        ]
+                    },
+                    "search_response": {
+                        "allOf": [
+                            { "$ref": "catalog_search.json#/$defs/search_response" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "products": { "type": "array", "items": { "$ref": "#/$defs/purchase_options_product" } },
+                                    "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } }
+                                }
+                            }
+                        ]
+                    },
+                    "lookup_response": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/lookup_response" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "products": { "type": "array", "items": { "$ref": "#/$defs/purchase_options_lookup_product" } },
+                                    "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } }
+                                }
+                            }
+                        ]
+                    },
+                    "get_product_response": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/get_product_response" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "product": { "$ref": "#/$defs/purchase_options_detail_product" },
+                                    "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } }
+                                }
+                            }
+                        ]
+                    },
+                    "dev.ucp.shopping.cart": {
+                        "allOf": [
+                            { "$ref": "cart.json" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "line_items": { "type": "array", "items": { "$ref": "#/$defs/purchase_options_line_item" }, "ucp_request": "required" },
+                                    "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" }
+                                }
+                            }
+                        ]
+                    },
+                    "dev.ucp.shopping.checkout": {
+                        "allOf": [
+                            { "$ref": "checkout.json" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "line_items": {
+                                        "type": "array",
+                                        "items": { "$ref": "#/$defs/purchase_options_line_item" },
+                                        "ucp_request": { "create": "required", "update": "required", "complete": "optional" }
+                                    },
+                                    "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" }
+                                }
+                            }
+                        ]
+                    },
+                    "dev.ucp.shopping.order": {
+                        "allOf": [
+                            { "$ref": "order.json" },
+                            { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" } } }
+                        ]
+                    },
+                    "dev.ucp.shopping.catalog.search": { "$defs": { "search_response": { "$ref": "#/$defs/search_response" } } },
+                    "dev.ucp.shopping.catalog.lookup": {
+                        "$defs": {
+                            "lookup_response": { "$ref": "#/$defs/lookup_response" },
+                            "get_product_response": { "$ref": "#/$defs/get_product_response" }
+                        }
+                    }
+                }
+            }),
+        );
+
+        write_json(
+            &shopping_dir.join(inp_file),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.item_inputs",
+                "$defs": {
+                    "item_inputs_line_item": {
+                        "allOf": [
+                            { "$ref": "types/line_item.json" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "custom_inputs": { "type": "object", "additionalProperties": { "type": "string" } },
+                                    "input_proof": { "type": "string", "ucp_response": "omit" }
+                                }
+                            }
+                        ]
+                    },
+                    "dev.ucp.shopping.checkout": {
+                        "allOf": [
+                            { "$ref": "checkout.json" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "line_items": {
+                                        "type": "array",
+                                        "items": { "$ref": "#/$defs/item_inputs_line_item" },
+                                        "ucp_request": { "create": "required", "update": "required", "complete": "optional" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }),
+        );
+
+        write_json(
+            &shopping_dir.join(ful_file),
+            &serde_json::json!({
+                "name": "dev.ucp.shopping.fulfillment",
+                "$defs": {
+                    "fulfillment_variant": {
+                        "allOf": [
+                            { "$ref": "types/variant.json" },
+                            { "type": "object", "properties": { "fulfillment_mode": { "type": "string" } } }
+                        ]
+                    },
+                    "fulfillment_lookup_variant": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/lookup_variant" },
+                            { "type": "object", "properties": { "fulfillment_mode": { "type": "string" } } }
+                        ]
+                    },
+                    "fulfillment_product": {
+                        "allOf": [
+                            { "$ref": "types/product.json" },
+                            { "type": "object", "properties": { "variants": { "type": "array", "items": { "$ref": "#/$defs/fulfillment_variant" } } } }
+                        ]
+                    },
+                    "fulfillment_lookup_product": {
+                        "allOf": [
+                            { "$ref": "types/product.json" },
+                            { "type": "object", "properties": { "variants": { "type": "array", "items": { "$ref": "#/$defs/fulfillment_lookup_variant" } } } }
+                        ]
+                    },
+                    "fulfillment_detail_product": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/detail_product" },
+                            { "type": "object", "properties": { "variants": { "type": "array", "items": { "$ref": "#/$defs/fulfillment_variant" } } } }
+                        ]
+                    },
+                    "fulfillment_search_response": {
+                        "allOf": [
+                            { "$ref": "catalog_search.json#/$defs/search_response" },
+                            { "type": "object", "properties": { "products": { "type": "array", "items": { "$ref": "#/$defs/fulfillment_product" } } } }
+                        ]
+                    },
+                    "fulfillment_lookup_response": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/lookup_response" },
+                            { "type": "object", "properties": { "products": { "type": "array", "items": { "$ref": "#/$defs/fulfillment_lookup_product" } } } }
+                        ]
+                    },
+                    "fulfillment_get_product_response": {
+                        "allOf": [
+                            { "$ref": "catalog_lookup.json#/$defs/get_product_response" },
+                            { "type": "object", "properties": { "product": { "$ref": "#/$defs/fulfillment_detail_product" } } }
+                        ]
+                    },
+                    "dev.ucp.shopping.catalog.search": { "$defs": { "search_response": { "$ref": "#/$defs/fulfillment_search_response" } } },
+                    "dev.ucp.shopping.catalog.lookup": {
+                        "$defs": {
+                            "lookup_response": { "$ref": "#/$defs/fulfillment_lookup_response" },
+                            "get_product_response": { "$ref": "#/$defs/fulfillment_get_product_response" }
+                        }
+                    }
+                }
+            }),
+        );
+
+        write_json(
+            &lodging_dir.join("booking.json"),
+            &serde_json::json!({
+                "name": "dev.ucp.lodging.booking",
+                "title": "Booking",
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "policies": { "type": "array", "items": { "$ref": "../common/types/policy.json" }, "ucp_request": "omit" }
+                }
+            }),
+        );
+        write_json(
+            &lodging_dir.join("policy_cancellation.json"),
+            &serde_json::json!({
+                "name": "dev.ucp.lodging.policy.cancellation",
+                "$defs": {
+                    "cancellation_item": {
+                        "allOf": [
+                            { "$ref": "../common/types/policy.json" },
+                            {
+                                "type": "object",
+                                "required": ["type", "refundability"],
+                                "properties": {
+                                    "type": { "type": "string", "const": "dev.ucp.lodging.policy.cancellation" },
+                                    "refundability": { "type": "string" }
+                                }
+                            }
+                        ]
+                    },
+                    "dev.ucp.lodging.booking": {
+                        "allOf": [
+                            { "$ref": "booking.json" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "policies": {
+                                        "type": "array",
+                                        "items": {
+                                            "if": { "properties": { "type": { "const": "dev.ucp.lodging.policy.cancellation" } }, "required": ["type"] },
+                                            "then": { "$ref": "#/$defs/cancellation_item" }
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }),
+        );
+    };
+
+    let dir_fwd = tempfile::tempdir().unwrap();
+    let dir_rev = tempfile::tempdir().unwrap();
+    build_corpus(dir_fwd.path(), false);
+    build_corpus(dir_rev.path(), true);
+
+    let bundle_fwd = generate_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(dir_fwd.path())
+            .vertical("shopping"),
+    )
+    .unwrap();
+    let bundle_rev = generate_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(dir_rev.path())
+            .vertical("shopping"),
+    )
+    .unwrap();
+    assert_bundle_invariants(&bundle_fwd.defs);
+    assert_eq!(
+        bundle_fwd, bundle_rev,
+        "generated bundle must be byte-identical regardless of extension filename sort order"
+    );
+
+    let defs = &bundle_fwd.defs;
+    assert_lacks_defs(defs, &["CancellationItem", "Booking", "ItemInputsLineItem"]);
+
+    // 1. All policy surfaces point to Policy = ReturnPolicy | SubscriptionPolicy | PolicyBase
+    for holder in [
+        "Checkout",
+        "Cart",
+        "Order",
+        "Product",
+        "CatalogSearchResponse",
+        "CatalogLookupResponse",
+        "CatalogGetProductResponse",
+    ] {
+        assert_eq!(
+            defs[holder]["properties"]["policies"]["items"]["$ref"], "#/$defs/Policy",
+            "{holder}.policies.items must reference unified Policy union"
+        );
+    }
+    assert_eq!(
+        defs["Policy"]["anyOf"],
+        serde_json::json!([
+            { "$ref": "#/$defs/ReturnPolicy" },
+            { "$ref": "#/$defs/SubscriptionPolicy" },
+            { "$ref": "#/$defs/PolicyBase" }
+        ])
+    );
+    assert_eq!(
+        defs["PolicyBase"]["properties"]["type"]["not"]["enum"],
+        serde_json::json!([
+            "dev.ucp.shopping.policy.return",
+            "dev.ucp.shopping.policy.subscription"
+        ])
+    );
+
+    // 2. Checkout composes PurchaseOptionsLineItem + ItemInputsLineItem with directional slices,
+    //    while Cart (extended only by purchase_options) retains PurchaseOptionsLineItem without ItemInputs leakage.
+    let composed_li = "ItemInputsPurchaseOptionsLineItem";
+    assert_eq!(
+        defs["Checkout"]["properties"]["line_items"]["items"]["$ref"],
+        format!("#/$defs/{composed_li}")
+    );
+    assert_eq!(
+        defs["Cart"]["properties"]["line_items"]["items"]["$ref"],
+        "#/$defs/PurchaseOptionsLineItem"
+    );
+    assert!(defs["PurchaseOptionsLineItem"]["properties"]
+        .get("custom_inputs")
+        .is_none());
+
+    let li_resp = &defs[composed_li]["properties"];
+    assert!(li_resp.get("purchase_options").is_some());
+    assert!(li_resp.get("selected_purchase_option_id").is_some());
+    assert!(li_resp.get("custom_inputs").is_some());
+    assert!(li_resp.get("audit_tag").is_some());
+    assert!(li_resp.get("input_proof").is_none());
+
+    for (suffix, has_id, has_selected_opt) in [
+        ("CreateRequest", false, true),
+        ("UpdateRequest", true, true),
+        ("CompleteRequest", true, false),
+    ] {
+        let checkout_slice = format!("Checkout{suffix}");
+        let li_slice = format!("{composed_li}{suffix}");
+        assert_eq!(
+            defs[&checkout_slice]["properties"]["line_items"]["items"]["$ref"],
+            format!("#/$defs/{li_slice}")
+        );
+        let props = &defs[&li_slice]["properties"];
+        assert_eq!(props.get("id").is_some(), has_id, "{li_slice}.id");
+        assert_eq!(
+            props.get("selected_purchase_option_id").is_some(),
+            has_selected_opt,
+            "{li_slice}.selected_purchase_option_id"
+        );
+        assert!(props.get("custom_inputs").is_some());
+        assert!(props.get("input_proof").is_some());
+        assert!(props.get("purchase_options").is_none());
+        assert!(props.get("audit_tag").is_none());
+    }
+
+    // 3. Container capabilities compose nested Product + Variant wrappers without overwriting
+    assert_eq!(
+        defs["CatalogSearchResponse"]["properties"]["products"]["items"]["$ref"],
+        "#/$defs/FulfillmentPurchaseOptionsProduct"
+    );
+    assert_eq!(
+        defs["FulfillmentPurchaseOptionsProduct"]["properties"]["variants"]["items"]["$ref"],
+        "#/$defs/FulfillmentPurchaseOptionsVariant"
+    );
+    assert!(defs["FulfillmentPurchaseOptionsVariant"]["properties"]
+        .get("fulfillment_mode")
+        .is_some());
+    assert!(defs["FulfillmentPurchaseOptionsVariant"]["properties"]
+        .get("purchase_options")
+        .is_some());
+
+    assert_eq!(
+        defs["CatalogLookupResponse"]["properties"]["products"]["items"]["$ref"],
+        "#/$defs/FulfillmentPurchaseOptionsLookupProduct"
+    );
+    assert_eq!(
+        defs["FulfillmentPurchaseOptionsLookupProduct"]["properties"]["variants"]["items"]["$ref"],
+        "#/$defs/FulfillmentPurchaseOptionsLookupVariant"
+    );
+    assert!(
+        defs["FulfillmentPurchaseOptionsLookupVariant"]["properties"]
+            .get("inputs")
+            .is_some()
+    );
+    assert!(
+        defs["FulfillmentPurchaseOptionsLookupVariant"]["properties"]
+            .get("fulfillment_mode")
+            .is_some()
+    );
+    assert!(
+        defs["FulfillmentPurchaseOptionsLookupVariant"]["properties"]
+            .get("purchase_options")
+            .is_some()
+    );
+
+    assert_eq!(
+        defs["CatalogGetProductResponse"]["properties"]["product"]["$ref"],
+        "#/$defs/FulfillmentPurchaseOptionsDetailProduct"
+    );
+    assert_eq!(
+        defs["FulfillmentPurchaseOptionsDetailProduct"]["properties"]["variants"]["items"]["$ref"],
+        "#/$defs/FulfillmentPurchaseOptionsVariant"
+    );
+
+    // 4. Lodging vertical stays isolated from Shopping policy variants
+    let lodging_bundle = generate_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(dir_fwd.path())
+            .vertical("lodging"),
+    )
+    .unwrap();
+    assert_bundle_invariants(&lodging_bundle.defs);
+    assert_lacks_defs(
+        &lodging_bundle.defs,
+        &["ReturnPolicy", "SubscriptionPolicy", "Checkout"],
+    );
+    assert_eq!(
+        lodging_bundle.defs["Policy"]["anyOf"],
+        serde_json::json!([
+            { "$ref": "#/$defs/CancellationItem" },
+            { "$ref": "#/$defs/PolicyBase" }
+        ])
+    );
+}
