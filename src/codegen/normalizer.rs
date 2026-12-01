@@ -506,6 +506,19 @@ pub fn slice_directional_schemas(
     )
 }
 
+pub(crate) fn slice_single_request_schema(
+    raw_schema: &Value,
+    base_name: &str,
+    suffix: &str,
+    op: &str,
+) -> Result<(String, Value), ResolveError> {
+    let resolved = resolve(raw_schema, &ResolveOptions::new(Direction::Request, op))?;
+    let slice_name = format!("{base_name}{suffix}");
+    let mut normalized = normalize_def_schema(&resolved, &slice_name, Some(base_name));
+    update_request_slice_metadata(&mut normalized, &slice_name, base_name, op);
+    Ok((slice_name, normalized))
+}
+
 pub(crate) fn slice_directional_schemas_with_complete(
     raw_schema: &Value,
     base_name: &str,
@@ -518,11 +531,9 @@ pub(crate) fn slice_directional_schemas_with_complete(
     }
 
     for (suffix, op) in req_ops {
-        let resolved = resolve(raw_schema, &ResolveOptions::new(Direction::Request, op))?;
-        let slice_name = format!("{base_name}{suffix}");
-        let mut normalized = normalize_def_schema(&resolved, &slice_name, Some(base_name));
+        let (slice_name, normalized) =
+            slice_single_request_schema(raw_schema, base_name, suffix, op)?;
         if is_non_empty_request_slice(&normalized) {
-            update_request_slice_metadata(&mut normalized, &slice_name, base_name, op);
             out.push((slice_name, normalized));
         }
     }
@@ -573,7 +584,11 @@ fn is_non_empty_request_slice(val: &Value) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(is_non_empty_request_slice))
     });
-    let has_ref = obj.get("$ref").is_some_and(Value::is_string);
+    let has_ref = obj.get("$ref").is_some_and(Value::is_string)
+        || obj
+            .get("then")
+            .and_then(|t| t.get("$ref"))
+            .is_some_and(Value::is_string);
     let has_nested = ["additionalProperties", "items"]
         .iter()
         .any(|k| obj.get(*k).is_some_and(is_non_empty_request_slice));

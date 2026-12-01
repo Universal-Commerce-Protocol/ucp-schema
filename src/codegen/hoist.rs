@@ -125,13 +125,13 @@ pub(super) fn hoist_defs(
         if item.is_container {
             continue;
         }
+        if !has_root_schema_body(&item.schema) {
+            continue;
+        }
         let mut root_val = item.schema.clone();
         if let Some(obj) = root_val.as_object_mut() {
             obj.remove("$defs");
             obj.remove("definitions");
-        }
-        if !has_root_schema_body(&root_val) {
-            continue;
         }
         rewrite_refs_to_defs(&mut root_val, &item.stem_pascal, Some(&item.stem_pascal));
         raw_schemas.insert(item.stem_pascal.clone(), root_val);

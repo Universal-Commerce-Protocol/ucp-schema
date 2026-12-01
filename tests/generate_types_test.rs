@@ -3090,3 +3090,467 @@ fn transitive_directional_slicing_keeps_complete_requests_across_capabilities() 
         &["BasketCompleteRequest", "ThingCompleteRequest"],
     );
 }
+
+#[test]
+fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let shopping_dir = dir.path().join("shopping");
+    let types_dir = shopping_dir.join("types");
+    std::fs::create_dir_all(&types_dir).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &dir.path().join("ucp.json"),
+        &serde_json::json!({
+            "$defs": {
+                "base": { "type": "object", "properties": { "version": { "type": "string" } } },
+                "response_order_schema": { "$ref": "#/$defs/base" }
+            }
+        }),
+    );
+    write_json(
+        &types_dir.join("locker_choice.json"),
+        &serde_json::json!({
+            "title": "Locker Choice",
+            "type": "object",
+            "required": ["type", "locker_id"],
+            "properties": {
+                "type": { "type": "string", "const": "locker" },
+                "locker_id": { "type": "string" }
+            }
+        }),
+    );
+    write_json(
+        &types_dir.join("curbside_choice.json"),
+        &serde_json::json!({
+            "title": "Curbside Choice",
+            "type": "object"
+        }),
+    );
+    write_json(
+        &types_dir.join("counter_choice.json"),
+        &serde_json::json!({
+            "title": "Counter Choice",
+            "type": "object",
+            "properties": {
+                "clerk_badge": { "type": "string", "ucp_request": "omit" }
+            }
+        }),
+    );
+    write_json(
+        &types_dir.join("response_only_choice.json"),
+        &serde_json::json!({
+            "title": "Response Only Choice",
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+                "type": { "type": "string", "const": "internal", "ucp_request": "omit" },
+                "warehouse_slot": { "type": "string", "ucp_request": "omit" }
+            }
+        }),
+    );
+    write_json(
+        &types_dir.join("fulfillment_choice.json"),
+        &serde_json::json!({
+            "title": "Fulfillment Choice",
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+                "type": { "type": "string" },
+                "secret_pin": { "type": "string", "ucp_response": "omit" },
+                "audit_trail": { "type": "string", "ucp_request": "omit" },
+                "final_signature": {
+                    "type": "string",
+                    "ucp_request": { "create": "optional", "update": "optional", "complete": "required" },
+                    "ucp_response": "omit"
+                }
+            },
+            "allOf": [
+                {
+                    "if": { "properties": { "type": { "const": "locker" } } },
+                    "then": { "$ref": "locker_choice.json" }
+                },
+                {
+                    "if": { "properties": { "type": { "const": "curbside" } } },
+                    "then": { "$ref": "curbside_choice.json" }
+                },
+                {
+                    "if": { "properties": { "type": { "const": "counter" } } },
+                    "then": { "$ref": "counter_choice.json" }
+                },
+                {
+                    "if": { "properties": { "type": { "const": "internal" } } },
+                    "then": { "$ref": "response_only_choice.json" }
+                }
+            ]
+        }),
+    );
+    write_json(
+        &shopping_dir.join("checkout.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.checkout",
+            "title": "Checkout",
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "ucp_request": { "create": "omit", "update": "required" } },
+                "choice": { "$ref": "types/fulfillment_choice.json" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_dir.join("order.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.order",
+            "title": "Order",
+            "type": "object",
+            "required": ["ucp"],
+            "properties": {
+                "ucp": { "$ref": "../ucp.json#/$defs/response_order_schema" },
+                "choice": { "$ref": "types/fulfillment_choice.json" }
+            }
+        }),
+    );
+
+    let bundle = generate_types(&GenerateTypesOptions::new().schema_dir(dir.path())).unwrap();
+    assert_bundle_invariants(&bundle.defs);
+
+    assert_eq!(
+        bundle.defs["FulfillmentChoice"]["anyOf"],
+        serde_json::json!([
+            { "$ref": "#/$defs/CounterChoice" },
+            { "$ref": "#/$defs/CurbsideChoice" },
+            { "$ref": "#/$defs/LockerChoice" },
+            { "$ref": "#/$defs/ResponseOnlyChoice" },
+            { "$ref": "#/$defs/FulfillmentChoiceBase" }
+        ])
+    );
+
+    for resp_variant in [
+        "LockerChoice",
+        "CurbsideChoice",
+        "CounterChoice",
+        "ResponseOnlyChoice",
+    ] {
+        let def = &bundle.defs[resp_variant];
+        assert!(
+            def["properties"].get("audit_trail").is_some(),
+            "{resp_variant} must retain response-only audit_trail"
+        );
+        assert!(
+            def["properties"].get("secret_pin").is_none(),
+            "{resp_variant} must not leak request-only secret_pin"
+        );
+        assert!(
+            def["properties"].get("final_signature").is_none(),
+            "{resp_variant} must not leak request-only final_signature"
+        );
+        let reqs = def["required"].as_array().unwrap();
+        assert!(
+            !reqs.contains(&Value::String("final_signature".to_string())),
+            "{resp_variant} must not inherit complete-only required constraint"
+        );
+    }
+    assert!(bundle.defs["CounterChoice"]["properties"]
+        .get("clerk_badge")
+        .is_some());
+
+    for op in ["CreateRequest", "UpdateRequest"] {
+        assert_eq!(
+            bundle.defs[&format!("Checkout{op}")]["properties"]["choice"]["$ref"],
+            format!("#/$defs/FulfillmentChoice{op}")
+        );
+        assert_eq!(
+            bundle.defs[&format!("FulfillmentChoice{op}")]["anyOf"],
+            serde_json::json!([
+                { "$ref": format!("#/$defs/CounterChoice{op}") },
+                { "$ref": format!("#/$defs/CurbsideChoice{op}") },
+                { "$ref": format!("#/$defs/LockerChoice{op}") },
+                { "$ref": format!("#/$defs/FulfillmentChoice{op}Base") }
+            ])
+        );
+        for stem in ["LockerChoice", "CurbsideChoice", "CounterChoice"] {
+            let variant_slice = &bundle.defs[&format!("{stem}{op}")];
+            assert!(variant_slice["properties"].get("secret_pin").is_some());
+            assert!(variant_slice["properties"].get("final_signature").is_some());
+            assert!(
+                variant_slice["properties"].get("audit_trail").is_none(),
+                "{stem}{op} must not leak response-only audit_trail"
+            );
+            let reqs = variant_slice["required"].as_array().unwrap();
+            assert!(!reqs.contains(&Value::String("final_signature".to_string())));
+        }
+        assert!(
+            bundle.defs[&format!("CounterChoice{op}")]["properties"]
+                .get("clerk_badge")
+                .is_none(),
+            "CounterChoice{op} must omit clerk_badge on requests"
+        );
+    }
+
+    assert_lacks_defs(
+        &bundle.defs,
+        &[
+            "CheckoutCompleteRequest",
+            "FulfillmentChoiceCompleteRequest",
+            "FulfillmentChoiceCompleteRequestBase",
+            "LockerChoiceCompleteRequest",
+            "CurbsideChoiceCompleteRequest",
+            "CounterChoiceCompleteRequest",
+            "ResponseOnlyChoiceCreateRequest",
+            "ResponseOnlyChoiceUpdateRequest",
+            "ResponseOnlyChoiceCompleteRequest",
+            "OrderCreateRequest",
+            "OrderUpdateRequest",
+            "OrderCompleteRequest",
+        ],
+    );
+}
+
+#[test]
+fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_types = dir.path().join("common/types");
+    let shopping_dir = dir.path().join("shopping");
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&shopping_dir).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &common_types.join("card_instrument.json"),
+        &serde_json::json!({
+            "title": "Card Instrument",
+            "type": "object",
+            "required": ["type", "last_digits"],
+            "properties": {
+                "type": { "type": "string", "const": "card" },
+                "last_digits": { "type": "string" }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("payment_instrument.json"),
+        &serde_json::json!({
+            "title": "Payment Instrument",
+            "type": "object",
+            "required": ["id", "type"],
+            "properties": {
+                "id": { "type": "string" },
+                "type": { "type": "string" }
+            },
+            "allOf": [
+                {
+                    "if": { "properties": { "type": { "const": "card" } } },
+                    "then": { "$ref": "card_instrument.json" }
+                }
+            ]
+        }),
+    );
+    write_json(
+        &common_types.join("token_credential.json"),
+        &serde_json::json!({
+            "title": "Token Credential",
+            "type": "object",
+            "required": ["type", "token"],
+            "properties": {
+                "type": { "type": "string", "const": "network_token" },
+                "token": { "type": "string", "ucp_response": "omit" }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("token_instrument.json"),
+        &serde_json::json!({
+            "title": "Token Instrument",
+            "allOf": [
+                { "$ref": "payment_instrument.json" },
+                {
+                    "type": "object",
+                    "required": ["type", "credential"],
+                    "properties": {
+                        "type": { "type": "string", "const": "token" },
+                        "credential": { "$ref": "token_credential.json" }
+                    }
+                }
+            ]
+        }),
+    );
+    write_json(
+        &common_types.join("basic_auth.json"),
+        &serde_json::json!({
+            "title": "Basic Auth",
+            "type": "object",
+            "required": ["type", "username"],
+            "properties": {
+                "type": { "type": "string", "const": "basic" },
+                "username": { "type": "string" }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("auth_method.json"),
+        &serde_json::json!({
+            "title": "Auth Method",
+            "anyOf": [
+                { "$ref": "basic_auth.json" },
+                { "$ref": "#/$defs/base" }
+            ],
+            "$defs": {
+                "base": {
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": {
+                        "type": { "type": "string", "not": { "enum": ["basic"] } },
+                        "realm": { "type": "string" }
+                    }
+                }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("bearer_auth.json"),
+        &serde_json::json!({
+            "title": "Bearer Auth",
+            "allOf": [
+                { "$ref": "auth_method.json" },
+                {
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": {
+                        "type": { "type": "string", "const": "bearer" },
+                        "secret_bearer": { "type": "string", "ucp_response": "omit" }
+                    }
+                }
+            ]
+        }),
+    );
+    write_json(
+        &common_types.join("payment.json"),
+        &serde_json::json!({
+            "title": "Payment",
+            "type": "object",
+            "properties": {
+                "instruments": {
+                    "type": "array",
+                    "items": { "$ref": "payment_instrument.json" }
+                },
+                "auth": { "$ref": "auth_method.json" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_dir.join("checkout.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.checkout",
+            "title": "Checkout",
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "ucp_request": { "create": "omit", "update": "required", "complete": "required" }
+                },
+                "payment": { "$ref": "../common/types/payment.json" },
+                "direct_token": {
+                    "$ref": "../common/types/token_instrument.json",
+                    "ucp_request": "omit",
+                    "ucp_response": "omit"
+                },
+                "direct_bearer": {
+                    "$ref": "../common/types/bearer_auth.json",
+                    "ucp_request": "omit",
+                    "ucp_response": "omit"
+                }
+            }
+        }),
+    );
+
+    let bundle = generate_types(&GenerateTypesOptions::new().schema_dir(dir.path())).unwrap();
+    assert_bundle_invariants(&bundle.defs);
+
+    for op in ["CreateRequest", "UpdateRequest", "CompleteRequest"] {
+        assert_eq!(
+            bundle.defs[&format!("Checkout{op}")]["properties"]["payment"]["$ref"],
+            format!("#/$defs/Payment{op}")
+        );
+        assert_eq!(
+            bundle.defs[&format!("Payment{op}")]["properties"]["instruments"]["items"]["$ref"],
+            format!("#/$defs/PaymentInstrument{op}")
+        );
+        assert_eq!(
+            bundle.defs[&format!("PaymentInstrument{op}")]["anyOf"],
+            serde_json::json!([
+                { "$ref": format!("#/$defs/CardInstrument{op}") },
+                { "$ref": format!("#/$defs/TokenInstrument{op}") },
+                { "$ref": format!("#/$defs/PaymentInstrument{op}Base") }
+            ])
+        );
+        assert_eq!(
+            bundle.defs[&format!("PaymentInstrument{op}Base")]["properties"]["type"]["not"]["enum"],
+            serde_json::json!(["card", "token"])
+        );
+        assert_eq!(
+            bundle.defs[&format!("TokenInstrument{op}")]["properties"]["credential"]["$ref"],
+            format!("#/$defs/TokenCredential{op}")
+        );
+        assert_eq!(
+            bundle.defs[&format!("TokenCredential{op}")]["properties"]["token"]["type"],
+            "string"
+        );
+        assert!(bundle.defs[&format!("TokenCredential{op}")]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String("token".to_string())));
+
+        assert_eq!(
+            bundle.defs[&format!("Payment{op}")]["properties"]["auth"]["$ref"],
+            format!("#/$defs/AuthMethod{op}")
+        );
+        assert_eq!(
+            bundle.defs[&format!("AuthMethod{op}")]["anyOf"],
+            serde_json::json!([
+                { "$ref": "#/$defs/BasicAuth" },
+                { "$ref": format!("#/$defs/BearerAuth{op}") },
+                { "$ref": format!("#/$defs/AuthMethod{op}Base") }
+            ])
+        );
+        assert_eq!(
+            bundle.defs[&format!("AuthMethod{op}Base")]["properties"]["type"]["not"]["enum"],
+            serde_json::json!(["basic", "bearer"])
+        );
+        assert!(bundle.defs[&format!("BearerAuth{op}")]["properties"]
+            .get("secret_bearer")
+            .is_some());
+        assert!(bundle.defs[&format!("BearerAuth{op}")]["properties"]
+            .get("realm")
+            .is_some());
+    }
+
+    assert_eq!(
+        bundle.defs["Payment"]["properties"]["instruments"]["items"]["$ref"],
+        "#/$defs/PaymentInstrument"
+    );
+    assert_eq!(
+        bundle.defs["PaymentInstrument"]["anyOf"],
+        serde_json::json!([
+            { "$ref": "#/$defs/CardInstrument" },
+            { "$ref": "#/$defs/TokenInstrument" },
+            { "$ref": "#/$defs/PaymentInstrumentBase" }
+        ])
+    );
+    assert_eq!(
+        bundle.defs["TokenInstrument"]["properties"]["credential"]["$ref"],
+        "#/$defs/TokenCredential"
+    );
+    assert!(
+        bundle.defs["TokenCredential"]["properties"]
+            .get("token")
+            .is_none(),
+        "TokenCredential response must omit token"
+    );
+    assert!(bundle.defs["BearerAuth"]["properties"]
+        .get("secret_bearer")
+        .is_none());
+}

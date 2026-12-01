@@ -335,7 +335,7 @@ enum UnionBaseKind {
     },
 }
 
-type ConditionalUnionBranches = (String, Vec<(String, String)>, Vec<Value>);
+pub(super) type ConditionalUnionBranches = (String, Vec<(String, String)>, Vec<Value>);
 
 /// Lower conditional `allOf` `if`/`then.$ref` unions in `defs` into ordered `anyOf` unions.
 ///
@@ -437,7 +437,9 @@ pub fn lower_conditional_unions(
     lowered_unions
 }
 
-fn extract_conditional_union_branches(parent_schema: &Value) -> Option<ConditionalUnionBranches> {
+pub(super) fn extract_conditional_union_branches(
+    parent_schema: &Value,
+) -> Option<ConditionalUnionBranches> {
     let all_of = parent_schema.get("allOf")?.as_array()?;
     if all_of.is_empty() {
         return None;
@@ -737,6 +739,7 @@ pub fn register_extended_subtypes(
     lowered_unions: &BTreeMap<String, (String, Value, Vec<Value>)>,
     sliced_base_names: &BTreeSet<String>,
 ) {
+    align_preauthored_union_bases(defs, lowered_unions);
     let mut union_discriminators = collect_lowered_union_discriminators(defs);
     for (name, (disc, _, _)) in lowered_unions {
         union_discriminators.insert(name.clone(), disc.clone());
@@ -946,7 +949,82 @@ fn update_union_base_discriminator(
     false
 }
 
-fn collect_lowered_union_discriminators(
+fn align_preauthored_union_bases(
+    defs: &mut BTreeMap<String, Value>,
+    lowered_unions: &BTreeMap<String, (String, Value, Vec<Value>)>,
+) {
+    let names: Vec<String> = defs.keys().cloned().collect();
+    for def_name in names {
+        if lowered_unions.contains_key(&def_name) {
+            continue;
+        }
+        let Some(suffix) = directional_request_suffix(&def_name) else {
+            continue;
+        };
+        let Some(stem) = def_name.strip_suffix(suffix) else {
+            continue;
+        };
+        let target_base = format!("{def_name}Base");
+        if defs.contains_key(&target_base) {
+            continue;
+        }
+        let candidates = [format!("{stem}Base{suffix}"), format!("{stem}Base")];
+        let Some(old_base) = candidates.into_iter().find(|cand| {
+            defs.contains_key(cand)
+                && defs
+                    .get(&def_name)
+                    .and_then(|s| s.get("anyOf").or_else(|| s.get("oneOf")))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|b| local_def_ref(b) == Some(cand.as_str())))
+        }) else {
+            continue;
+        };
+        let Some(mut cloned_base) = defs.get(&old_base).cloned() else {
+            continue;
+        };
+        if let Some(obj) = cloned_base.as_object_mut() {
+            obj.insert("title".to_string(), Value::String(target_base.clone()));
+        }
+        defs.insert(target_base.clone(), cloned_base);
+        if let Some(branches) = defs
+            .get_mut(&def_name)
+            .and_then(|s| {
+                let key = if s.get("anyOf").is_some() {
+                    "anyOf"
+                } else {
+                    "oneOf"
+                };
+                s.get_mut(key)
+            })
+            .and_then(Value::as_array_mut)
+        {
+            for branch in branches {
+                if local_def_ref(branch) == Some(old_base.as_str()) {
+                    *branch = json!({ "$ref": format!("#/$defs/{target_base}") });
+                }
+            }
+        }
+    }
+}
+
+fn const_discriminator_keys(schema: &Value) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (k, v) in props {
+            if extract_const_or_single_enum_str(v).is_some() {
+                keys.insert(k.clone());
+            }
+        }
+    }
+    if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in all_of {
+            keys.extend(const_discriminator_keys(branch));
+        }
+    }
+    keys
+}
+
+pub(super) fn collect_lowered_union_discriminators(
     defs: &BTreeMap<String, Value>,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -976,12 +1054,9 @@ fn collect_lowered_union_discriminators(
                     base_props.iter().find(|(k, v)| {
                         v.get("enum").is_some()
                             && branches.iter().any(|b| {
-                                local_def_ref(b)
-                                    .and_then(|r| defs.get(r))
-                                    .and_then(|s| s.get("properties"))
-                                    .and_then(|p| p.get(k.as_str()))
-                                    .and_then(extract_const_or_single_enum_str)
-                                    .is_some()
+                                local_def_ref(b).and_then(|r| defs.get(r)).is_some_and(|s| {
+                                    const_discriminator_keys(s).contains(k.as_str())
+                                })
                             })
                     })
                 })
@@ -991,26 +1066,19 @@ fn collect_lowered_union_discriminators(
                 continue;
             }
         }
-        let ref_targets: Vec<&Map<String, Value>> = branches
+        let ref_key_sets: Vec<BTreeSet<String>> = branches
             .iter()
             .filter_map(local_def_ref)
-            .filter_map(|v| defs.get(v)?.get("properties")?.as_object())
+            .filter_map(|v| defs.get(v))
+            .map(const_discriminator_keys)
+            .filter(|keys| !keys.is_empty())
             .collect();
-        if ref_targets.len() != branches.len() {
+        if ref_key_sets.len() != branches.len() {
             continue;
         }
-        let mut shared = ref_targets[0]
+        let mut shared = ref_key_sets[0]
             .iter()
-            .filter(|(_, v)| extract_const_or_single_enum_str(v).is_some())
-            .map(|(k, _)| k)
-            .filter(|&k| {
-                ref_targets[1..].iter().all(|props| {
-                    props
-                        .get(k)
-                        .and_then(extract_const_or_single_enum_str)
-                        .is_some()
-                })
-            });
+            .filter(|&k| ref_key_sets[1..].iter().all(|keys| keys.contains(k)));
         if let (Some(disc_key), None) = (shared.next(), shared.next()) {
             out.insert(name.clone(), disc_key.clone());
         }
@@ -1018,7 +1086,22 @@ fn collect_lowered_union_discriminators(
     out
 }
 
-fn find_extended_union_parent(
+fn find_discriminator_tag(schema: &Value, disc_prop: &str) -> Option<String> {
+    if let Some(tag) = schema
+        .get("properties")
+        .and_then(|p| p.get(disc_prop))
+        .and_then(extract_const_or_single_enum_str)
+    {
+        return Some(tag);
+    }
+    schema
+        .get("allOf")?
+        .as_array()?
+        .iter()
+        .find_map(|branch| find_discriminator_tag(branch, disc_prop))
+}
+
+pub(super) fn find_extended_union_parent(
     subtype_schema: &Value,
     union_discriminators: &BTreeMap<String, String>,
 ) -> Option<(String, String, String)> {
@@ -1028,18 +1111,7 @@ fn find_extended_union_parent(
         .filter_map(local_def_ref)
         .find(|target| union_discriminators.contains_key(*target))?;
     let disc_prop = union_discriminators.get(parent_union)?.clone();
-
-    let top_tag = subtype_schema
-        .get("properties")
-        .and_then(|p| p.get(&disc_prop))
-        .and_then(extract_const_or_single_enum_str);
-    let inline_tag = all_of.iter().find_map(|branch| {
-        branch
-            .get("properties")
-            .and_then(|p| p.get(&disc_prop))
-            .and_then(extract_const_or_single_enum_str)
-    });
-    let tag_val = top_tag.or(inline_tag)?;
+    let tag_val = find_discriminator_tag(subtype_schema, &disc_prop)?;
     Some((parent_union.to_string(), disc_prop, tag_val))
 }
 
