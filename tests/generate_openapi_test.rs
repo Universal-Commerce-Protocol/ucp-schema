@@ -132,6 +132,91 @@ fn validate_servers_invariants(servers_val: &Value, ctx: &str) {
     }
 }
 
+fn validate_security_scheme_invariants(name: &str, scheme_val: &Value) {
+    let obj = scheme_val
+        .as_object()
+        .unwrap_or_else(|| panic!("securityScheme '{name}' must be an object"));
+    if obj.contains_key("$ref") {
+        return;
+    }
+    let scheme_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("securityScheme '{name}' missing required string 'type'"));
+    assert!(
+        ["apiKey", "http", "mutualTLS", "oauth2", "openIdConnect"].contains(&scheme_type),
+        "invalid securityScheme '{name}' type '{scheme_type}'"
+    );
+}
+
+fn validate_security_requirements_invariants(
+    sec_val: &Value,
+    ctx: &str,
+    known_schemes: &BTreeSet<&str>,
+) {
+    let reqs = sec_val
+        .as_array()
+        .unwrap_or_else(|| panic!("security at {ctx} must be an array"));
+    for req in reqs {
+        let req_obj = req
+            .as_object()
+            .unwrap_or_else(|| panic!("security requirement at {ctx} must be an object"));
+        for (scheme, scopes) in req_obj {
+            assert!(
+                known_schemes.contains(scheme.as_str()),
+                "dangling security scheme '{scheme}' referenced at {ctx}"
+            );
+            assert!(
+                scopes
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().all(Value::is_string)),
+                "security scopes for '{scheme}' at {ctx} must be an array of strings"
+            );
+        }
+    }
+}
+
+fn validate_path_item_invariants(ctx: &str, item: &Value, known_security_schemes: &BTreeSet<&str>) {
+    let item_obj = item
+        .as_object()
+        .unwrap_or_else(|| panic!("path item at {ctx} must be an object"));
+    if let Some(item_servers) = item_obj.get("servers") {
+        validate_servers_invariants(item_servers, ctx);
+    }
+    if let Some(params) = item_obj.get("parameters").and_then(Value::as_array) {
+        for param in params {
+            validate_parameter_invariants(param);
+        }
+    }
+    for method in [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace",
+    ] {
+        let Some(op) = item_obj.get(method) else {
+            continue;
+        };
+        validate_operation_invariants(method, ctx, op);
+        let op_ctx = format!("{method} {ctx}");
+        if let Some(op_servers) = op.get("servers") {
+            validate_servers_invariants(op_servers, &op_ctx);
+        }
+        if let Some(op_sec) = op.get("security") {
+            validate_security_requirements_invariants(op_sec, &op_ctx, known_security_schemes);
+        }
+        let Some(callbacks) = op.get("callbacks").and_then(Value::as_object) else {
+            continue;
+        };
+        for (cb_name, cb_val) in callbacks {
+            let Some(cb_obj) = cb_val.as_object().filter(|m| !m.contains_key("$ref")) else {
+                continue;
+            };
+            for (expr, cb_item) in cb_obj.iter().filter(|(k, _)| !k.starts_with("x-")) {
+                let cb_ctx = format!("{op_ctx} callback:{cb_name}[{expr}]");
+                validate_path_item_invariants(&cb_ctx, cb_item, known_security_schemes);
+            }
+        }
+    }
+}
+
 fn assert_openapi_invariants(spec: &Value) {
     assert_eq!(spec["openapi"], "3.1.0");
     assert!(spec["info"].is_object(), "info must be an object");
@@ -154,53 +239,46 @@ fn assert_openapi_invariants(spec: &Value) {
     if let Some(root_servers) = spec.get("servers") {
         validate_servers_invariants(root_servers, "root");
     }
+    let components = spec["components"]
+        .as_object()
+        .expect("components must be an object");
+    let known_security_schemes: BTreeSet<&str> = components
+        .get("securitySchemes")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if let Some(schemes) = components.get("securitySchemes").and_then(Value::as_object) {
+        assert!(
+            !schemes.is_empty(),
+            "components.securitySchemes must be omitted when empty"
+        );
+        for (name, scheme) in schemes {
+            validate_security_scheme_invariants(name, scheme);
+        }
+    }
+    if let Some(root_sec) = spec.get("security") {
+        validate_security_requirements_invariants(root_sec, "root", &known_security_schemes);
+    }
+
     let paths = spec["paths"].as_object().expect("paths must be an object");
     for (path, item) in paths {
         assert!(
             path.starts_with('/'),
             "OpenAPI path '{path}' must begin with '/'"
         );
-        let item_obj = item
-            .as_object()
-            .unwrap_or_else(|| panic!("path item for '{path}' must be an object"));
-        if let Some(item_servers) = item_obj.get("servers") {
-            validate_servers_invariants(item_servers, &format!("paths['{path}']"));
-        }
-        for method in [
-            "get", "put", "post", "delete", "options", "head", "patch", "trace",
-        ] {
-            if let Some(op) = item_obj.get(method) {
-                validate_operation_invariants(method, path, op);
-                if let Some(op_servers) = op.get("servers") {
-                    validate_servers_invariants(op_servers, &format!("{method} {path}"));
-                }
-            }
-        }
-        if let Some(params) = item_obj.get("parameters").and_then(Value::as_array) {
-            for param in params {
-                validate_parameter_invariants(param);
-            }
-        }
+        validate_path_item_invariants(path, item, &known_security_schemes);
     }
 
     if let Some(webhooks) = spec.get("webhooks").and_then(Value::as_object) {
         for (hook_name, item) in webhooks {
-            let item_obj = item
-                .as_object()
-                .unwrap_or_else(|| panic!("webhook item for '{hook_name}' must be an object"));
-            for method in [
-                "get", "put", "post", "delete", "options", "head", "patch", "trace",
-            ] {
-                if let Some(op) = item_obj.get(method) {
-                    validate_operation_invariants(method, &format!("webhook:{hook_name}"), op);
-                }
-            }
+            validate_path_item_invariants(
+                &format!("webhook:{hook_name}"),
+                item,
+                &known_security_schemes,
+            );
         }
     }
 
-    let components = spec["components"]
-        .as_object()
-        .expect("components must be an object");
     let schemas = components["schemas"]
         .as_object()
         .expect("components.schemas must be an object");
@@ -265,6 +343,13 @@ fn assert_openapi_invariants(spec: &Value) {
             assert!(
                 known_headers.contains(target),
                 "dangling header $ref '#/components/headers/{target}'"
+            );
+            return;
+        }
+        if let Some(target) = r.strip_prefix("#/components/securitySchemes/") {
+            assert!(
+                known_security_schemes.contains(target),
+                "dangling securityScheme $ref '#/components/securitySchemes/{target}'"
             );
             return;
         }
@@ -1538,6 +1623,743 @@ fn ucp_verticals_schema_dir_matches_generate_types_catalog_parity() {
             assert!(spec["components"]["schemas"].get(k).is_some());
         }
     }
+}
+
+fn schema_op(op_id: &str, schema_key: &str, security: Option<Value>) -> Value {
+    let schema_ref = json!({ "$ref": format!("#/components/schemas/{schema_key}") });
+    let mut op = json!({
+        "operationId": op_id,
+        "responses": {
+            "200": {
+                "description": "OK",
+                "content": { "application/json": { "schema": schema_ref } }
+            }
+        }
+    });
+    if let Some(sec) = security {
+        op["security"] = sec;
+    }
+    op
+}
+
+fn single_svc_profile(tpl: &str, cap_name: &str, cap_schema: &str) -> Value {
+    json!({
+        "ucp": {
+            "version": "2026-08-25",
+            "services": {
+                "dev.example.alpha": [{
+                    "version": "2026-08-25",
+                    "transport": "rest",
+                    "endpoint": "https://api.example.com",
+                    "schema": tpl
+                }]
+            },
+            "capabilities": {
+                cap_name: [{ "version": "2026-08-25", "schema": cap_schema }]
+            }
+        }
+    })
+}
+
+#[test]
+fn profile_mode_merges_and_prunes_security_schemes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |rel: &str, v: Value| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, v.to_string()).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let cap = |rel: &str, name: &str| {
+        write(
+            rel,
+            json!({ "name": name, "type": "object", "properties": { "id": { "type": "string" } } }),
+        )
+    };
+
+    let item_schema = cap("schemas/alpha/item.json", "dev.example.alpha.item");
+    let archive_schema = cap("schemas/alpha/archive.json", "dev.example.alpha.archive");
+    let ping_schema = cap("schemas/common/ping.json", "dev.example.common.ping");
+
+    let alpha_tpl = write(
+        "services/alpha/rest.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Alpha Service" },
+            "security": [{}, { "bearer_token": ["items:read"] }, { "header_token": [] }],
+            "paths": {
+                "/items": {
+                    "summary": "Item collection",
+                    "description": "Manage items",
+                    "parameters": [{ "name": "X-Trace", "in": "header", "required": false, "schema": { "type": "string" } }],
+                    "post": schema_op("create_item", "item", None),
+                    "get": schema_op("list_public_items", "item", Some(json!([])))
+                },
+                "/archives": {
+                    "post": schema_op("archive_item", "archive", Some(json!([{ "archive_only": [] }])))
+                }
+            },
+            "webhooks": {
+                "itemChanged": {
+                    "post": schema_op("on_item_changed", "item", Some(json!([{ "delegated_token": [] }])))
+                }
+            },
+            "components": {
+                "securitySchemes": {
+                    "bearer_token": { "type": "http", "scheme": "bearer", "description": "Primary bearer" },
+                    "header_token": { "type": "apiKey", "in": "header", "name": "X-Service-Token" },
+                    "delegated_token": { "$ref": "#/components/securitySchemes/backing_oidc" },
+                    "backing_oidc": {
+                        "type": "openIdConnect",
+                        "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"
+                    },
+                    "archive_only": { "type": "apiKey", "in": "header", "name": "X-Archive-Token" },
+                    "unused_alias": { "$ref": "#/components/securitySchemes/unused_target" },
+                    "unused_target": { "type": "apiKey", "in": "query", "name": "unused" }
+                },
+                "schemas": { "item": { "$ref": &item_schema }, "archive": { "$ref": &archive_schema } }
+            }
+        }),
+    );
+
+    let common_tpl = write(
+        "services/common/rest.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Common Service" },
+            "security": [{ "bearer_token": ["items:read"] }, { "client_cert": [] }],
+            "paths": { "/pings": { "post": schema_op("send_ping", "ping", None) } },
+            "components": {
+                "securitySchemes": {
+                    "bearer_token": { "type": "http", "scheme": "bearer", "description": "Fallback bearer" },
+                    "client_cert": { "type": "mutualTLS" },
+                    "common_unused": { "type": "apiKey", "in": "cookie", "name": "unused_session" }
+                },
+                "schemas": { "ping": { "$ref": &ping_schema } }
+            }
+        }),
+    );
+
+    let inactive_tpl = write(
+        "services/beta/rest.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Inactive Service" },
+            "security": [{ "inactive_scheme": [] }],
+            "paths": { "/beta-archives": { "get": schema_op("get_archive", "archive", None) } },
+            "components": {
+                "securitySchemes": { "inactive_scheme": { "type": "http", "scheme": "basic" } },
+                "schemas": { "archive": { "$ref": &archive_schema } }
+            }
+        }),
+    );
+
+    let svc = |ep: &str, s: &str| json!([{ "version": "2026-08-25", "transport": "rest", "endpoint": ep, "schema": s }]);
+    let profile_path = write(
+        "profile.json",
+        json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.example.beta": svc("https://beta.example.com", &inactive_tpl),
+                    "dev.example.alpha": svc("https://api.example.com", &alpha_tpl),
+                    "dev.example.common": svc("https://api.example.com", &common_tpl)
+                },
+                "capabilities": {
+                    "dev.example.alpha.item": [{ "version": "2026-08-25", "schema": item_schema }],
+                    "dev.example.common.ping": [{ "version": "2026-08-25", "schema": ping_schema }]
+                }
+            }
+        }),
+    );
+
+    let spec = generate_openapi(&GenerateOpenApiOptions::new(&profile_path)).unwrap();
+    assert_openapi_invariants(&spec);
+
+    assert_eq!(
+        spec["security"],
+        json!([{}, { "bearer_token": ["items:read"] }, { "header_token": [] }])
+    );
+    assert_eq!(
+        spec["paths"]["/pings"]["post"]["security"],
+        json!([{ "bearer_token": ["items:read"] }, { "client_cert": [] }])
+    );
+    assert_eq!(spec["paths"]["/items"]["get"]["security"], json!([]));
+    assert!(spec["paths"]["/items"]["post"].get("security").is_none());
+    assert_eq!(
+        spec["webhooks"]["itemChanged"]["post"]["security"],
+        json!([{ "delegated_token": [] }])
+    );
+
+    let schemes = spec["components"]["securitySchemes"].as_object().unwrap();
+    assert_eq!(schemes["bearer_token"]["description"], "Primary bearer");
+    for retained in [
+        "bearer_token",
+        "header_token",
+        "client_cert",
+        "delegated_token",
+        "backing_oidc",
+    ] {
+        assert!(schemes.contains_key(retained), "missing '{retained}'");
+    }
+    for pruned in [
+        "archive_only",
+        "unused_alias",
+        "unused_target",
+        "common_unused",
+        "inactive_scheme",
+    ] {
+        assert!(!schemes.contains_key(pruned), "unpruned '{pruned}'");
+    }
+}
+
+#[test]
+fn profile_mode_drops_uninherited_root_security_and_preserves_explicit_empty_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |rel: &str, v: Value| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, v.to_string()).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let item_schema = write(
+        "schemas/alpha/item.json",
+        json!({ "name": "dev.example.alpha.item", "type": "object", "properties": { "id": { "type": "string" } } }),
+    );
+    let archive_schema = write(
+        "schemas/alpha/archive.json",
+        json!({ "name": "dev.example.alpha.archive", "type": "object", "properties": { "id": { "type": "string" } } }),
+    );
+
+    let overridden_tpl = write(
+        "services/overridden.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Overridden Service" },
+            "security": [{ "root_only_token": [] }],
+            "paths": {
+                "/items": { "get": schema_op("get_public_item", "item", Some(json!([]))) },
+                "/archives": { "get": schema_op("get_archive", "archive", None) }
+            },
+            "webhooks": {
+                "itemAlert": { "post": schema_op("on_item_alert", "item", Some(json!([{ "hook_token": [] }]))) }
+            },
+            "components": {
+                "securitySchemes": {
+                    "root_only_token": { "type": "http", "scheme": "bearer" },
+                    "hook_token": { "type": "apiKey", "in": "header", "name": "X-Hook-Token" }
+                },
+                "schemas": { "item": { "$ref": &item_schema }, "archive": { "$ref": &archive_schema } }
+            }
+        }),
+    );
+    let overridden_profile = write(
+        "overridden_profile.json",
+        single_svc_profile(&overridden_tpl, "dev.example.alpha.item", &item_schema),
+    );
+    let spec = generate_openapi(&GenerateOpenApiOptions::new(&overridden_profile)).unwrap();
+    assert_openapi_invariants(&spec);
+    assert!(spec.get("security").is_none());
+    assert_eq!(spec["paths"]["/items"]["get"]["security"], json!([]));
+    assert_eq!(
+        spec["components"]["securitySchemes"],
+        json!({ "hook_token": { "type": "apiKey", "in": "header", "name": "X-Hook-Token" } })
+    );
+
+    let all_anon_tpl = write(
+        "services/all_anon.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Anonymous Service" },
+            "security": [{ "root_only_token": [] }],
+            "paths": { "/items": { "get": schema_op("get_public_item", "item", Some(json!([]))) } },
+            "components": {
+                "securitySchemes": { "root_only_token": { "type": "http", "scheme": "bearer" } },
+                "schemas": { "item": { "$ref": &item_schema } }
+            }
+        }),
+    );
+    let all_anon_profile = write(
+        "all_anon_profile.json",
+        single_svc_profile(&all_anon_tpl, "dev.example.alpha.item", &item_schema),
+    );
+    let anon_spec = generate_openapi(&GenerateOpenApiOptions::new(&all_anon_profile)).unwrap();
+    assert_openapi_invariants(&anon_spec);
+    assert!(anon_spec.get("security").is_none());
+    assert!(anon_spec["components"].get("securitySchemes").is_none());
+
+    let empty_root_tpl = write(
+        "services/empty_root.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Empty Root Security Service" },
+            "security": [],
+            "paths": { "/items": { "get": schema_op("get_item", "item", None) } },
+            "components": { "schemas": { "item": { "$ref": &item_schema } } }
+        }),
+    );
+    let empty_root_profile = write(
+        "empty_root_profile.json",
+        single_svc_profile(&empty_root_tpl, "dev.example.alpha.item", &item_schema),
+    );
+    let empty_root_spec =
+        generate_openapi(&GenerateOpenApiOptions::new(&empty_root_profile)).unwrap();
+    assert_openapi_invariants(&empty_root_spec);
+    assert_eq!(empty_root_spec["security"], json!([]));
+    assert!(empty_root_spec["components"]
+        .get("securitySchemes")
+        .is_none());
+}
+
+#[test]
+fn schema_dir_vertical_mode_preserves_precedence_and_prunes_unreachable_security_schemes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas = tmp.path().join("schemas");
+    let write = |rel: &str, v: Value| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, v.to_string()).unwrap();
+    };
+
+    write(
+        "schemas/alpha/item.json",
+        json!({ "name": "dev.example.alpha.item", "type": "object", "properties": { "id": { "type": "string" } } }),
+    );
+    write(
+        "schemas/common/ping.json",
+        json!({ "name": "dev.example.common.ping", "type": "object", "$defs": { "ping": { "type": "object", "properties": { "ok": { "type": "boolean" } } } } }),
+    );
+    write(
+        "schemas/transports/envelope.json",
+        json!({ "type": "object", "properties": { "request_id": { "type": "string" } } }),
+    );
+
+    write(
+        "services/alpha/rest.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Alpha Catalog Service" },
+            "security": [{}, { "bearer_token": [] }],
+            "paths": {
+                "/items": {
+                    "post": schema_op("create_item", "item", None),
+                    "delete": schema_op("delete_item", "item", Some(json!([{ "admin_token": [] }])))
+                }
+            },
+            "components": {
+                "securitySchemes": {
+                    "bearer_token": { "type": "http", "scheme": "bearer", "description": "Vertical bearer description" },
+                    "admin_token": { "type": "apiKey", "in": "header", "name": "X-Admin-Token" },
+                    "alpha_unused": { "type": "apiKey", "in": "query", "name": "unused_alpha" }
+                },
+                "schemas": { "item": { "$ref": "../../schemas/alpha/item.json" } }
+            }
+        }),
+    );
+
+    write(
+        "services/common/rest.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Common Catalog Service" },
+            "security": [{}, { "bearer_token": [] }, { "client_cert": [] }],
+            "paths": { "/pings": { "post": schema_op("send_ping", "ping", None) } },
+            "components": {
+                "securitySchemes": {
+                    "bearer_token": { "type": "http", "scheme": "bearer", "description": "Common bearer description" },
+                    "client_cert": { "type": "mutualTLS" },
+                    "common_unused": { "type": "apiKey", "in": "header", "name": "X-Unused-Common" }
+                },
+                "schemas": { "ping": { "$ref": "../../schemas/common/ping.json#/$defs/ping" } }
+            }
+        }),
+    );
+
+    let opts = GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("alpha");
+    let spec = generate_openapi(&opts).unwrap();
+    assert_openapi_invariants(&spec);
+    assert_types_bundle_parity(&schemas, "alpha", &spec);
+    assert!(spec["components"]["schemas"].get("Envelope").is_some());
+
+    assert_eq!(spec["security"], json!([{}, { "bearer_token": [] }]));
+    assert!(spec["paths"]["/items"]["post"].get("security").is_none());
+    assert_eq!(
+        spec["paths"]["/pings"]["post"]["security"],
+        json!([{}, { "bearer_token": [] }, { "client_cert": [] }])
+    );
+    let schemes = spec["components"]["securitySchemes"].as_object().unwrap();
+    assert_eq!(
+        schemes["bearer_token"]["description"],
+        "Vertical bearer description"
+    );
+    assert!(schemes.contains_key("admin_token"));
+    assert!(schemes.contains_key("client_cert"));
+    assert!(!schemes.contains_key("alpha_unused"));
+    assert!(!schemes.contains_key("common_unused"));
+}
+
+#[test]
+fn multi_template_root_security_isolates_defaults_across_paths_and_webhooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |rel: &str, v: Value| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, v.to_string()).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+
+    let alpha_schema = write(
+        "schemas/alpha/item.json",
+        json!({ "name": "dev.example.alpha.item", "type": "object", "properties": { "id": { "type": "string" } } }),
+    );
+    let beta_schema = write(
+        "schemas/beta/task.json",
+        json!({ "name": "dev.example.beta.task", "type": "object", "properties": { "id": { "type": "string" } } }),
+    );
+
+    let cases: &[(&str, Option<Value>, Option<Value>, bool)] = &[
+        (
+            "a_present_b_absent",
+            Some(json!([{ "scheme_a": [] }])),
+            None,
+            false,
+        ),
+        (
+            "a_present_b_empty",
+            Some(json!([{ "scheme_a": [] }])),
+            Some(json!([])),
+            false,
+        ),
+        (
+            "a_and_b_distinct",
+            Some(json!([{ "scheme_a": [] }])),
+            Some(json!([{ "scheme_b": [] }])),
+            false,
+        ),
+        (
+            "a_absent_b_present",
+            None,
+            Some(json!([{ "scheme_b": [] }])),
+            false,
+        ),
+        (
+            "a_empty_b_present",
+            Some(json!([])),
+            Some(json!([{ "scheme_b": [] }])),
+            false,
+        ),
+        (
+            "a_optional_b_mandatory",
+            Some(json!([{}, { "scheme_a": [] }])),
+            Some(json!([{ "scheme_a": [] }])),
+            false,
+        ),
+        (
+            "identical_non_empty",
+            Some(json!([{ "scheme_a": [] }])),
+            Some(json!([{ "scheme_a": [] }])),
+            true,
+        ),
+        ("a_empty_b_absent", Some(json!([])), None, true),
+        ("a_absent_b_empty", None, Some(json!([])), true),
+        ("both_absent", None, None, true),
+    ];
+
+    for (label, root_a, root_b, expect_unpinned_b) in cases {
+        let mut tpl_a = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Alpha" },
+            "paths": { "/alpha": { "post": schema_op("create_alpha", "item", None) } },
+            "webhooks": { "alphaEvent": { "post": schema_op("on_alpha", "item", None) } },
+            "components": {
+                "securitySchemes": {
+                    "scheme_a": { "type": "http", "scheme": "bearer" }
+                },
+                "schemas": { "item": { "$ref": &alpha_schema } }
+            }
+        });
+        if let Some(sec) = root_a {
+            tpl_a["security"] = sec.clone();
+        }
+
+        let mut tpl_b = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Beta" },
+            "paths": {
+                "/beta": {
+                    "post": schema_op("create_beta", "task", None),
+                    "get": schema_op("get_beta", "task", Some(json!([{ "explicit_b": [] }])))
+                }
+            },
+            "webhooks": { "betaEvent": { "post": schema_op("on_beta", "task", None) } },
+            "components": {
+                "securitySchemes": {
+                    "scheme_a": { "type": "http", "scheme": "bearer" },
+                    "scheme_b": { "type": "apiKey", "in": "header", "name": "X-Beta-Key" },
+                    "explicit_b": { "type": "mutualTLS" }
+                },
+                "schemas": { "task": { "$ref": &beta_schema } }
+            }
+        });
+        if let Some(sec) = root_b {
+            tpl_b["security"] = sec.clone();
+        }
+
+        let path_a = write(&format!("{label}/alpha.openapi.json"), tpl_a);
+        let path_b = write(&format!("{label}/beta.openapi.json"), tpl_b);
+        let profile_path = write(
+            &format!("{label}/profile.json"),
+            json!({
+                "ucp": {
+                    "version": "2026-08-25",
+                    "services": {
+                        "dev.example.alpha": [{
+                            "version": "2026-08-25",
+                            "transport": "rest",
+                            "endpoint": "https://api.example.com",
+                            "schema": path_a
+                        }],
+                        "dev.example.beta": [{
+                            "version": "2026-08-25",
+                            "transport": "rest",
+                            "endpoint": "https://api.example.com",
+                            "schema": path_b
+                        }]
+                    },
+                    "capabilities": {
+                        "dev.example.alpha.item": [{ "version": "2026-08-25", "schema": &alpha_schema }],
+                        "dev.example.beta.task": [{ "version": "2026-08-25", "schema": &beta_schema }]
+                    }
+                }
+            }),
+        );
+
+        let spec = generate_openapi(&GenerateOpenApiOptions::new(&profile_path)).unwrap();
+        assert_openapi_invariants(&spec);
+
+        let effective = |op: &Value| {
+            op.get("security")
+                .or_else(|| spec.get("security"))
+                .cloned()
+                .unwrap_or_else(|| json!([]))
+        };
+        let expected_a = root_a.clone().unwrap_or_else(|| json!([]));
+        let expected_b = root_b.clone().unwrap_or_else(|| json!([]));
+
+        let alpha_post = &spec["paths"]["/alpha"]["post"];
+        let alpha_hook = &spec["webhooks"]["alphaEvent"]["post"];
+        let beta_post = &spec["paths"]["/beta"]["post"];
+        let beta_get = &spec["paths"]["/beta"]["get"];
+        let beta_hook = &spec["webhooks"]["betaEvent"]["post"];
+
+        assert_eq!(
+            effective(alpha_post),
+            expected_a,
+            "case {label}: /alpha post"
+        );
+        assert_eq!(
+            effective(alpha_hook),
+            expected_a,
+            "case {label}: alphaEvent"
+        );
+        assert_eq!(effective(beta_post), expected_b, "case {label}: /beta post");
+        assert_eq!(effective(beta_hook), expected_b, "case {label}: betaEvent");
+        assert_eq!(
+            effective(beta_get),
+            json!([{ "explicit_b": [] }]),
+            "case {label}: /beta get explicit override"
+        );
+
+        assert!(alpha_post.get("security").is_none(), "case {label}");
+        assert!(alpha_hook.get("security").is_none(), "case {label}");
+        if *expect_unpinned_b {
+            assert!(
+                beta_post.get("security").is_none(),
+                "case {label}: identical roots must not add op-level security on /beta"
+            );
+            assert!(
+                beta_hook.get("security").is_none(),
+                "case {label}: identical roots must not add op-level security on betaEvent"
+            );
+        } else {
+            assert_eq!(beta_post["security"], expected_b, "case {label}");
+            assert_eq!(beta_hook["security"], expected_b, "case {label}");
+        }
+    }
+}
+
+#[test]
+fn callback_operations_retain_schemes_preserve_inherited_root_and_pin_template_defaults() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |rel: &str, v: Value| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, v.to_string()).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+
+    let item_schema = write(
+        "schemas/alpha/item.json",
+        json!({ "name": "dev.example.alpha.item", "type": "object", "properties": { "id": { "type": "string" } } }),
+    );
+    let job_schema = write(
+        "schemas/beta/job.json",
+        json!({ "name": "dev.example.beta.job", "type": "object", "properties": { "id": { "type": "string" } } }),
+    );
+
+    let op_with_callback =
+        |op_id: &str, schema_key: &str, op_sec: Option<Value>, cb_sec: Option<Value>| {
+            let mut parent = schema_op(op_id, schema_key, op_sec);
+            parent["callbacks"] = json!({
+                "onStatus": {
+                    "{$request.body#/callbackUrl}": {
+                        "post": schema_op("notify_status", schema_key, cb_sec)
+                    }
+                }
+            });
+            parent
+        };
+
+    // 1. Callback-only scheme is retained while uninherited root security is dropped.
+    let cb_explicit_tpl = write(
+        "cb_explicit/service.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Callback Explicit Service" },
+            "security": [{ "uninherited_root": [] }],
+            "paths": {
+                "/items": {
+                    "post": op_with_callback(
+                        "create_item",
+                        "item",
+                        Some(json!([])),
+                        Some(json!([{ "callback_hmac": [] }]))
+                    )
+                }
+            },
+            "components": {
+                "securitySchemes": {
+                    "uninherited_root": { "type": "http", "scheme": "bearer" },
+                    "callback_hmac": { "type": "apiKey", "in": "header", "name": "X-Callback-Signature" }
+                },
+                "schemas": { "item": { "$ref": &item_schema } }
+            }
+        }),
+    );
+    let cb_explicit_profile = write(
+        "cb_explicit/profile.json",
+        single_svc_profile(&cb_explicit_tpl, "dev.example.alpha.item", &item_schema),
+    );
+    let cb_explicit_spec =
+        generate_openapi(&GenerateOpenApiOptions::new(&cb_explicit_profile)).unwrap();
+    assert_openapi_invariants(&cb_explicit_spec);
+    assert!(cb_explicit_spec.get("security").is_none());
+    assert_eq!(
+        cb_explicit_spec["components"]["securitySchemes"],
+        json!({
+            "callback_hmac": { "type": "apiKey", "in": "header", "name": "X-Callback-Signature" }
+        })
+    );
+
+    // 2. Callback operation without security counts as inheriting root and keeps root alive.
+    let cb_inherits_tpl = write(
+        "cb_inherits/service.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Callback Inherits Root Service" },
+            "security": [{ "root_bearer": [] }],
+            "paths": {
+                "/items": {
+                    "post": op_with_callback("create_item", "item", Some(json!([])), None)
+                }
+            },
+            "components": {
+                "securitySchemes": {
+                    "root_bearer": { "type": "http", "scheme": "bearer" }
+                },
+                "schemas": { "item": { "$ref": &item_schema } }
+            }
+        }),
+    );
+    let cb_inherits_profile = write(
+        "cb_inherits/profile.json",
+        single_svc_profile(&cb_inherits_tpl, "dev.example.alpha.item", &item_schema),
+    );
+    let cb_inherits_spec =
+        generate_openapi(&GenerateOpenApiOptions::new(&cb_inherits_profile)).unwrap();
+    assert_openapi_invariants(&cb_inherits_spec);
+    assert_eq!(cb_inherits_spec["security"], json!([{ "root_bearer": [] }]));
+    assert!(cb_inherits_spec["components"]["securitySchemes"]
+        .get("root_bearer")
+        .is_some());
+
+    // 3. Secondary template pins its differing root onto inheriting callback inside overriding op.
+    let primary_tpl = write(
+        "cb_pin/alpha.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Alpha" },
+            "paths": { "/items": { "get": schema_op("get_item", "item", None) } },
+            "components": { "schemas": { "item": { "$ref": &item_schema } } }
+        }),
+    );
+    let secondary_tpl = write(
+        "cb_pin/beta.openapi.json",
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Beta" },
+            "security": [{ "beta_cb_root": [] }],
+            "paths": {
+                "/jobs": {
+                    "post": op_with_callback("start_job", "job", Some(json!([])), None)
+                }
+            },
+            "components": {
+                "securitySchemes": {
+                    "beta_cb_root": { "type": "mutualTLS" }
+                },
+                "schemas": { "job": { "$ref": &job_schema } }
+            }
+        }),
+    );
+    let pin_profile = write(
+        "cb_pin/profile.json",
+        json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.example.alpha": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://api.example.com",
+                        "schema": primary_tpl
+                    }],
+                    "dev.example.beta": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://api.example.com",
+                        "schema": secondary_tpl
+                    }]
+                },
+                "capabilities": {
+                    "dev.example.alpha.item": [{ "version": "2026-08-25", "schema": &item_schema }],
+                    "dev.example.beta.job": [{ "version": "2026-08-25", "schema": &job_schema }]
+                }
+            }
+        }),
+    );
+    let pin_spec = generate_openapi(&GenerateOpenApiOptions::new(&pin_profile)).unwrap();
+    assert_openapi_invariants(&pin_spec);
+    assert!(pin_spec.get("security").is_none());
+    assert_eq!(pin_spec["paths"]["/jobs"]["post"]["security"], json!([]));
+    assert_eq!(
+        pin_spec["paths"]["/jobs"]["post"]["callbacks"]["onStatus"]["{$request.body#/callbackUrl}"]
+            ["post"]["security"],
+        json!([{ "beta_cb_root": [] }])
+    );
+    assert!(pin_spec["components"]["securitySchemes"]
+        .get("beta_cb_root")
+        .is_some());
 }
 
 #[test]
