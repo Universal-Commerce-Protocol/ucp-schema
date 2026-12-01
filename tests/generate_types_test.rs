@@ -3554,3 +3554,180 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
         .get("secret_bearer")
         .is_none());
 }
+
+#[test]
+fn container_capabilities_seed_crud_and_complete_requests_with_directional_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_types = dir.path().join("common/types");
+    let shopping_dir = dir.path().join("shopping");
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&shopping_dir).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &common_types.join("flow_payload.json"),
+        &serde_json::json!({
+            "title": "Flow Payload",
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "secret": { "type": "string", "ucp_response": "omit" },
+                "audit_id": { "type": "string", "ucp_request": "omit" }
+            }
+        }),
+    );
+
+    let container_defs = serde_json::json!({
+        "create_request": {
+            "type": "object",
+            "properties": { "payload": { "$ref": "../common/types/flow_payload.json" } }
+        },
+        "create_response": {
+            "type": "object",
+            "properties": { "payload": { "$ref": "../common/types/flow_payload.json" } }
+        },
+        "update_request": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": { "type": "string" },
+                "payload": { "$ref": "../common/types/flow_payload.json" }
+            }
+        },
+        "update_response": {
+            "type": "object",
+            "properties": { "payload": { "$ref": "../common/types/flow_payload.json" } }
+        },
+        "complete_request": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": { "type": "string" },
+                "payload": { "$ref": "../common/types/flow_payload.json" }
+            }
+        },
+        "complete_response": {
+            "type": "object",
+            "properties": { "payload": { "$ref": "../common/types/flow_payload.json" } }
+        }
+    });
+
+    write_json(
+        &shopping_dir.join("flow.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.flow",
+            "$defs": container_defs
+        }),
+    );
+    write_json(
+        &shopping_dir.join("payment_flow.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.payment.flow",
+            "$defs": container_defs
+        }),
+    );
+    write_json(
+        &shopping_dir.join("cart.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.cart",
+            "title": "Cart",
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "ucp_request": { "create": "omit", "update": "required" } },
+                "payload": { "$ref": "../common/types/flow_payload.json" }
+            }
+        }),
+    );
+
+    let full = generate_types(&GenerateTypesOptions::new().schema_dir(dir.path())).unwrap();
+    assert_bundle_invariants(&full.defs);
+    for prefix in ["Flow", "Payment"] {
+        for op in ["CreateRequest", "UpdateRequest", "CompleteRequest"] {
+            assert_eq!(
+                full.defs[&format!("{prefix}{op}")]["properties"]["payload"]["$ref"],
+                format!("#/$defs/FlowPayload{op}")
+            );
+        }
+        for resp in ["CreateResponse", "UpdateResponse", "CompleteResponse"] {
+            assert_eq!(
+                full.defs[&format!("{prefix}{resp}")]["properties"]["payload"]["$ref"],
+                "#/$defs/FlowPayload"
+            );
+        }
+    }
+    assert_lacks_defs(&full.defs, &["CartCompleteRequest"]);
+
+    for (cap, active_prefix, inactive_prefix) in [
+        ("dev.ucp.shopping.flow", "Flow", "Payment"),
+        ("dev.ucp.shopping.payment.flow", "Payment", "Flow"),
+    ] {
+        let scoped = generate_types(
+            &GenerateTypesOptions::new()
+                .schema_dir(dir.path())
+                .capabilities([cap]),
+        )
+        .unwrap();
+        assert_bundle_invariants(&scoped.defs);
+        for op in ["CreateRequest", "UpdateRequest", "CompleteRequest"] {
+            assert_eq!(
+                scoped.defs[&format!("{active_prefix}{op}")]["properties"]["payload"]["$ref"],
+                format!("#/$defs/FlowPayload{op}"),
+                "capability {cap} must retain {active_prefix}{op} and align FlowPayload{op}"
+            );
+            let child = &scoped.defs[&format!("FlowPayload{op}")]["properties"];
+            assert!(child.get("secret").is_some());
+            assert!(child.get("audit_id").is_none());
+        }
+        assert!(scoped.defs["FlowPayload"]["properties"]
+            .get("secret")
+            .is_none());
+        assert!(scoped.defs["FlowPayload"]["properties"]
+            .get("audit_id")
+            .is_some());
+        assert_lacks_defs(
+            &scoped.defs,
+            &[
+                &format!("{inactive_prefix}CreateRequest"),
+                &format!("{inactive_prefix}UpdateRequest"),
+                &format!("{inactive_prefix}CompleteRequest"),
+                "PaymentFlowCreateRequest",
+                "PaymentFlowUpdateRequest",
+                "PaymentFlowCompleteRequest",
+                "Cart",
+                "CartCreateRequest",
+            ],
+        );
+    }
+
+    let cart_only = generate_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(dir.path())
+            .capabilities(["dev.ucp.shopping.cart"]),
+    )
+    .unwrap();
+    assert_bundle_invariants(&cart_only.defs);
+    assert_has_defs(
+        &cart_only.defs,
+        &[
+            "Cart",
+            "CartCreateRequest",
+            "CartUpdateRequest",
+            "FlowPayload",
+            "FlowPayloadCreateRequest",
+            "FlowPayloadUpdateRequest",
+        ],
+    );
+    assert_lacks_defs(
+        &cart_only.defs,
+        &[
+            "CartCompleteRequest",
+            "FlowPayloadCompleteRequest",
+            "FlowCreateRequest",
+            "FlowCompleteRequest",
+            "PaymentCreateRequest",
+            "PaymentCompleteRequest",
+        ],
+    );
+}

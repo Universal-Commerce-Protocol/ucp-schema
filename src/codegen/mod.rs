@@ -17,9 +17,9 @@ use crate::codegen::compose::compose_active_extensions;
 use crate::codegen::hoist::hoist_defs;
 use crate::codegen::normalizer::{
     align_directional_refs, flatten_object_allof, has_directional_annotations,
-    is_response_only_envelope, normalize_def_schema, qualify_inline_object_titles,
-    schema_supports_complete, slice_directional_schemas_with_complete, slice_single_request_schema,
-    to_pascal_case,
+    is_response_only_envelope, normalize_def_schema, qualify_container_op_name,
+    qualify_inline_object_titles, schema_supports_complete,
+    slice_directional_schemas_with_complete, slice_single_request_schema, to_pascal_case,
 };
 pub use crate::codegen::profile::{parse_profile_source, ParsedProfile, RestServiceBinding};
 use crate::codegen::reachability::{
@@ -304,21 +304,37 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
     qualify_inline_object_titles(&mut defs);
 
     // Stage 8: Empty-Object, Inlined-Mixin & Unreachable Request-Slice Pruning
-    let active_cap_root_requests: BTreeSet<String> = active_cap_indices
-        .iter()
-        .flat_map(|&idx| {
-            let stem = &loaded[idx].stem_pascal;
-            let supports_complete = root_raw_schemas
-                .get(stem)
-                .is_some_and(schema_supports_complete);
-            [
-                Some(format!("{stem}CreateRequest")),
-                Some(format!("{stem}UpdateRequest")),
-                supports_complete.then(|| format!("{stem}CompleteRequest")),
-            ]
-        })
-        .flatten()
-        .collect();
+    let mut active_cap_root_requests = BTreeSet::new();
+    for &idx in &active_cap_indices {
+        let item = &loaded[idx];
+        let stem = &item.stem_pascal;
+        if item.is_container {
+            let schema = container_schemas
+                .iter()
+                .find_map(|(path, composed)| (path == &item.path).then_some(composed))
+                .unwrap_or(&item.schema);
+            let Some(container_defs) = schema.get("$defs").and_then(Value::as_object) else {
+                continue;
+            };
+            active_cap_root_requests.extend(
+                container_defs
+                    .keys()
+                    .filter(|op_key| op_key.ends_with("_request"))
+                    .map(|op_key| qualify_container_op_name(stem, op_key)),
+            );
+            continue;
+        }
+        active_cap_root_requests.extend([
+            format!("{stem}CreateRequest"),
+            format!("{stem}UpdateRequest"),
+        ]);
+        if root_raw_schemas
+            .get(stem)
+            .is_some_and(schema_supports_complete)
+        {
+            active_cap_root_requests.insert(format!("{stem}CompleteRequest"));
+        }
+    }
     prune_empty_object_defs(&mut defs, &inlined_mixin_defs, &active_cap_root_requests);
 
     Ok(CompiledTypes {
