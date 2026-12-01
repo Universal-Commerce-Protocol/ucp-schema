@@ -568,16 +568,16 @@ fn is_non_empty_request_slice(val: &Value) -> bool {
         .get("properties")
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty());
-    let has_composition = ["allOf", "oneOf", "anyOf"].iter().any(|k| {
+    let has_composition = ["allOf", "oneOf", "anyOf", "prefixItems"].iter().any(|k| {
         obj.get(*k)
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(is_non_empty_request_slice))
     });
     let has_ref = obj.get("$ref").is_some_and(Value::is_string);
-    let has_map_values = obj
-        .get("additionalProperties")
-        .is_some_and(is_non_empty_request_slice);
-    has_props || has_composition || has_ref || has_map_values
+    let has_nested = ["additionalProperties", "items"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(is_non_empty_request_slice));
+    has_props || has_composition || has_ref || has_nested
 }
 
 pub(crate) fn update_request_slice_metadata(
@@ -2438,15 +2438,10 @@ mod tests {
             "title": "Totals",
             "type": "array",
             "items": {
-                "allOf": [
-                    { "$ref": "total.json" },
-                    {
-                        "type": "object",
-                        "properties": {
-                            "type": { "ucp_request": "omit" }
-                        }
-                    }
-                ]
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "ucp_request": "omit" }
+                }
             },
             "allOf": [
                 { "contains": { "properties": { "type": { "const": "total" } } } }
@@ -2455,6 +2450,29 @@ mod tests {
         let totals_slices = slice_directional_schemas(&totals_like, "Totals").unwrap();
         assert_eq!(totals_slices.len(), 1);
         assert_eq!(totals_slices[0].0, "Totals");
+
+        // Array schema whose items reference another schema keeps its request slices
+        let list_like = json!({ "type": "array", "items": { "$ref": "#/$defs/Thing" } });
+        let list_names: Vec<String> = slice_directional_schemas(&list_like, "ThingList")
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            list_names,
+            [
+                "ThingListCreateRequest",
+                "ThingListUpdateRequest",
+                "ThingList"
+            ]
+        );
+        let tuple_like = json!({ "type": "array", "prefixItems": [{ "$ref": "#/$defs/Thing" }] });
+        assert_eq!(
+            slice_directional_schemas(&tuple_like, "ThingPair")
+                .unwrap()
+                .len(),
+            3
+        );
 
         // Schema without description receives default request description without trailing space,
         // and internal #/$defs/base is qualified with base_name ("ItemBase"), not slice_name

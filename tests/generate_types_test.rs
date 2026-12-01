@@ -2923,3 +2923,170 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
         );
     }
 }
+
+#[test]
+fn transitive_directional_slicing_emits_request_slices_for_array_and_map_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_types = dir.path().join("common/types");
+    let shopping_types = dir.path().join("shopping/types");
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&shopping_types).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &common_types.join("thing.json"),
+        &serde_json::json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "secret": { "type": "string", "ucp_response": "omit" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_types.join("thing_list.json"),
+        &serde_json::json!({ "type": "array", "items": { "$ref": "../../common/types/thing.json" } }),
+    );
+    write_json(
+        &dir.path().join("shopping/widget.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.widget",
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "ucp_request": { "create": "omit", "update": "required", "complete": "required" }
+                },
+                "things": { "$ref": "types/thing_list.json" },
+                "local_things": { "$ref": "#/$defs/local_list" },
+                "thing_groups": { "$ref": "#/$defs/thing_groups" }
+            },
+            "$defs": {
+                "local_list": { "type": "array", "items": { "$ref": "../common/types/thing.json" } },
+                "thing_groups": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": { "$ref": "../common/types/thing.json" }
+                    }
+                }
+            }
+        }),
+    );
+
+    let bundle = generate_types(&GenerateTypesOptions::new().schema_dir(dir.path())).unwrap();
+    assert_bundle_invariants(&bundle.defs);
+
+    for op in ["CreateRequest", "UpdateRequest", "CompleteRequest"] {
+        let widget = &bundle.defs[&format!("Widget{op}")]["properties"];
+        let thing_ref = format!("#/$defs/Thing{op}");
+        for (prop, list) in [("things", "ThingList"), ("local_things", "LocalList")] {
+            let list_slice = format!("{list}{op}");
+            assert_eq!(widget[prop]["$ref"], format!("#/$defs/{list_slice}"));
+            assert_eq!(bundle.defs[&list_slice]["items"]["$ref"], thing_ref);
+        }
+        assert_eq!(
+            widget["thing_groups"]["$ref"],
+            format!("#/$defs/ThingGroups{op}")
+        );
+        assert_eq!(
+            bundle.defs[&format!("ThingGroups{op}")]["additionalProperties"]["items"]["$ref"],
+            thing_ref
+        );
+        assert!(bundle.defs[&format!("Thing{op}")]["properties"]
+            .get("secret")
+            .is_some());
+    }
+
+    assert_eq!(
+        bundle.defs["Widget"]["properties"]["things"]["$ref"],
+        "#/$defs/ThingList"
+    );
+    assert_eq!(bundle.defs["ThingList"]["items"]["$ref"], "#/$defs/Thing");
+    assert!(bundle.defs["Thing"]["properties"].get("secret").is_none());
+}
+
+#[test]
+fn transitive_directional_slicing_keeps_complete_requests_across_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_types = dir.path().join("common/types");
+    let shopping_dir = dir.path().join("shopping");
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&shopping_dir).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &common_types.join("thing.json"),
+        &serde_json::json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "secret": { "type": "string", "ucp_response": "omit" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_dir.join("basket.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.basket",
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "ucp_request": { "create": "omit", "update": "required" } },
+                "thing": { "$ref": "../common/types/thing.json" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_dir.join("widget.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.widget",
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "ucp_request": { "create": "omit", "update": "required", "complete": "required" }
+                },
+                "basket": { "$ref": "basket.json" }
+            }
+        }),
+    );
+
+    for caps in [vec![], vec!["dev.ucp.shopping.widget"]] {
+        let opts = GenerateTypesOptions::new()
+            .schema_dir(dir.path())
+            .capabilities(caps.clone());
+        let bundle = generate_types(&opts).unwrap();
+        assert_bundle_invariants(&bundle.defs);
+        assert_eq!(
+            bundle.defs["WidgetCompleteRequest"]["properties"]["basket"]["$ref"],
+            "#/$defs/BasketCompleteRequest",
+            "capabilities {caps:?}"
+        );
+        assert_eq!(
+            bundle.defs["BasketCompleteRequest"]["properties"]["thing"]["$ref"],
+            "#/$defs/ThingCompleteRequest"
+        );
+        assert!(bundle.defs["ThingCompleteRequest"]["properties"]
+            .get("secret")
+            .is_some());
+    }
+
+    let basket_only = generate_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(dir.path())
+            .capabilities(["dev.ucp.shopping.basket"]),
+    )
+    .unwrap();
+    assert_has_defs(
+        &basket_only.defs,
+        &["BasketCreateRequest", "BasketUpdateRequest"],
+    );
+    assert_lacks_defs(
+        &basket_only.defs,
+        &["BasketCompleteRequest", "ThingCompleteRequest"],
+    );
+}

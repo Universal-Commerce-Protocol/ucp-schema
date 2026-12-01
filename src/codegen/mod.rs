@@ -276,17 +276,11 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
 
     // Stage 5: Transitive Directional Slicing & Base Normalization
     let directional_names = compute_directional_schema_names(&root_raw_schemas);
-    let active_cap_stems: BTreeSet<&str> = active_cap_indices
-        .iter()
-        .map(|&idx| loaded[idx].stem_pascal.as_str())
-        .collect();
     for (base_name, raw_schema) in &root_raw_schemas {
         if directional_names.contains(base_name) {
             sliced_base_names.insert(base_name.clone());
-            let include_complete = !active_cap_stems.contains(base_name.as_str())
-                || schema_supports_complete(raw_schema);
             for (slice_name, slice_val) in
-                slice_directional_schemas_with_complete(raw_schema, base_name, include_complete)?
+                slice_directional_schemas_with_complete(raw_schema, base_name, true)?
             {
                 defs.insert(slice_name, slice_val);
             }
@@ -312,12 +306,16 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
         .iter()
         .flat_map(|&idx| {
             let stem = &loaded[idx].stem_pascal;
+            let supports_complete = root_raw_schemas
+                .get(stem)
+                .is_some_and(schema_supports_complete);
             [
-                format!("{stem}CreateRequest"),
-                format!("{stem}UpdateRequest"),
-                format!("{stem}CompleteRequest"),
+                Some(format!("{stem}CreateRequest")),
+                Some(format!("{stem}UpdateRequest")),
+                supports_complete.then(|| format!("{stem}CompleteRequest")),
             ]
         })
+        .flatten()
         .collect();
     prune_empty_object_defs(&mut defs, &inlined_mixin_defs, &active_cap_root_requests);
 
