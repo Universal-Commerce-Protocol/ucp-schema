@@ -4,8 +4,9 @@
 //! or discovered from `<schema_dir>/../services` for a `--vertical`) to Layer 1's
 //! compiled schemas (`compile_types`), pruning inactive routes, rewriting template
 //! wrapper aliases to canonical `#/components/schemas/<Name>` references, and
-//! pruning unused parameters and headers (`components.schemas` is pruned to route
-//! reachability in `--profile` mode and retained in full in `--schema-dir` mode).
+//! pruning unused parameters, headers, and security schemes (`components.schemas`
+//! is pruned to route reachability in `--profile` mode and retained in full in
+//! `--schema-dir` mode).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -95,11 +96,13 @@ struct MergedTemplates {
     openapi_version: String,
     info: Value,
     default_servers: Vec<Value>,
+    security: Option<Vec<Value>>,
     paths: Map<String, Value>,
     path_servers: BTreeMap<String, Vec<Value>>,
     webhooks: Map<String, Value>,
     parameters: Map<String, Value>,
     headers: Map<String, Value>,
+    security_schemes: Map<String, Value>,
 }
 
 /// Rewrite all local `#/$defs/<Name>` references in a JSON Schema or OpenAPI AST
@@ -186,28 +189,21 @@ pub fn generate_openapi(options: &GenerateOpenApiOptions) -> Result<Value, Codeg
     }
 
     prune_unreachable_components(
-        &merged.paths,
-        &merged.webhooks,
-        &mut merged.parameters,
-        &mut merged.headers,
+        &mut merged,
         &mut components_schemas,
         options.schema_dir.is_some(),
     );
 
+    let default_servers = std::mem::take(&mut merged.default_servers);
     let servers = resolve_root_and_path_servers(
         &mut merged.paths,
         &merged.path_servers,
-        merged.default_servers,
+        default_servers,
         options,
     );
     Ok(assemble_openapi_document(
-        merged.openapi_version,
-        merged.info,
+        merged,
         servers,
-        merged.paths,
-        merged.webhooks,
-        merged.parameters,
-        merged.headers,
         components_schemas,
     ))
 }
@@ -369,13 +365,23 @@ fn load_bind_and_merge_templates(
             continue;
         }
 
+        let template_security = root_obj.get("security").and_then(Value::as_array);
         if first_active_service.is_none() {
             merged.openapi_version = template_ver;
             merged.info = service_info;
             merged.default_servers = binding_servers.clone();
+            merged.security = template_security.cloned();
             first_active_service = Some(binding.service_name.clone());
         } else if first_active_service.as_deref() == Some(binding.service_name.as_str()) {
             append_unique_servers(&mut merged.default_servers, &binding_servers);
+        }
+
+        let own_security = template_security.map_or(&[][..], Vec::as_slice);
+        if own_security != merged.security.as_deref().unwrap_or_default() {
+            let pinned = Value::Array(own_security.to_vec());
+            for item in svc_paths.values_mut().chain(svc_webhooks.values_mut()) {
+                pin_inherited_security(item, &pinned);
+            }
         }
 
         for (path_key, path_item) in svc_paths {
@@ -405,6 +411,7 @@ fn load_bind_and_merge_templates(
         if let Some(comp) = components {
             extend_object_map(&mut merged.parameters, comp.get("parameters"));
             extend_object_map(&mut merged.headers, comp.get("headers"));
+            extend_object_map(&mut merged.security_schemes, comp.get("securitySchemes"));
         }
     }
 
@@ -488,6 +495,31 @@ fn extend_object_map(dst: &mut Map<String, Value>, src: Option<&Value>) {
     };
     for (k, v) in obj {
         dst.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
+/// Pin `security` onto every operation of `path_item` (including callback
+/// operations) that would otherwise inherit the merged root `security`.
+fn pin_inherited_security(path_item: &mut Value, security: &Value) {
+    let Some(item) = path_item.as_object_mut() else {
+        return;
+    };
+    for method in HTTP_METHODS {
+        let Some(op_obj) = item.get_mut(*method).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        op_obj.entry("security").or_insert_with(|| security.clone());
+        let Some(callbacks) = op_obj.get_mut("callbacks").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for cb in callbacks.values_mut() {
+            let Some(cb_obj) = cb.as_object_mut().filter(|m| !m.contains_key("$ref")) else {
+                continue;
+            };
+            for (_, callback_item) in cb_obj.iter_mut().filter(|(k, _)| !k.starts_with("x-")) {
+                pin_inherited_security(callback_item, security);
+            }
+        }
     }
 }
 
@@ -735,52 +767,123 @@ fn resolve_directional_target<'a>(
 }
 
 fn prune_unreachable_components(
-    paths: &Map<String, Value>,
-    webhooks: &Map<String, Value>,
-    parameters: &mut Map<String, Value>,
-    headers: &mut Map<String, Value>,
+    merged: &mut MergedTemplates,
     schemas: &mut BTreeMap<String, Value>,
     retain_all_schemas: bool,
 ) {
     let mut reachable_params = BTreeSet::new();
     let mut reachable_headers = BTreeSet::new();
     let mut reachable_schemas = BTreeSet::new();
+    let mut reachable_security_schemes = BTreeSet::new();
+    let mut inherits_root_security = false;
 
-    for val in paths.values().chain(webhooks.values()) {
+    for val in merged.paths.values().chain(merged.webhooks.values()) {
         collect_component_refs(val, "#/components/parameters/", &mut reachable_params);
         collect_component_refs(val, "#/components/headers/", &mut reachable_headers);
         collect_component_refs(val, "#/components/schemas/", &mut reachable_schemas);
+        inherits_root_security |= collect_operation_security(val, &mut reachable_security_schemes);
     }
 
-    parameters.retain(|k, _| reachable_params.contains(k));
-    for param_val in parameters.values() {
+    if inherits_root_security {
+        if let Some(reqs) = merged.security.as_deref() {
+            collect_security_requirement_keys(reqs, &mut reachable_security_schemes);
+        }
+    } else {
+        merged.security = None;
+    }
+
+    expand_transitive_refs(
+        "#/components/securitySchemes/",
+        &mut reachable_security_schemes,
+        |k| merged.security_schemes.get(k),
+    );
+    merged
+        .security_schemes
+        .retain(|k, _| reachable_security_schemes.contains(k));
+
+    merged
+        .parameters
+        .retain(|k, _| reachable_params.contains(k));
+    for param_val in merged.parameters.values() {
         collect_component_refs(param_val, "#/components/headers/", &mut reachable_headers);
         collect_component_refs(param_val, "#/components/schemas/", &mut reachable_schemas);
     }
 
-    headers.retain(|k, _| reachable_headers.contains(k));
+    merged.headers.retain(|k, _| reachable_headers.contains(k));
     if retain_all_schemas {
         return;
     }
-    for header_val in headers.values() {
+    for header_val in merged.headers.values() {
         collect_component_refs(header_val, "#/components/schemas/", &mut reachable_schemas);
     }
 
-    let mut queue: VecDeque<String> = reachable_schemas.iter().cloned().collect();
-    while let Some(schema_name) = queue.pop_front() {
-        let Some(schema_val) = schemas.get(&schema_name) else {
+    expand_transitive_refs("#/components/schemas/", &mut reachable_schemas, |k| {
+        schemas.get(k)
+    });
+    schemas.retain(|k, _| reachable_schemas.contains(k));
+}
+
+/// Collect scheme names required by the operations of `path_item` (including
+/// callback operations), returning whether any operation inherits root `security`.
+fn collect_operation_security(path_item: &Value, out: &mut BTreeSet<String>) -> bool {
+    let Some(item) = path_item.as_object() else {
+        return false;
+    };
+    let mut inherits_root = false;
+    for method in HTTP_METHODS {
+        let Some(op_obj) = item.get(*method).and_then(Value::as_object) else {
+            continue;
+        };
+        match op_obj.get("security") {
+            None => inherits_root = true,
+            Some(sec) => {
+                if let Some(reqs) = sec.as_array() {
+                    collect_security_requirement_keys(reqs, out);
+                }
+            }
+        }
+        let Some(callbacks) = op_obj.get("callbacks").and_then(Value::as_object) else {
+            continue;
+        };
+        for cb in callbacks.values() {
+            let Some(cb_obj) = cb.as_object().filter(|m| !m.contains_key("$ref")) else {
+                continue;
+            };
+            for (_, callback_item) in cb_obj.iter().filter(|(k, _)| !k.starts_with("x-")) {
+                inherits_root |= collect_operation_security(callback_item, out);
+            }
+        }
+    }
+    inherits_root
+}
+
+fn collect_security_requirement_keys(reqs: &[Value], out: &mut BTreeSet<String>) {
+    for req in reqs {
+        let Some(req_obj) = req.as_object() else {
+            continue;
+        };
+        out.extend(req_obj.keys().cloned());
+    }
+}
+
+fn expand_transitive_refs<'a>(
+    prefix: &str,
+    reachable: &mut BTreeSet<String>,
+    lookup: impl Fn(&str) -> Option<&'a Value>,
+) {
+    let mut queue: VecDeque<String> = reachable.iter().cloned().collect();
+    while let Some(name) = queue.pop_front() {
+        let Some(val) = lookup(&name) else {
             continue;
         };
         let mut child_refs = BTreeSet::new();
-        collect_component_refs(schema_val, "#/components/schemas/", &mut child_refs);
+        collect_component_refs(val, prefix, &mut child_refs);
         for child in child_refs {
-            if reachable_schemas.insert(child.clone()) {
+            if reachable.insert(child.clone()) {
                 queue.push_back(child);
             }
         }
     }
-
-    schemas.retain(|k, _| reachable_schemas.contains(k));
 }
 
 fn collect_component_refs(val: &Value, prefix: &str, out: &mut BTreeSet<String>) {
@@ -857,38 +960,41 @@ fn resolve_root_and_path_servers(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_openapi_document(
-    openapi_version: String,
-    info: Value,
+    merged: MergedTemplates,
     servers: Option<Value>,
-    paths: Map<String, Value>,
-    webhooks: Map<String, Value>,
-    parameters: Map<String, Value>,
-    headers: Map<String, Value>,
     schemas: BTreeMap<String, Value>,
 ) -> Value {
     let mut root = Map::new();
-    root.insert("openapi".to_string(), Value::String(openapi_version));
+    root.insert("openapi".to_string(), Value::String(merged.openapi_version));
     root.insert(
         "jsonSchemaDialect".to_string(),
         Value::String(OAS_3_1_DIALECT.to_string()),
     );
-    root.insert("info".to_string(), info);
+    root.insert("info".to_string(), merged.info);
     if let Some(servers_val) = servers {
         root.insert("servers".to_string(), servers_val);
     }
-    root.insert("paths".to_string(), Value::Object(paths));
-    if !webhooks.is_empty() {
-        root.insert("webhooks".to_string(), Value::Object(webhooks));
+    if let Some(security_val) = merged.security {
+        root.insert("security".to_string(), Value::Array(security_val));
+    }
+    root.insert("paths".to_string(), Value::Object(merged.paths));
+    if !merged.webhooks.is_empty() {
+        root.insert("webhooks".to_string(), Value::Object(merged.webhooks));
     }
 
     let mut components = Map::new();
-    if !parameters.is_empty() {
-        components.insert("parameters".to_string(), Value::Object(parameters));
+    if !merged.security_schemes.is_empty() {
+        components.insert(
+            "securitySchemes".to_string(),
+            Value::Object(merged.security_schemes),
+        );
     }
-    if !headers.is_empty() {
-        components.insert("headers".to_string(), Value::Object(headers));
+    if !merged.parameters.is_empty() {
+        components.insert("parameters".to_string(), Value::Object(merged.parameters));
+    }
+    if !merged.headers.is_empty() {
+        components.insert("headers".to_string(), Value::Object(merged.headers));
     }
     let schemas_map: Map<String, Value> = schemas.into_iter().collect();
     components.insert("schemas".to_string(), Value::Object(schemas_map));
@@ -1074,5 +1180,118 @@ mod tests {
         );
         assert!(paths["/checkout"].get("servers").is_none());
         assert!(paths["/ask"].get("servers").is_none());
+    }
+
+    #[test]
+    fn security_pruning_and_assembly_handle_schemes_only_and_zero_operations() {
+        let mut merged = MergedTemplates {
+            openapi_version: "3.1.0".to_string(),
+            info: json!({ "title": "Service", "version": "1.0.0" }),
+            security: Some(vec![json!({ "token_auth": [] })]),
+            paths: Map::from_iter([(
+                "/ping".to_string(),
+                json!({ "get": { "responses": { "200": { "description": "OK" } } } }),
+            )]),
+            security_schemes: Map::from_iter([
+                (
+                    "token_auth".to_string(),
+                    json!({ "type": "http", "scheme": "bearer" }),
+                ),
+                (
+                    "unused_auth".to_string(),
+                    json!({ "type": "apiKey", "in": "header", "name": "X-Unused" }),
+                ),
+            ]),
+            ..MergedTemplates::default()
+        };
+        let mut schemas = BTreeMap::new();
+        prune_unreachable_components(&mut merged, &mut schemas, false);
+        let doc = assemble_openapi_document(merged, None, schemas);
+        assert_eq!(doc["security"], json!([{ "token_auth": [] }]));
+        assert_eq!(
+            doc["components"]["securitySchemes"],
+            json!({ "token_auth": { "type": "http", "scheme": "bearer" } })
+        );
+        assert_eq!(doc["components"]["schemas"], json!({}));
+
+        let mut empty_ops = MergedTemplates {
+            openapi_version: "3.1.0".to_string(),
+            info: json!({ "title": "Empty", "version": "1.0.0" }),
+            security: Some(vec![json!({ "token_auth": [] })]),
+            security_schemes: Map::from_iter([(
+                "token_auth".to_string(),
+                json!({ "type": "http", "scheme": "bearer" }),
+            )]),
+            ..MergedTemplates::default()
+        };
+        let mut empty_schemas = BTreeMap::new();
+        prune_unreachable_components(&mut empty_ops, &mut empty_schemas, false);
+        let empty_doc = assemble_openapi_document(empty_ops, None, empty_schemas);
+        assert!(empty_doc.get("security").is_none());
+        assert!(empty_doc["components"].get("securitySchemes").is_none());
+    }
+
+    #[test]
+    fn pin_and_collect_security_traverse_nested_callbacks_and_ignore_extensions() {
+        let mut path_item = json!({
+            "post": {
+                "security": [{ "outer_auth": [] }],
+                "callbacks": {
+                    "statusHook": {
+                        "{$request.body#/statusUrl}": {
+                            "post": {
+                                "callbacks": {
+                                    "ackHook": {
+                                        "{$request.body#/ackUrl}": {
+                                            "post": { "security": [{ "nested_auth": [] }] }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "x-vendor-meta": {
+                            "post": { "note": "extension object, not a path item" }
+                        }
+                    },
+                    "refHook": { "$ref": "#/components/callbacks/ExternalHook" }
+                }
+            }
+        });
+
+        let mut schemes = BTreeSet::new();
+        assert!(collect_operation_security(&path_item, &mut schemes));
+        assert_eq!(
+            schemes,
+            BTreeSet::from(["outer_auth".to_string(), "nested_auth".to_string()])
+        );
+
+        pin_inherited_security(&mut path_item, &json!([{ "pinned_root": [] }]));
+        assert_eq!(path_item["post"]["security"], json!([{ "outer_auth": [] }]));
+        assert_eq!(
+            path_item["post"]["callbacks"]["statusHook"]["{$request.body#/statusUrl}"]["post"]
+                ["security"],
+            json!([{ "pinned_root": [] }])
+        );
+        assert_eq!(
+            path_item["post"]["callbacks"]["statusHook"]["{$request.body#/statusUrl}"]["post"]
+                ["callbacks"]["ackHook"]["{$request.body#/ackUrl}"]["post"]["security"],
+            json!([{ "nested_auth": [] }])
+        );
+        assert!(
+            path_item["post"]["callbacks"]["statusHook"]["x-vendor-meta"]["post"]
+                .get("security")
+                .is_none()
+        );
+
+        let mut after_schemes = BTreeSet::new();
+        assert!(!collect_operation_security(&path_item, &mut after_schemes));
+        assert_eq!(
+            after_schemes,
+            BTreeSet::from([
+                "outer_auth".to_string(),
+                "pinned_root".to_string(),
+                "nested_auth".to_string()
+            ])
+        );
     }
 }
