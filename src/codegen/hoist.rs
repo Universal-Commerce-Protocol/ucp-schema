@@ -35,7 +35,6 @@ pub(super) fn hoist_defs(
     active_ext_indices: &BTreeSet<usize>,
     active_capabilities: &BTreeSet<String>,
     defs: &mut SchemaMap,
-    sliced_base_names: &mut BTreeSet<String>,
 ) -> Result<(SchemaMap, Vec<(String, Value)>), CodegenError> {
     let file_renames = disambiguate_colliding_standalone_stems(loaded, reachable_indices)?;
     let standalone_type_names: BTreeSet<String> = reachable_indices
@@ -71,6 +70,7 @@ pub(super) fn hoist_defs(
         &file_renames,
     );
 
+    let mut raw_schemas = BTreeMap::new();
     let mut pending_overlays = Vec::new();
     for &idx in reachable_indices {
         let item = &loaded[idx];
@@ -90,12 +90,7 @@ pub(super) fn hoist_defs(
             ) {
                 LocalDefAction::Skip => continue,
                 LocalDefAction::RoleContainer => {
-                    hoist_self_named_role_schemas(
-                        &item.stem_pascal,
-                        def_val,
-                        defs,
-                        sliced_base_names,
-                    )?;
+                    hoist_self_named_role_schemas(&item.stem_pascal, def_val, &mut raw_schemas);
                 }
                 LocalDefAction::Overlay(target_pascal) => {
                     let mut overlay = def_val.clone();
@@ -116,20 +111,15 @@ pub(super) fn hoist_defs(
                             defs,
                         )?;
                     } else {
-                        insert_sliced_or_normalized_def(
-                            def_val,
-                            &hoisted_name,
-                            &item.stem_pascal,
-                            defs,
-                            sliced_base_names,
-                        )?;
+                        let mut prepared = def_val.clone();
+                        rewrite_refs_to_defs(&mut prepared, &hoisted_name, Some(&item.stem_pascal));
+                        raw_schemas.insert(hoisted_name, prepared);
                     }
                 }
             }
         }
     }
 
-    let mut root_raw_schemas = BTreeMap::new();
     for &idx in reachable_indices {
         let item = &loaded[idx];
         if item.is_container {
@@ -144,10 +134,10 @@ pub(super) fn hoist_defs(
             continue;
         }
         rewrite_refs_to_defs(&mut root_val, &item.stem_pascal, Some(&item.stem_pascal));
-        root_raw_schemas.insert(item.stem_pascal.clone(), root_val);
+        raw_schemas.insert(item.stem_pascal.clone(), root_val);
     }
 
-    Ok((root_raw_schemas, pending_overlays))
+    Ok((raw_schemas, pending_overlays))
 }
 
 fn classify_local_def(
@@ -550,26 +540,20 @@ fn apply_collision_renames_to_schemas(
 fn hoist_self_named_role_schemas(
     stem_pascal: &str,
     role_container: &Value,
-    defs: &mut BTreeMap<String, Value>,
-    sliced_base_names: &mut BTreeSet<String>,
-) -> Result<(), CodegenError> {
+    raw_schemas: &mut BTreeMap<String, Value>,
+) {
     let Some(obj) = role_container.as_object() else {
-        return Ok(());
+        return;
     };
     for &role_key in ROLE_SCHEMA_KEYS {
         let Some(role_val) = obj.get(role_key).filter(|v| v.is_object()) else {
             continue;
         };
         let hoisted_name = qualify_def_name(stem_pascal, role_key);
-        insert_sliced_or_normalized_def(
-            role_val,
-            &hoisted_name,
-            stem_pascal,
-            defs,
-            sliced_base_names,
-        )?;
+        let mut prepared = role_val.clone();
+        rewrite_refs_to_defs(&mut prepared, &hoisted_name, Some(stem_pascal));
+        raw_schemas.insert(hoisted_name, prepared);
     }
-    Ok(())
 }
 
 pub(super) fn insert_sliced_or_normalized_def(
@@ -706,7 +690,6 @@ mod tests {
         let active_exts = BTreeSet::new();
         let active_names = BTreeSet::from(["alpha".to_string(), "beta".to_string()]);
         let mut defs = BTreeMap::new();
-        let mut sliced_base_names = BTreeSet::new();
 
         let (root_raw, overlays) = hoist_defs(
             &mut loaded,
@@ -715,16 +698,16 @@ mod tests {
             &active_exts,
             &active_names,
             &mut defs,
-            &mut sliced_base_names,
         )
         .unwrap();
 
         assert!(overlays.is_empty());
-        assert!(defs.contains_key("AlphaSharedDetail"));
-        assert!(defs.contains_key("AlphaAlphaPrefixed"));
-        assert!(defs.contains_key("BetaSharedDetail"));
-        assert!(defs.contains_key("BetaPlatformSchema"));
-        assert!(!defs.contains_key("LineItem"));
+        assert!(defs.is_empty());
+        assert!(root_raw.contains_key("AlphaSharedDetail"));
+        assert!(root_raw.contains_key("AlphaAlphaPrefixed"));
+        assert!(root_raw.contains_key("BetaSharedDetail"));
+        assert!(root_raw.contains_key("BetaPlatformSchema"));
+        assert!(root_raw.contains_key("LineItem"));
 
         assert_eq!(
             root_raw["Alpha"]["properties"]["detail"]["$ref"],
@@ -780,7 +763,6 @@ mod tests {
 
         let reachable = BTreeSet::from([0]);
         let mut defs = BTreeMap::new();
-        let mut sliced_base_names = BTreeSet::new();
 
         hoist_defs(
             &mut loaded,
@@ -789,14 +771,12 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &mut defs,
-            &mut sliced_base_names,
         )
         .unwrap();
 
         assert!(defs.contains_key("UcpBase"));
         assert!(!defs.contains_key("UcpBaseCreateRequest"));
         assert!(!defs.contains_key("UcpBaseUpdateRequest"));
-        assert!(!sliced_base_names.contains("UcpBase"));
 
         let req_base = &defs["RequestCheckoutSchema"]["allOf"][0];
         assert!(req_base["properties"].get("version").is_some());

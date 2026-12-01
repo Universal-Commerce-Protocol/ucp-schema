@@ -7,16 +7,18 @@ pub mod profile;
 pub(crate) mod reachability;
 pub mod reify;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::codegen::compose::compose_active_extensions;
-use crate::codegen::hoist::{hoist_defs, insert_sliced_or_normalized_def};
+use crate::codegen::hoist::hoist_defs;
 use crate::codegen::normalizer::{
-    align_directional_refs, flatten_object_allof, qualify_inline_object_titles, to_pascal_case,
+    align_directional_refs, flatten_object_allof, has_directional_annotations,
+    is_response_only_envelope, normalize_def_schema, qualify_inline_object_titles,
+    schema_supports_complete, slice_directional_schemas_with_complete, to_pascal_case,
 };
 pub use crate::codegen::profile::{parse_profile_source, ParsedProfile, RestServiceBinding};
 use crate::codegen::reachability::{
@@ -251,7 +253,6 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
         &active_ext_indices,
         &active_capabilities,
         &mut defs,
-        &mut sliced_base_names,
     )?;
 
     // Stage 3: Capability & Sub-Type Extension Composition
@@ -273,15 +274,28 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
         &mut sliced_base_names,
     )?;
 
-    // Stage 5: Directional Slicing & Base Normalization
+    // Stage 5: Transitive Directional Slicing & Base Normalization
+    let directional_names = compute_directional_schema_names(&root_raw_schemas);
+    let active_cap_stems: BTreeSet<&str> = active_cap_indices
+        .iter()
+        .map(|&idx| loaded[idx].stem_pascal.as_str())
+        .collect();
     for (base_name, raw_schema) in &root_raw_schemas {
-        insert_sliced_or_normalized_def(
-            raw_schema,
-            base_name,
-            base_name,
-            &mut defs,
-            &mut sliced_base_names,
-        )?;
+        if directional_names.contains(base_name) {
+            sliced_base_names.insert(base_name.clone());
+            let include_complete = !active_cap_stems.contains(base_name.as_str())
+                || schema_supports_complete(raw_schema);
+            for (slice_name, slice_val) in
+                slice_directional_schemas_with_complete(raw_schema, base_name, include_complete)?
+            {
+                defs.insert(slice_name, slice_val);
+            }
+        } else {
+            defs.insert(
+                base_name.clone(),
+                normalize_def_schema(raw_schema, base_name, Some(base_name)),
+            );
+        }
     }
 
     // Stage 6: Directional $ref Alignment & Single-Object/Array allOf Flattening
@@ -387,44 +401,121 @@ fn align_all_directional_refs(
     }
 }
 
+fn compute_directional_schema_names(raw_schemas: &SchemaMap) -> BTreeSet<String> {
+    let mut directional = BTreeSet::new();
+    let mut reverse_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (name, schema) in raw_schemas {
+        if is_response_only_envelope(schema) {
+            continue;
+        }
+        if has_directional_annotations(schema) {
+            directional.insert(name.clone());
+        }
+        for_each_schema_object(schema, &mut |obj| {
+            let Some(target) = obj
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+            else {
+                return;
+            };
+            if target != name {
+                reverse_refs
+                    .entry(target.to_string())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        });
+    }
+
+    let mut queue: VecDeque<String> = directional.iter().cloned().collect();
+    while let Some(target) = queue.pop_front() {
+        let Some(referrers) = reverse_refs.get(&target) else {
+            continue;
+        };
+        for referrer in referrers {
+            if directional.insert(referrer.clone()) {
+                queue.push_back(referrer.clone());
+            }
+        }
+    }
+
+    directional
+}
+
+fn is_request_slice_def(name: &str) -> bool {
+    [
+        "CreateRequest",
+        "UpdateRequest",
+        "CompleteRequest",
+        "CreateRequestBase",
+        "UpdateRequestBase",
+        "CompleteRequestBase",
+    ]
+    .iter()
+    .any(|s| name.ends_with(s))
+}
+
+fn collect_local_def_refs(val: &Value, out: &mut BTreeSet<String>) {
+    for_each_schema_object(val, &mut |obj| {
+        if let Some(target) = obj
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| r.strip_prefix("#/$defs/"))
+        {
+            out.insert(target.to_string());
+        }
+    });
+}
+
 fn prune_empty_object_defs(
     defs: &mut BTreeMap<String, Value>,
     inlined_mixin_defs: &BTreeSet<String>,
     active_cap_root_requests: &BTreeSet<String>,
 ) {
     loop {
-        let mut referenced = BTreeSet::new();
-        for val in defs.values() {
-            for_each_schema_object(val, &mut |obj| {
-                if let Some(target) = obj
-                    .get("$ref")
-                    .and_then(Value::as_str)
-                    .and_then(|r| r.strip_prefix("#/$defs/"))
-                {
-                    referenced.insert(target.to_string());
-                }
-            });
-        }
         let before = defs.len();
+        let mut outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut referenced = BTreeSet::new();
+        for (name, val) in defs.iter() {
+            let mut refs = BTreeSet::new();
+            collect_local_def_refs(val, &mut refs);
+            for target in &refs {
+                if target != name {
+                    referenced.insert(target.clone());
+                }
+            }
+            outgoing.insert(name.clone(), refs);
+        }
+
         defs.retain(|name, val| {
-            if name == "ErrorResponse" || referenced.contains(name) {
-                return true;
-            }
-            if is_empty_object_schema(val) || inlined_mixin_defs.contains(name) {
-                return false;
-            }
-            let is_request_slice = [
-                "CreateRequest",
-                "UpdateRequest",
-                "CompleteRequest",
-                "CreateRequestBase",
-                "UpdateRequestBase",
-                "CompleteRequestBase",
-            ]
-            .iter()
-            .any(|s| name.ends_with(s));
-            !is_request_slice || active_cap_root_requests.contains(name)
+            name == "ErrorResponse"
+                || referenced.contains(name)
+                || !(is_empty_object_schema(val) || inlined_mixin_defs.contains(name))
         });
+
+        let mut reachable_requests = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for name in defs.keys() {
+            if (!is_request_slice_def(name) || active_cap_root_requests.contains(name))
+                && reachable_requests.insert(name.clone())
+            {
+                queue.push_back(name.clone());
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            let Some(targets) = outgoing.get(&curr) else {
+                continue;
+            };
+            for target in targets {
+                if defs.contains_key(target) && reachable_requests.insert(target.clone()) {
+                    queue.push_back(target.clone());
+                }
+            }
+        }
+
+        defs.retain(|name, _| !is_request_slice_def(name) || reachable_requests.contains(name));
         if defs.len() == before {
             break;
         }

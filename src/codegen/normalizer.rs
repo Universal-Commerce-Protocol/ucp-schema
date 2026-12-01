@@ -437,24 +437,28 @@ pub fn normalize_def_schema(schema: &Value, current_def: &str, parent_name: Opti
     val
 }
 
+pub(crate) fn is_response_only_envelope(schema: &Value) -> bool {
+    let Some(ucp_prop) = schema
+        .get("properties")
+        .and_then(|p| p.get("ucp"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    !ucp_prop.contains_key("ucp_request")
+        && ucp_prop
+            .get("$ref")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.contains("response_") || r.starts_with("#/$defs/Response"))
+}
+
 /// Returns `true` when `schema` contains any `ucp_request` or `ucp_response` annotation
 /// in schema position (ignoring instance data inside `const`, `enum`, `default`, `examples`),
 /// unless `schema` is a response-only capability envelope (`properties.ucp.$ref` points to a
 /// `response_*_schema` without `ucp_request`).
 pub fn has_directional_annotations(schema: &Value) -> bool {
-    if let Some(ucp_prop) = schema
-        .get("properties")
-        .and_then(|p| p.get("ucp"))
-        .and_then(Value::as_object)
-    {
-        if !ucp_prop.contains_key("ucp_request")
-            && ucp_prop
-                .get("$ref")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.contains("response_") || r.starts_with("#/$defs/Response"))
-        {
-            return false;
-        }
+    if is_response_only_envelope(schema) {
+        return false;
     }
     let mut found = false;
     for_each_schema_object(schema, &mut |obj| {
@@ -495,11 +499,21 @@ pub fn slice_directional_schemas(
     raw_schema: &Value,
     base_name: &str,
 ) -> Result<Vec<(String, Value)>, ResolveError> {
-    let mut out = Vec::new();
-    let supports_complete = schema_supports_complete(raw_schema);
+    slice_directional_schemas_with_complete(
+        raw_schema,
+        base_name,
+        schema_supports_complete(raw_schema),
+    )
+}
 
+pub(crate) fn slice_directional_schemas_with_complete(
+    raw_schema: &Value,
+    base_name: &str,
+    include_complete: bool,
+) -> Result<Vec<(String, Value)>, ResolveError> {
+    let mut out = Vec::new();
     let mut req_ops = vec![("CreateRequest", "create"), ("UpdateRequest", "update")];
-    if supports_complete {
+    if include_complete {
         req_ops.push(("CompleteRequest", "complete"));
     }
 
@@ -560,7 +574,10 @@ fn is_non_empty_request_slice(val: &Value) -> bool {
             .is_some_and(|a| a.iter().any(is_non_empty_request_slice))
     });
     let has_ref = obj.get("$ref").is_some_and(Value::is_string);
-    has_props || has_composition || has_ref
+    let has_map_values = obj
+        .get("additionalProperties")
+        .is_some_and(is_non_empty_request_slice);
+    has_props || has_composition || has_ref || has_map_values
 }
 
 pub(crate) fn update_request_slice_metadata(

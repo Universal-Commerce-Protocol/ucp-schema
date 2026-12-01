@@ -266,8 +266,20 @@ fn ucp_corpus_multi_extension_and_container_composition() {
     assert_has_defs(
         &bundle.defs,
         &[
+            "BuyerCreateRequest",
+            "BuyerUpdateRequest",
+            "BuyerCompleteRequest",
+            "ConsentCreateRequest",
+            "ConsentUpdateRequest",
+            "ConsentCompleteRequest",
             "ConsentPurpose",
+            "ConsentPurposeCreateRequest",
+            "ConsentPurposeUpdateRequest",
+            "ConsentPurposeCompleteRequest",
             "ConsentSegment",
+            "ConsentSegmentCreateRequest",
+            "ConsentSegmentUpdateRequest",
+            "ConsentSegmentCompleteRequest",
             "BusinessSplitPaymentsConfig",
             "PaymentSplitPaymentsBusinessSchema",
         ],
@@ -275,10 +287,6 @@ fn ucp_corpus_multi_extension_and_container_composition() {
     assert_lacks_defs(
         &bundle.defs,
         &[
-            "ConsentPurposeCreateRequest",
-            "ConsentPurposeUpdateRequest",
-            "ConsentSegmentCreateRequest",
-            "ConsentSegmentUpdateRequest",
             "FulfillmentSearchRequest",
             "FulfillmentSearchResponse",
             "FulfillmentLookupRequest",
@@ -2603,5 +2611,315 @@ fn dto_openness_and_non_string_format_normalization_preserves_validator_strictne
         for branch in corpus.defs["ValueConstraint"]["anyOf"].as_array().unwrap() {
             assert_eq!(branch["additionalProperties"], Value::Bool(false));
         }
+    }
+}
+
+#[test]
+fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_dir = dir.path().join("common");
+    let common_types = common_dir.join("types");
+    let shopping_dir = dir.path().join("shopping");
+    let shopping_types = shopping_dir.join("types");
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&shopping_types).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &dir.path().join("ucp.json"),
+        &serde_json::json!({
+            "$defs": {
+                "base": { "type": "object", "properties": { "version": { "type": "string" } } },
+                "response_checkout_schema": { "$ref": "#/$defs/base" },
+                "response_order_schema": { "$ref": "#/$defs/base" }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("payment_credential.json"),
+        &serde_json::json!({
+            "title": "Payment Credential",
+            "type": "object",
+            "required": ["type"],
+            "properties": { "type": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_types.join("postal_address.json"),
+        &serde_json::json!({
+            "title": "Postal Address",
+            "type": "object",
+            "properties": { "country": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_types.join("payment_instrument.json"),
+        &serde_json::json!({
+            "title": "Payment Instrument",
+            "type": "object",
+            "required": ["id", "handler_id", "type"],
+            "properties": {
+                "id": { "type": "string" },
+                "handler_id": { "type": "string" },
+                "type": { "type": "string" },
+                "billing_address": { "$ref": "postal_address.json" },
+                "credential": {
+                    "$ref": "payment_credential.json",
+                    "ucp_response": "omit"
+                }
+            },
+            "$defs": {
+                "selected_payment_instrument": {
+                    "title": "Selected Payment Instrument",
+                    "allOf": [
+                        { "$ref": "#" },
+                        {
+                            "type": "object",
+                            "properties": { "selected": { "type": "boolean" } }
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("payment.json"),
+        &serde_json::json!({
+            "title": "Payment",
+            "type": "object",
+            "properties": {
+                "instruments": {
+                    "type": "array",
+                    "items": { "$ref": "payment_instrument.json#/$defs/selected_payment_instrument" }
+                }
+            }
+        }),
+    );
+    write_json(
+        &common_dir.join("payment_split_payments.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.common.payment.split_payments",
+            "title": "Payment Split Payments Extension",
+            "$defs": {
+                "payment_instrument": {
+                    "allOf": [
+                        { "$ref": "types/payment_instrument.json" },
+                        {
+                            "type": "object",
+                            "properties": { "amount": { "type": "integer" } }
+                        }
+                    ]
+                },
+                "dev.ucp.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "../shopping/checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "payment": {
+                                    "type": "object",
+                                    "properties": {
+                                        "instruments": {
+                                            "type": "array",
+                                            "items": { "$ref": "#/$defs/payment_instrument" },
+                                            "ucp_request": {
+                                                "create": "optional",
+                                                "update": "optional",
+                                                "complete": "required"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+
+    // Self-reference and mutual $ref cycle OUTSIDE directional cone
+    write_json(
+        &shopping_types.join("node_a.json"),
+        &serde_json::json!({
+            "title": "Node A",
+            "type": "object",
+            "properties": {
+                "self_ref": { "$ref": "#" },
+                "next": { "$ref": "node_b.json" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_types.join("node_b.json"),
+        &serde_json::json!({
+            "title": "Node B",
+            "type": "object",
+            "properties": { "prev": { "$ref": "node_a.json" } }
+        }),
+    );
+
+    // Self-reference and mutual $ref cycle INSIDE directional cone (omitted on complete)
+    write_json(
+        &shopping_types.join("group_node.json"),
+        &serde_json::json!({
+            "title": "Group Node",
+            "type": "object",
+            "properties": {
+                "secret": { "type": "string", "ucp_response": "omit" },
+                "children": { "type": "array", "items": { "$ref": "#" } },
+                "peer": { "$ref": "peer_node.json" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_types.join("peer_node.json"),
+        &serde_json::json!({
+            "title": "Peer Node",
+            "type": "object",
+            "properties": { "group": { "$ref": "group_node.json" } }
+        }),
+    );
+
+    write_json(
+        &shopping_dir.join("checkout.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.checkout",
+            "title": "Checkout",
+            "type": "object",
+            "required": ["ucp", "id"],
+            "properties": {
+                "ucp": { "$ref": "../ucp.json#/$defs/response_checkout_schema", "ucp_request": "omit" },
+                "id": {
+                    "type": "string",
+                    "ucp_request": { "create": "omit", "update": "required", "complete": "omit" }
+                },
+                "payment": {
+                    "$ref": "../common/types/payment.json",
+                    "ucp_request": { "create": "optional", "update": "optional", "complete": "required" }
+                },
+                "address": { "$ref": "../common/types/postal_address.json", "ucp_request": "optional" },
+                "graph": { "$ref": "types/node_a.json", "ucp_request": "optional" },
+                "group": {
+                    "$ref": "types/group_node.json",
+                    "ucp_request": { "create": "optional", "update": "optional", "complete": "omit" }
+                }
+            }
+        }),
+    );
+    write_json(
+        &shopping_dir.join("order.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.order",
+            "title": "Order",
+            "type": "object",
+            "required": ["ucp", "id"],
+            "properties": {
+                "ucp": { "$ref": "../ucp.json#/$defs/response_order_schema" },
+                "id": { "type": "string" },
+                "payment": { "$ref": "../common/types/payment.json" }
+            }
+        }),
+    );
+
+    for with_split in [false, true] {
+        let mut opts = GenerateTypesOptions::new()
+            .schema_dir(dir.path())
+            .capabilities(["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"]);
+        if with_split {
+            opts = opts.extensions(["dev.ucp.common.payment.split_payments"]);
+        }
+
+        let bundle = generate_types(&opts).unwrap();
+        assert_bundle_invariants(&bundle.defs);
+
+        for op in ["CreateRequest", "UpdateRequest", "CompleteRequest"] {
+            let checkout_slice = &bundle.defs[&format!("Checkout{op}")];
+            let pay_name = format!("Payment{op}");
+            let inst_name = format!("SelectedPaymentInstrument{op}");
+            assert_eq!(
+                checkout_slice["properties"]["payment"]["$ref"],
+                format!("#/$defs/{pay_name}")
+            );
+            assert_eq!(
+                bundle.defs[&pay_name]["properties"]["instruments"]["items"]["$ref"],
+                format!("#/$defs/{inst_name}")
+            );
+            assert_eq!(
+                bundle.defs[&inst_name]["properties"]["credential"]["$ref"],
+                "#/$defs/PaymentCredential",
+                "{inst_name} must preserve credential on requests"
+            );
+            assert!(bundle.defs[&inst_name]["properties"]
+                .get("selected")
+                .is_some());
+            assert_eq!(
+                bundle.defs[&inst_name]["properties"]
+                    .get("amount")
+                    .is_some(),
+                with_split
+            );
+        }
+
+        assert_eq!(
+            bundle.defs["Checkout"]["properties"]["payment"]["$ref"],
+            "#/$defs/Payment"
+        );
+        assert_eq!(
+            bundle.defs["Payment"]["properties"]["instruments"]["items"]["$ref"],
+            "#/$defs/SelectedPaymentInstrument"
+        );
+        assert!(
+            bundle.defs["SelectedPaymentInstrument"]["properties"]
+                .get("credential")
+                .is_none(),
+            "SelectedPaymentInstrument response must omit credential"
+        );
+        assert_eq!(
+            bundle.defs["Order"]["properties"]["payment"]["$ref"],
+            "#/$defs/Payment"
+        );
+
+        // Cyclic directional schemas align recursively and prune unreachable CompleteRequest cycle
+        assert_eq!(
+            bundle.defs["GroupNodeCreateRequest"]["properties"]["children"]["items"]["$ref"],
+            "#/$defs/GroupNodeCreateRequest"
+        );
+        assert_eq!(
+            bundle.defs["GroupNodeCreateRequest"]["properties"]["peer"]["$ref"],
+            "#/$defs/PeerNodeCreateRequest"
+        );
+        assert!(bundle.defs["GroupNodeCreateRequest"]["properties"]
+            .get("secret")
+            .is_some());
+        assert!(bundle.defs["GroupNode"]["properties"]
+            .get("secret")
+            .is_none());
+
+        // Types outside the directional cone and response-only envelopes are never sliced
+        assert_lacks_defs(
+            &bundle.defs,
+            &[
+                "PaymentCredentialCreateRequest",
+                "PaymentCredentialUpdateRequest",
+                "PaymentCredentialCompleteRequest",
+                "PostalAddressCreateRequest",
+                "PostalAddressUpdateRequest",
+                "PostalAddressCompleteRequest",
+                "NodeACreateRequest",
+                "NodeAUpdateRequest",
+                "NodeACompleteRequest",
+                "NodeBCreateRequest",
+                "NodeBUpdateRequest",
+                "NodeBCompleteRequest",
+                "OrderCreateRequest",
+                "OrderUpdateRequest",
+                "OrderCompleteRequest",
+                "GroupNodeCompleteRequest",
+                "PeerNodeCompleteRequest",
+            ],
+        );
     }
 }

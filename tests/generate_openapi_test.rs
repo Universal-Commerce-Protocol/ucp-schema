@@ -1539,3 +1539,253 @@ fn ucp_verticals_schema_dir_matches_generate_types_catalog_parity() {
         }
     }
 }
+
+#[test]
+fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas = tmp.path().join("schemas");
+    let common_types = schemas.join("common/types");
+    let shopping = schemas.join("shopping");
+    let services_shopping = tmp.path().join("services/shopping");
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&shopping).unwrap();
+    std::fs::create_dir_all(&services_shopping).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &schemas.join("ucp.json"),
+        &json!({
+            "$defs": {
+                "base": { "type": "object", "properties": { "version": { "type": "string" } } },
+                "response_checkout_schema": { "$ref": "#/$defs/base" }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("error_response.json"),
+        &json!({
+            "title": "Error Response",
+            "type": "object",
+            "properties": { "message": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_types.join("payment_credential.json"),
+        &json!({
+            "title": "Payment Credential",
+            "type": "object",
+            "required": ["type"],
+            "properties": { "type": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_types.join("payment_instrument.json"),
+        &json!({
+            "title": "Payment Instrument",
+            "type": "object",
+            "required": ["id", "handler_id", "type"],
+            "properties": {
+                "id": { "type": "string" },
+                "handler_id": { "type": "string" },
+                "type": { "type": "string" },
+                "credential": {
+                    "$ref": "payment_credential.json",
+                    "ucp_response": "omit"
+                }
+            },
+            "$defs": {
+                "selected_payment_instrument": {
+                    "title": "Selected Payment Instrument",
+                    "allOf": [
+                        { "$ref": "#" },
+                        {
+                            "type": "object",
+                            "properties": { "selected": { "type": "boolean" } }
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("payment.json"),
+        &json!({
+            "title": "Payment",
+            "type": "object",
+            "properties": {
+                "instruments": {
+                    "type": "array",
+                    "items": { "$ref": "payment_instrument.json#/$defs/selected_payment_instrument" }
+                }
+            }
+        }),
+    );
+    write_json(
+        &shopping.join("checkout.json"),
+        &json!({
+            "name": "dev.ucp.shopping.checkout",
+            "title": "Checkout",
+            "type": "object",
+            "required": ["ucp", "id"],
+            "properties": {
+                "ucp": { "$ref": "../ucp.json#/$defs/response_checkout_schema", "ucp_request": "omit" },
+                "id": {
+                    "type": "string",
+                    "ucp_request": { "create": "omit", "update": "required", "complete": "omit" }
+                },
+                "payment": {
+                    "$ref": "../common/types/payment.json",
+                    "ucp_request": { "create": "optional", "update": "optional", "complete": "required" }
+                }
+            }
+        }),
+    );
+
+    let tpl_path = services_shopping.join("rest.openapi.json");
+    write_json(
+        &tpl_path,
+        &json!({
+            "openapi": "3.1.0",
+            "info": { "title": "UCP Shopping Service", "version": "2026-08-25" },
+            "servers": [{ "url": "https://merchant.example.com/ucp" }],
+            "paths": {
+                "/checkout-sessions": {
+                    "post": {
+                        "operationId": "create_checkout",
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout" } } }
+                        },
+                        "responses": {
+                            "201": {
+                                "description": "Created",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout_response" } } }
+                            }
+                        }
+                    }
+                },
+                "/checkout-sessions/{id}": {
+                    "get": {
+                        "operationId": "get_checkout",
+                        "responses": {
+                            "200": {
+                                "description": "OK",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout_response" } } }
+                            }
+                        }
+                    },
+                    "put": {
+                        "operationId": "update_checkout",
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout" } } }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "Updated",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout_response" } } }
+                            }
+                        }
+                    }
+                },
+                "/checkout-sessions/{id}/complete": {
+                    "post": {
+                        "operationId": "complete_checkout",
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout" } } }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "Completed",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout_response" } } }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "checkout": { "$ref": "../../schemas/shopping/checkout.json" },
+                    "checkout_response": {
+                        "oneOf": [
+                            { "$ref": "../../schemas/shopping/checkout.json" },
+                            { "$ref": "../../schemas/common/types/error_response.json" }
+                        ]
+                    }
+                }
+            }
+        }),
+    );
+
+    let profile_path = tmp.path().join("profile.json");
+    write_json(
+        &profile_path,
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://merchant.example.com/ucp",
+                        "schema": tpl_path.to_str().unwrap()
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{
+                        "version": "2026-08-25",
+                        "schema": shopping.join("checkout.json").to_str().unwrap()
+                    }]
+                }
+            }
+        }),
+    );
+
+    for spec in [
+        generate_openapi(&GenerateOpenApiOptions::new(profile_path.to_str().unwrap())).unwrap(),
+        generate_openapi(&GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("shopping"))
+            .unwrap(),
+    ] {
+        assert_openapi_invariants(&spec);
+        let comp = &spec["components"]["schemas"];
+
+        for (path, method, suffix) in [
+            ("/checkout-sessions", "post", "CreateRequest"),
+            ("/checkout-sessions/{id}", "put", "UpdateRequest"),
+            (
+                "/checkout-sessions/{id}/complete",
+                "post",
+                "CompleteRequest",
+            ),
+        ] {
+            let checkout_name = format!("Checkout{suffix}");
+            let pay_name = format!("Payment{suffix}");
+            let inst_name = format!("SelectedPaymentInstrument{suffix}");
+            assert_eq!(
+                spec["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
+                    ["$ref"],
+                format!("#/components/schemas/{checkout_name}")
+            );
+            assert_eq!(
+                comp[&checkout_name]["properties"]["payment"]["$ref"],
+                format!("#/components/schemas/{pay_name}")
+            );
+            assert_eq!(
+                comp[&pay_name]["properties"]["instruments"]["items"]["$ref"],
+                format!("#/components/schemas/{inst_name}")
+            );
+            assert_eq!(
+                comp[&inst_name]["properties"]["credential"]["$ref"],
+                "#/components/schemas/PaymentCredential"
+            );
+        }
+
+        assert!(comp["SelectedPaymentInstrument"]["properties"]
+            .get("credential")
+            .is_none());
+        assert!(comp.get("PaymentCredentialCreateRequest").is_none());
+    }
+}
