@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.1.0](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.0.0...v2.1.0) (2026-12-01)
+
+
+### Features
+
+* **openapi:** add directory-scoped full-vertical OpenAPI 3.1 catalog mode ([#107](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/107)) ([041bb6f](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/041bb6f7c6b071a121f5edd2b2eeb89f5c66011b))
+* **openapi:** preserve, merge, and prune OpenAPI security schemes ([#109](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/109)) ([673ed6f](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/673ed6fda03f3a0b50d37ce3ca34c31294600201)), closes [#108](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/108)
+* **validator:** enable Draft 2020-12 format assertions and stdin payload input ([#106](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/106)) ([de361ac](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/de361ac40bdc597456d68f15902d3ff12d877fd2))
+
+
+### Bug Fixes
+
+* **codegen:** propagate directional slicing across transitive schema refs ([#110](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/110)) ([eaa9ae9](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/eaa9ae9a6aa498a4da3103cb23606a7ce5e6b596))
+* lint refs and annotations in schemas named with instance keywords ([#91](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/91)) ([0e7145f](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/0e7145ff599f10a2065c3510e5ca42ce1a99d80a))
+* **loader:** don't anchor refs inside embedded resources ([#103](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/103)) ([19d2905](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/19d29059660093f5c247b32cb4aeb55bc4db0660))
+* **openapi:** fall back to seeded defaults when template info.version or info.title is not a string ([#99](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/99)) ([65ebc57](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/65ebc5763cef5f849ef99beb6a6ee458731574f7))
+
+
+### Performance Improvements
+
+* **loader:** fetch each remote schema once per composition ([#94](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/94)) ([f030576](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/f0305762b37e82c3b73955befc84fbf6d0c3ee0e))
+
 ## [2.0.0](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v1.4.1...v2.0.0) (2026-11-13)
 
 
