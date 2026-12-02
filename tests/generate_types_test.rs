@@ -3731,3 +3731,120 @@ fn container_capabilities_seed_crud_and_complete_requests_with_directional_child
         ],
     );
 }
+
+#[test]
+fn generic_and_builtin_shadowing_defs_are_qualified_with_parent_stem() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_dir = dir.path().join("common");
+    let shopping_dir = dir.path().join("shopping");
+    let types_dir = shopping_dir.join("types");
+    std::fs::create_dir_all(&common_dir).unwrap();
+    std::fs::create_dir_all(&types_dir).unwrap();
+
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &types_dir.join("product.json"),
+        &serde_json::json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": { "id": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_dir.join("feed.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.common.feed",
+            "type": "object",
+            "$defs": {
+                "endpoint": { "type": "string", "format": "uri" },
+                "config": {
+                    "type": "object",
+                    "required": ["endpoint"],
+                    "properties": { "endpoint": { "$ref": "#/$defs/endpoint" } }
+                },
+                "file": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": { "url": { "type": "string" } }
+                },
+                "manifest": {
+                    "type": "object",
+                    "required": ["files"],
+                    "properties": {
+                        "files": {
+                            "type": "array",
+                            "items": { "$ref": "#/$defs/file" }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    write_json(
+        &shopping_dir.join("catalog_feed.json"),
+        &serde_json::json!({
+            "name": "dev.ucp.shopping.catalog.feed",
+            "$defs": {
+                "record": {
+                    "title": "Catalog Feed Record",
+                    "$ref": "types/product.json"
+                },
+                "manifest": {
+                    "title": "Catalog Feed Manifest",
+                    "allOf": [
+                        { "$ref": "../common/feed.json#/$defs/manifest" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "category": { "type": "string" }
+                            }
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+
+    let full = generate_types(&GenerateTypesOptions::new().schema_dir(dir.path())).unwrap();
+    assert_bundle_invariants(&full.defs);
+    assert_has_defs(
+        &full.defs,
+        &[
+            "CatalogFeedRecord",
+            "CatalogFeedManifest",
+            "FeedFile",
+            "FeedManifest",
+            "FeedConfig",
+            "FeedEndpoint",
+            "Product",
+        ],
+    );
+    assert_lacks_defs(&full.defs, &["Record", "File", "Manifest"]);
+    assert_eq!(full.defs["CatalogFeedRecord"]["$ref"], "#/$defs/Product");
+    assert_eq!(
+        full.defs["FeedManifest"]["properties"]["files"]["items"]["$ref"],
+        "#/$defs/FeedFile"
+    );
+    assert_eq!(
+        full.defs["CatalogFeedManifest"]["properties"]["files"]["items"]["$ref"],
+        "#/$defs/FeedFile"
+    );
+
+    // Even when common/feed.json is compiled alone without catalog_feed.json,
+    // `file` and `manifest` remain qualified as `FeedFile` and `FeedManifest`.
+    let feed_only = generate_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(dir.path())
+            .capabilities(["dev.ucp.common.feed"]),
+    )
+    .unwrap();
+    assert_bundle_invariants(&feed_only.defs);
+    assert_has_defs(
+        &feed_only.defs,
+        &["FeedFile", "FeedManifest", "FeedConfig", "FeedEndpoint"],
+    );
+    assert_lacks_defs(&feed_only.defs, &["File", "Manifest", "CatalogFeedRecord"]);
+}

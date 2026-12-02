@@ -58,11 +58,79 @@ pub fn is_reverse_domain_name(s: &str) -> bool {
         })
 }
 
-/// Returns `true` when a `$defs` key name is generic and must be qualified with its parent
-/// schema name when hoisted into the shared `#/$defs/` namespace.
+/// Returns `true` when a `$defs` key name is generic or shadows a common language built-in
+/// type and must be qualified with its parent schema name when hoisted into the shared
+/// `#/$defs/` namespace.
 pub fn is_generic_def_name(name: &str) -> bool {
-    const GENERIC: &str = "base|Base|entity|Entity|platform_schema|PlatformSchema|business_schema|BusinessSchema|response_schema|ResponseSchema|request|Request|response|Response|error|Error|config|Config|endpoint|Endpoint|quantity|Quantity";
-    !name.is_empty() && GENERIC.split('|').any(|g| g == name)
+    const GENERIC: &[&str] = &[
+        // Generic UCP schema $defs names
+        "base",
+        "Base",
+        "entity",
+        "Entity",
+        "platform_schema",
+        "PlatformSchema",
+        "business_schema",
+        "BusinessSchema",
+        "response_schema",
+        "ResponseSchema",
+        "request",
+        "Request",
+        "response",
+        "Response",
+        "error",
+        "Error",
+        "config",
+        "Config",
+        "endpoint",
+        "Endpoint",
+        "quantity",
+        "Quantity",
+        "file",
+        "File",
+        "manifest",
+        "Manifest",
+        "record",
+        "Record",
+        // Common TypeScript / cross-language built-in and utility type names
+        "array",
+        "Array",
+        "awaited",
+        "Awaited",
+        "date",
+        "Date",
+        "exclude",
+        "Exclude",
+        "extract",
+        "Extract",
+        "function",
+        "Function",
+        "map",
+        "Map",
+        "non_nullable",
+        "NonNullable",
+        "object",
+        "Object",
+        "omit",
+        "Omit",
+        "parameters",
+        "Parameters",
+        "partial",
+        "Partial",
+        "pick",
+        "Pick",
+        "promise",
+        "Promise",
+        "readonly",
+        "Readonly",
+        "required",
+        "Required",
+        "return_type",
+        "ReturnType",
+        "set",
+        "Set",
+    ];
+    !name.is_empty() && GENERIC.contains(&name)
 }
 
 /// Qualify a hoisted `$defs` entry name with `parent_pascal` when `def_key` is generic
@@ -1769,6 +1837,48 @@ mod tests {
             "endpoint",
             "Quantity",
             "quantity",
+            "File",
+            "file",
+            "Manifest",
+            "manifest",
+            "Record",
+            "record",
+            "Array",
+            "array",
+            "Awaited",
+            "awaited",
+            "Date",
+            "date",
+            "Exclude",
+            "exclude",
+            "Extract",
+            "extract",
+            "Function",
+            "function",
+            "Map",
+            "map",
+            "NonNullable",
+            "non_nullable",
+            "Object",
+            "object",
+            "Omit",
+            "omit",
+            "Parameters",
+            "parameters",
+            "Partial",
+            "partial",
+            "Pick",
+            "pick",
+            "Promise",
+            "promise",
+            "Readonly",
+            "readonly",
+            "Required",
+            "required",
+            "ReturnType",
+            "return_type",
+            "Set",
+            "set",
         ] {
             assert!(
                 is_generic_def_name(generic),
@@ -1799,6 +1909,17 @@ mod tests {
             "PermalinkEndpoint"
         );
         assert_eq!(qualify_def_name("Permalink", "config"), "PermalinkConfig");
+        assert_eq!(
+            qualify_def_name("CatalogFeed", "record"),
+            "CatalogFeedRecord"
+        );
+        assert_eq!(qualify_def_name("Feed", "file"), "FeedFile");
+        assert_eq!(qualify_def_name("Feed", "manifest"), "FeedManifest");
+        assert_eq!(
+            qualify_def_name("CatalogFeed", "manifest"),
+            "CatalogFeedManifest"
+        );
+        assert_eq!(qualify_def_name("Widget", "partial"), "WidgetPartial");
         assert_eq!(
             qualify_def_name("CatalogLookup", "lookup_variant"),
             "LookupVariant"
