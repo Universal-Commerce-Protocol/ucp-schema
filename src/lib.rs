@@ -59,6 +59,7 @@ mod compose;
 mod error;
 mod linter;
 mod loader;
+pub mod mcp;
 mod namespace;
 pub mod openapi;
 mod resolver;
@@ -83,6 +84,10 @@ pub use linter::{lint, lint_file, Diagnostic, FileResult, FileStatus, LintResult
 pub use loader::{
     bundle_refs, bundle_refs_with_url_mapping, is_url, load_schema, load_schema_auto,
     load_schema_str, navigate_fragment,
+};
+pub use mcp::{
+    compact_mcp_schema, compose_layered_op_schema, generate_mcp, CompactOptions,
+    GenerateMcpOptions, McpToolSpec, McpToolsDoc,
 };
 pub use namespace::{reverse_labels, validate_binding, BindingError};
 pub use openapi::{generate_openapi, rewrite_defs_to_component_schemas, GenerateOpenApiOptions};
