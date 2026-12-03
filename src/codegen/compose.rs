@@ -722,7 +722,7 @@ pub(super) fn compose_active_extensions(
     Ok((capability_resources, container_schemas))
 }
 
-fn deref_local_mixin_refs(
+pub(super) fn deref_local_mixin_refs(
     block: &Value,
     source_schema: &Value,
     parent_pascal: &str,
@@ -1075,7 +1075,7 @@ fn compose_container_capability(
     Ok(composed)
 }
 
-fn find_referenced_container_op(
+pub(super) fn find_referenced_container_op(
     block: &Value,
     container_defs: &Map<String, Value>,
 ) -> Option<String> {

@@ -9,10 +9,11 @@ use clap::{Parser, Subcommand};
 use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
     detect_direction, extract_capabilities, extract_capabilities_from_profile,
-    extract_jsonrpc_payload, generate_openapi, generate_types, is_url, lint, load_schema,
-    load_schema_auto, load_schema_str, resolve, select_operation_schema, validate, CodegenError,
-    ComposeError, DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions,
-    GenerateTypesOptions, ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
+    extract_jsonrpc_payload, generate_layered_types, generate_openapi, generate_types, is_url,
+    lint, load_schema, load_schema_auto, load_schema_str, resolve, select_operation_schema,
+    validate, write_layered_bundle, CodegenError, ComposeError, DetectedDirection, Direction,
+    FileStatus, GenerateOpenApiOptions, GenerateTypesOptions, ResolveError, ResolveOptions,
+    SchemaBaseConfig, ValidateError,
 };
 
 /// Errors with associated CLI exit codes.
@@ -295,6 +296,18 @@ enum Commands {
         #[arg(long)]
         prune_ambient: bool,
 
+        /// Emit 1 + N layered output (manifest.json, schemas/base/types.json, schemas/extensions/<fqdn>.json)
+        #[arg(long, requires = "out_dir", conflicts_with = "output")]
+        layered: bool,
+
+        /// Output directory for --layered mode
+        #[arg(long, requires = "layered", conflicts_with = "output")]
+        out_dir: Option<PathBuf>,
+
+        /// In --layered mode, copy referenced shared leaf $defs from base into each extension file
+        #[arg(long, requires = "layered")]
+        self_contained_extensions: bool,
+
         /// Output file path (emits JSON to stdout if omitted)
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
@@ -454,6 +467,9 @@ fn main() -> ExitCode {
             schema_local_base,
             schema_remote_base,
             prune_ambient,
+            layered,
+            out_dir,
+            self_contained_extensions,
             output,
             pretty,
         } => run_generate_types(GenerateTypesArgs {
@@ -465,6 +481,9 @@ fn main() -> ExitCode {
             schema_local_base,
             schema_remote_base,
             prune_ambient,
+            layered,
+            out_dir,
+            self_contained_extensions,
             output,
             pretty,
         }),
@@ -908,6 +927,9 @@ struct GenerateTypesArgs {
     schema_local_base: Option<PathBuf>,
     schema_remote_base: Option<String>,
     prune_ambient: bool,
+    layered: bool,
+    out_dir: Option<PathBuf>,
+    self_contained_extensions: bool,
     output: Option<PathBuf>,
     pretty: bool,
 }
@@ -919,12 +941,22 @@ fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
     let mut options = GenerateTypesOptions::new()
         .capabilities(args.capabilities)
         .extensions(args.extensions)
-        .prune_ambient(args.prune_ambient);
+        .prune_ambient(args.prune_ambient)
+        .self_contained_extensions(args.self_contained_extensions);
     options.profile = args.profile;
     options.schema_dir = args.schema_dir;
     options.vertical = args.vertical;
     options.schema_local_base = args.schema_local_base;
     options.schema_remote_base = args.schema_remote_base;
+    if args.layered {
+        let out_dir = args.out_dir.ok_or_else(|| {
+            report_error(false, "--out-dir is required when --layered is set");
+            2u8
+        })?;
+        let bundle = generate_layered_types(&options).map_err(cli_err(false))?;
+        write_layered_bundle(&bundle, &out_dir, args.pretty).map_err(cli_err(false))?;
+        return Ok(());
+    }
     let bundle = generate_types(&options).map_err(cli_err(false))?;
     write_json_output(&bundle, args.output, args.pretty)
 }
