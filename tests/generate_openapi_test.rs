@@ -2852,3 +2852,409 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
         assert!(comp.get("PaymentInstrumentCompleteRequest").is_none());
     }
 }
+
+#[test]
+fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas = tmp.path().join("schemas");
+    let common_types = schemas.join("common/types");
+    let shopping = schemas.join("shopping");
+    let shopping_types = shopping.join("types");
+    let services_shopping = tmp.path().join("services/shopping");
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&shopping_types).unwrap();
+    std::fs::create_dir_all(&services_shopping).unwrap();
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &schemas.join("ucp.json"),
+        &json!({
+            "$defs": {
+                "base": { "type": "object", "properties": { "version": { "type": "string" } } },
+                "response_checkout_schema": { "$ref": "#/$defs/base" },
+                "response_catalog_schema": { "$ref": "#/$defs/base" }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("error_response.json"),
+        &json!({
+            "title": "Error Response",
+            "type": "object",
+            "properties": { "message": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_types.join("policy.json"),
+        &json!({
+            "title": "Policy",
+            "type": "object",
+            "required": ["type", "description"],
+            "properties": {
+                "type": { "type": "string" },
+                "description": { "type": "string" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_types.join("line_item.json"),
+        &json!({
+            "title": "Line Item",
+            "type": "object",
+            "required": ["id", "quantity"],
+            "properties": {
+                "id": { "type": "string", "ucp_request": { "create": "omit", "update": "optional" } },
+                "quantity": { "type": "integer" }
+            }
+        }),
+    );
+    write_json(
+        &shopping_types.join("product.json"),
+        &json!({
+            "title": "Product",
+            "type": "object",
+            "required": ["id"],
+            "properties": { "id": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &shopping.join("checkout.json"),
+        &json!({
+            "name": "dev.ucp.shopping.checkout",
+            "title": "Checkout",
+            "type": "object",
+            "required": ["ucp", "id", "line_items"],
+            "properties": {
+                "ucp": { "$ref": "../ucp.json#/$defs/response_checkout_schema", "ucp_request": "omit" },
+                "id": { "type": "string", "ucp_request": { "create": "omit", "update": "required" } },
+                "line_items": {
+                    "type": "array",
+                    "items": { "$ref": "types/line_item.json" },
+                    "ucp_request": { "create": "required", "update": "required" }
+                },
+                "policies": {
+                    "type": "array",
+                    "items": { "$ref": "../common/types/policy.json" },
+                    "ucp_request": "omit"
+                }
+            }
+        }),
+    );
+    write_json(
+        &shopping.join("catalog_search.json"),
+        &json!({
+            "name": "dev.ucp.shopping.catalog.search",
+            "$defs": {
+                "search_request": { "type": "object", "properties": { "query": { "type": "string" } } },
+                "search_response": {
+                    "type": "object",
+                    "required": ["ucp", "products"],
+                    "properties": {
+                        "ucp": { "$ref": "../ucp.json#/$defs/response_catalog_schema" },
+                        "products": { "type": "array", "items": { "$ref": "types/product.json" } },
+                        "policies": { "type": "array", "items": { "$ref": "../common/types/policy.json" } }
+                    }
+                }
+            }
+        }),
+    );
+    write_json(
+        &shopping.join("policy_return.json"),
+        &json!({
+            "name": "dev.ucp.shopping.policy.return",
+            "$defs": {
+                "return_policy": {
+                    "title": "Return Policy",
+                    "allOf": [
+                        { "$ref": "../common/types/policy.json" },
+                        {
+                            "type": "object",
+                            "required": ["type"],
+                            "properties": {
+                                "type": { "type": "string", "const": "dev.ucp.shopping.policy.return" },
+                                "window_days": { "type": "integer" }
+                            }
+                        }
+                    ]
+                },
+                "policies_item": {
+                    "allOf": [
+                        { "$ref": "../common/types/policy.json" },
+                        {
+                            "if": { "properties": { "type": { "const": "dev.ucp.shopping.policy.return" } }, "required": ["type"] },
+                            "then": { "$ref": "#/$defs/return_policy" }
+                        }
+                    ]
+                },
+                "search_response": {
+                    "allOf": [
+                        { "$ref": "catalog_search.json#/$defs/search_response" },
+                        { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } } } }
+                    ]
+                },
+                "dev.ucp.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" } } }
+                    ]
+                },
+                "dev.ucp.shopping.catalog.search": { "$defs": { "search_response": { "$ref": "#/$defs/search_response" } } }
+            }
+        }),
+    );
+    write_json(
+        &shopping.join("purchase_options.json"),
+        &json!({
+            "name": "dev.ucp.shopping.purchase_options",
+            "$defs": {
+                "subscription_policy": {
+                    "title": "Subscription Policy",
+                    "allOf": [
+                        { "$ref": "../common/types/policy.json" },
+                        {
+                            "type": "object",
+                            "required": ["type"],
+                            "properties": {
+                                "type": { "type": "string", "const": "dev.ucp.shopping.policy.subscription" }
+                            }
+                        }
+                    ]
+                },
+                "policies_item": {
+                    "allOf": [
+                        { "$ref": "../common/types/policy.json" },
+                        {
+                            "if": { "properties": { "type": { "const": "dev.ucp.shopping.policy.subscription" } }, "required": ["type"] },
+                            "then": { "$ref": "#/$defs/subscription_policy" }
+                        }
+                    ]
+                },
+                "purchase_options_line_item": {
+                    "allOf": [
+                        { "$ref": "types/line_item.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "purchase_options": { "type": "array", "items": { "type": "string" }, "ucp_request": "omit" },
+                                "selected_purchase_option_id": { "type": "string", "ucp_request": { "create": "optional", "update": "optional" } }
+                            }
+                        }
+                    ]
+                },
+                "search_response": {
+                    "allOf": [
+                        { "$ref": "catalog_search.json#/$defs/search_response" },
+                        { "type": "object", "properties": { "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" } } } }
+                    ]
+                },
+                "dev.ucp.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "line_items": { "type": "array", "items": { "$ref": "#/$defs/purchase_options_line_item" }, "ucp_request": { "create": "required", "update": "required" } },
+                                "policies": { "type": "array", "items": { "$ref": "#/$defs/policies_item" }, "ucp_request": "omit" }
+                            }
+                        }
+                    ]
+                },
+                "dev.ucp.shopping.catalog.search": { "$defs": { "search_response": { "$ref": "#/$defs/search_response" } } }
+            }
+        }),
+    );
+    write_json(
+        &shopping.join("item_inputs.json"),
+        &json!({
+            "name": "dev.ucp.shopping.item_inputs",
+            "$defs": {
+                "item_inputs_line_item": {
+                    "allOf": [
+                        { "$ref": "types/line_item.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "custom_inputs": { "type": "object", "additionalProperties": { "type": "string" } },
+                                "input_token": { "type": "string", "ucp_response": "omit" }
+                            }
+                        }
+                    ]
+                },
+                "dev.ucp.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "line_items": { "type": "array", "items": { "$ref": "#/$defs/item_inputs_line_item" }, "ucp_request": { "create": "required", "update": "required" } }
+                            }
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+
+    let tpl_path = services_shopping.join("rest.openapi.json");
+    write_json(
+        &tpl_path,
+        &json!({
+            "openapi": "3.1.0",
+            "info": { "title": "UCP Shopping Service", "version": "2026-08-25" },
+            "servers": [{ "url": "https://merchant.example.com/ucp" }],
+            "paths": {
+                "/checkout-sessions": {
+                    "post": {
+                        "operationId": "create_checkout",
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout" } } }
+                        },
+                        "responses": {
+                            "201": {
+                                "description": "Created",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout_response" } } }
+                            }
+                        }
+                    }
+                },
+                "/checkout-sessions/{id}": {
+                    "put": {
+                        "operationId": "update_checkout",
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout" } } }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "Updated",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/checkout_response" } } }
+                            }
+                        }
+                    }
+                },
+                "/catalog/search": {
+                    "post": {
+                        "operationId": "search_catalog",
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/search_request" } } }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "OK",
+                                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/search_response" } } }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "checkout": { "$ref": "../../schemas/shopping/checkout.json" },
+                    "checkout_response": {
+                        "oneOf": [
+                            { "$ref": "../../schemas/shopping/checkout.json" },
+                            { "$ref": "../../schemas/common/types/error_response.json" }
+                        ]
+                    },
+                    "search_request": { "$ref": "../../schemas/shopping/catalog_search.json#/$defs/search_request" },
+                    "search_response": { "$ref": "../../schemas/shopping/catalog_search.json#/$defs/search_response" }
+                }
+            }
+        }),
+    );
+
+    let profile_path = tmp.path().join("profile.json");
+    let s = |rel: &str| shopping.join(rel).to_string_lossy().into_owned();
+    write_json(
+        &profile_path,
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://merchant.example.com/ucp",
+                        "schema": tpl_path.to_str().unwrap()
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("checkout.json") }],
+                    "dev.ucp.shopping.catalog.search": [{ "version": "2026-08-25", "schema": s("catalog_search.json") }],
+                    "dev.ucp.shopping.policy.return": [{
+                        "version": "2026-08-25",
+                        "schema": s("policy_return.json"),
+                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.catalog.search"]
+                    }],
+                    "dev.ucp.shopping.purchase_options": [{
+                        "version": "2026-08-25",
+                        "schema": s("purchase_options.json"),
+                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.catalog.search"]
+                    }],
+                    "dev.ucp.shopping.item_inputs": [{
+                        "version": "2026-08-25",
+                        "schema": s("item_inputs.json"),
+                        "extends": "dev.ucp.shopping.checkout"
+                    }]
+                }
+            }
+        }),
+    );
+
+    for spec in [
+        generate_openapi(&GenerateOpenApiOptions::new(profile_path.to_str().unwrap())).unwrap(),
+        generate_openapi(&GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("shopping"))
+            .unwrap(),
+    ] {
+        assert_openapi_invariants(&spec);
+        let comp = &spec["components"]["schemas"];
+
+        for resp_schema in ["Checkout", "CatalogSearchResponse"] {
+            assert_eq!(
+                comp[resp_schema]["properties"]["policies"]["items"]["$ref"],
+                "#/components/schemas/Policy"
+            );
+        }
+        assert_eq!(
+            comp["Policy"]["anyOf"],
+            json!([
+                { "$ref": "#/components/schemas/ReturnPolicy" },
+                { "$ref": "#/components/schemas/SubscriptionPolicy" },
+                { "$ref": "#/components/schemas/PolicyBase" }
+            ])
+        );
+
+        let composed_li = "ItemInputsPurchaseOptionsLineItem";
+        assert_eq!(
+            comp["Checkout"]["properties"]["line_items"]["items"]["$ref"],
+            format!("#/components/schemas/{composed_li}")
+        );
+        assert!(comp[composed_li]["properties"]
+            .get("purchase_options")
+            .is_some());
+        assert!(comp[composed_li]["properties"]
+            .get("custom_inputs")
+            .is_some());
+        assert!(comp[composed_li]["properties"].get("input_token").is_none());
+
+        for suffix in ["CreateRequest", "UpdateRequest"] {
+            let checkout_req = format!("Checkout{suffix}");
+            let li_req = format!("{composed_li}{suffix}");
+            assert_eq!(
+                comp[&checkout_req]["properties"]["line_items"]["items"]["$ref"],
+                format!("#/components/schemas/{li_req}")
+            );
+            assert!(comp[&li_req]["properties"].get("input_token").is_some());
+            assert!(comp[&li_req]["properties"]
+                .get("selected_purchase_option_id")
+                .is_some());
+            assert!(comp[&li_req]["properties"]
+                .get("purchase_options")
+                .is_none());
+        }
+    }
+}
