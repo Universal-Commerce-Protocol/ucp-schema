@@ -283,6 +283,18 @@ enum Commands {
         #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
         vertical: Option<String>,
 
+        /// Local directory for offline URL resolution in --profile mode
+        #[arg(long)]
+        schema_local_base: Option<PathBuf>,
+
+        /// URL prefix to strip when mapping profile schema URLs onto --schema-local-base
+        #[arg(long)]
+        schema_remote_base: Option<String>,
+
+        /// Prune ambient protocol $defs not reachable from active capabilities and ErrorResponse
+        #[arg(long)]
+        prune_ambient: bool,
+
         /// Output file path (emits JSON to stdout if omitted)
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
@@ -315,6 +327,14 @@ enum Commands {
         /// Vertical directory slug to compile with --schema-dir (e.g. shopping, food, lodging)
         #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
         vertical: Option<String>,
+
+        /// Local directory for offline URL resolution in --profile mode
+        #[arg(long)]
+        schema_local_base: Option<PathBuf>,
+
+        /// URL prefix to strip when mapping profile schema/service URLs onto --schema-local-base
+        #[arg(long)]
+        schema_remote_base: Option<String>,
 
         /// Optional service FQDN filter when multiple REST services are present (e.g. dev.ucp.shopping)
         #[arg(long)]
@@ -431,29 +451,45 @@ fn main() -> ExitCode {
             extensions,
             schema_dir,
             vertical,
+            schema_local_base,
+            schema_remote_base,
+            prune_ambient,
             output,
             pretty,
-        } => run_generate_types(
+        } => run_generate_types(GenerateTypesArgs {
             profile,
             capabilities,
             extensions,
             schema_dir,
             vertical,
+            schema_local_base,
+            schema_remote_base,
+            prune_ambient,
             output,
             pretty,
-        ),
+        }),
 
         Commands::GenerateOpenapi {
             profile,
             schema_dir,
             vertical,
+            schema_local_base,
+            schema_remote_base,
             service,
             server_url,
             output,
             pretty,
-        } => run_generate_openapi(
-            profile, schema_dir, vertical, service, server_url, output, pretty,
-        ),
+        } => run_generate_openapi(GenerateOpenapiArgs {
+            profile,
+            schema_dir,
+            vertical,
+            schema_local_base,
+            schema_remote_base,
+            service,
+            server_url,
+            output,
+            pretty,
+        }),
     };
 
     match result {
@@ -863,26 +899,34 @@ fn load_payload(path: &Path) -> Result<serde_json::Value, ResolveError> {
     load_schema(path)
 }
 
-fn run_generate_types(
+struct GenerateTypesArgs {
     profile: Option<String>,
     capabilities: Vec<String>,
     extensions: Vec<String>,
     schema_dir: Option<PathBuf>,
     vertical: Option<String>,
+    schema_local_base: Option<PathBuf>,
+    schema_remote_base: Option<String>,
+    prune_ambient: bool,
     output: Option<PathBuf>,
     pretty: bool,
-) -> Result<(), u8> {
-    if let (Some(dir), Some(out)) = (&schema_dir, &output) {
+}
+
+fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
+    if let (Some(dir), Some(out)) = (&args.schema_dir, &args.output) {
         validate_output_outside_schema_dir(dir, out, false)?;
     }
     let mut options = GenerateTypesOptions::new()
-        .capabilities(capabilities)
-        .extensions(extensions);
-    options.profile = profile;
-    options.schema_dir = schema_dir;
-    options.vertical = vertical;
+        .capabilities(args.capabilities)
+        .extensions(args.extensions)
+        .prune_ambient(args.prune_ambient);
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
+    options.schema_local_base = args.schema_local_base;
+    options.schema_remote_base = args.schema_remote_base;
     let bundle = generate_types(&options).map_err(cli_err(false))?;
-    write_json_output(&bundle, output, pretty)
+    write_json_output(&bundle, args.output, args.pretty)
 }
 
 fn validate_output_outside_schema_dir(
@@ -947,30 +991,36 @@ fn resolve_path_for_prefix_check(p: &Path) -> PathBuf {
         .unwrap_or(normalized)
 }
 
-fn run_generate_openapi(
+struct GenerateOpenapiArgs {
     profile: Option<String>,
     schema_dir: Option<PathBuf>,
     vertical: Option<String>,
+    schema_local_base: Option<PathBuf>,
+    schema_remote_base: Option<String>,
     service: Option<String>,
     server_url: Option<String>,
     output: Option<PathBuf>,
     pretty: bool,
-) -> Result<(), u8> {
-    if let (Some(dir), Some(out)) = (&schema_dir, &output) {
+}
+
+fn run_generate_openapi(args: GenerateOpenapiArgs) -> Result<(), u8> {
+    if let (Some(dir), Some(out)) = (&args.schema_dir, &args.output) {
         validate_output_outside_schema_dir(dir, out, true)?;
     }
     let mut options = GenerateOpenApiOptions::default();
-    options.profile = profile;
-    options.schema_dir = schema_dir;
-    options.vertical = vertical;
-    if let Some(svc) = service {
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
+    options.schema_local_base = args.schema_local_base;
+    options.schema_remote_base = args.schema_remote_base;
+    if let Some(svc) = args.service {
         options = options.service(svc);
     }
-    if let Some(url) = server_url {
+    if let Some(url) = args.server_url {
         options = options.server_url(url);
     }
     let spec = generate_openapi(&options).map_err(cli_err(false))?;
-    write_json_output(&spec, output, pretty)
+    write_json_output(&spec, args.output, args.pretty)
 }
 
 /// Shared helper: serialize JSON and write to output or stdout.

@@ -26,16 +26,26 @@ pub struct RestServiceBinding {
     pub schema_url: String,
 }
 
-/// Validated capabilities and REST service bindings extracted from a UCP discovery profile.
+/// A `"transport": "mcp"` service binding extracted from a UCP discovery profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServiceBinding {
+    pub service_name: String,
+    pub version: String,
+    pub endpoint: Option<String>,
+    pub schema_url: String,
+}
+
+/// Validated capabilities and service bindings extracted from a UCP discovery profile.
 #[derive(Debug, Clone)]
 pub struct ParsedProfile {
     pub capabilities: Vec<Capability>,
     pub rest_services: Vec<RestServiceBinding>,
+    pub mcp_services: Vec<McpServiceBinding>,
 }
 
 /// Load a UCP discovery profile from a local path or URL, validate all namespace authority
 /// bindings, iteratively prune orphaned extensions (with warnings to `stderr`), and extract
-/// active capabilities and `"transport": "rest"` service bindings.
+/// active capabilities and REST/MCP service bindings.
 pub fn parse_profile_source(source: &str) -> Result<ParsedProfile, CodegenError> {
     let profile_val = load_schema_auto(source)?;
     parse_profile_value(&profile_val)
@@ -46,9 +56,11 @@ fn parse_profile_value(profile_val: &Value) -> Result<ParsedProfile, CodegenErro
     let mut capabilities = extract_capabilities(profile_val, &SchemaBaseConfig::default())?;
     prune_orphaned_extensions(&mut capabilities)?;
     let rest_services = extract_rest_services(profile_val);
+    let mcp_services = extract_mcp_services(profile_val);
     Ok(ParsedProfile {
         capabilities,
         rest_services,
+        mcp_services,
     })
 }
 
@@ -118,6 +130,47 @@ fn extract_rest_services(profile_val: &Value) -> Vec<RestServiceBinding> {
         }
     }
     rest_services
+}
+
+fn extract_mcp_services(profile_val: &Value) -> Vec<McpServiceBinding> {
+    let ucp = profile_val.get("ucp").unwrap_or(profile_val);
+    let Some(services_obj) = ucp.get("services").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut mcp_services = Vec::new();
+    for (service_name, versions) in services_obj {
+        let entries: Vec<&Value> = match versions.as_array() {
+            Some(arr) => arr.iter().collect(),
+            None => vec![versions],
+        };
+        for entry in entries {
+            if entry.get("transport").and_then(Value::as_str) != Some("mcp") {
+                continue;
+            }
+            let version = entry
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let endpoint = entry
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let schema_url = entry
+                .get("schema")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            mcp_services.push(McpServiceBinding {
+                service_name: service_name.clone(),
+                version,
+                endpoint,
+                schema_url,
+            });
+        }
+    }
+    mcp_services
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,8 +293,18 @@ impl ProfileCrawler {
         }
     }
 
-    fn resolve_target(&self, base_source: &str, target_ref: &str) -> Result<String, CodegenError> {
-        resolve_schema_target(base_source, target_ref, &self.local_schema_roots)
+    fn resolve_target(
+        &self,
+        base_source: &str,
+        target_ref: &str,
+        base_config: &SchemaBaseConfig<'_>,
+    ) -> Result<String, CodegenError> {
+        resolve_schema_target(
+            base_source,
+            target_ref,
+            &self.local_schema_roots,
+            base_config,
+        )
     }
 }
 
@@ -252,6 +315,7 @@ impl ProfileCrawler {
 #[allow(clippy::type_complexity)]
 pub(crate) fn load_and_compute_profile_closure(
     profile_source: &str,
+    base_config: &SchemaBaseConfig<'_>,
 ) -> Result<
     (
         Vec<LoadedSchema>,
@@ -275,7 +339,8 @@ pub(crate) fn load_and_compute_profile_closure(
         .chain(parsed.capabilities.iter().filter(|c| c.extends.is_some()));
 
     for cap in ordered_caps {
-        let resolved_source = crawler.resolve_target(profile_source, &cap.schema_url)?;
+        let resolved_source =
+            crawler.resolve_target(profile_source, &cap.schema_url, base_config)?;
         let idx = crawler.load_or_get(&resolved_source, Some(&cap.name), Some(&cap.version))?;
         if is_url(&cap.schema_url) {
             crawler.items[idx]
@@ -311,7 +376,8 @@ pub(crate) fn load_and_compute_profile_closure(
         let parent_version = crawler.versions[idx].clone();
         if crawler.items[idx].stem == "ucp" && seeded_ucp_indices.insert(idx) {
             for rel_ambient in AMBIENT_UCP_REL_ROOTS {
-                let ambient_target = crawler.resolve_target(&base_source, rel_ambient)?;
+                let ambient_target =
+                    crawler.resolve_target(&base_source, rel_ambient, base_config)?;
                 if !is_url(&ambient_target) && !Path::new(&ambient_target).exists() {
                     continue;
                 }
@@ -343,7 +409,7 @@ pub(crate) fn load_and_compute_profile_closure(
             } else {
                 parent_version.clone()
             };
-            let target_source = crawler.resolve_target(&base_source, file_part)?;
+            let target_source = crawler.resolve_target(&base_source, file_part, base_config)?;
             let target_idx = crawler.load_or_get(
                 &target_source,
                 target_owner.as_deref(),
@@ -455,9 +521,13 @@ fn resolve_schema_target(
     base_source: &str,
     target_ref: &str,
     local_schema_roots: &[LocalSchemaRoot],
+    base_config: &SchemaBaseConfig<'_>,
 ) -> Result<String, CodegenError> {
     let file_part = target_ref.split('#').next().unwrap_or("");
     if is_url(file_part) {
+        if let Some(local_hit) = relocate_url_via_base_config(file_part, base_config) {
+            return Ok(local_hit);
+        }
         if let Some(local_hit) = relocate_url_to_local_schemas(file_part, local_schema_roots) {
             return Ok(local_hit);
         }
@@ -475,7 +545,11 @@ fn resolve_schema_target(
                 message: format!("cannot resolve '{file_part}' against '{base_source}': {e}"),
             })
         })?;
-        return Ok(joined.to_string());
+        let joined_str = joined.to_string();
+        if let Some(local_hit) = relocate_url_via_base_config(&joined_str, base_config) {
+            return Ok(local_hit);
+        }
+        return Ok(joined_str);
     }
 
     let parent_dir = Path::new(base_source)
@@ -484,6 +558,94 @@ fn resolve_schema_target(
         .unwrap_or(Path::new("."));
     let joined = normalize_lexical_path(&parent_dir.join(file_part));
     Ok(joined.to_string_lossy().into_owned())
+}
+
+/// Map a remote URL to a local filesystem path when `--schema-local-base` is configured.
+///
+/// Parses the URL first (normalizing RFC 3986 dot-segments) and enforces strict path-component
+/// containment inside `local_base` so traversal sequences like `https://ucp.dev/draft/../secret`
+/// cannot escape the configured mirror directory.
+///
+/// When `remote_base` is set and matches the parsed URL's origin and path prefix, always returns
+/// the mapped local path so offline execution fails deterministically instead of falling back
+/// to HTTP.
+pub(crate) fn relocate_url_via_base_config(
+    url_str: &str,
+    base_config: &SchemaBaseConfig<'_>,
+) -> Option<String> {
+    let local_base = base_config.local_base?;
+    let parsed_url = Url::parse(url_str).ok()?;
+    let normalized_url = parsed_url.as_str();
+    let normalized_local_base = normalize_lexical_path(local_base);
+
+    let join_contained = |rel: &str| -> Option<PathBuf> {
+        let rel_path = Path::new(rel);
+        let mut clean = PathBuf::new();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(seg) => clean.push(seg),
+                std::path::Component::CurDir => {}
+                // Reject any parent-dir (`..`), root (`/`), or Windows prefix escape.
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        let candidate = normalize_lexical_path(&normalized_local_base.join(&clean));
+        candidate
+            .starts_with(&normalized_local_base)
+            .then_some(candidate)
+    };
+
+    if let Some(remote_base) = base_config.remote_base {
+        let parsed_remote = Url::parse(remote_base).ok()?;
+        if parsed_url.scheme() != parsed_remote.scheme()
+            || parsed_url.host_str() != parsed_remote.host_str()
+            || parsed_url.port_or_known_default() != parsed_remote.port_or_known_default()
+        {
+            return None;
+        }
+        let remote_path = parsed_remote.path().trim_end_matches('/');
+        let url_path = parsed_url.path();
+        let rest = url_path.strip_prefix(remote_path)?;
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return None;
+        }
+        let rel = rest.trim_start_matches('/');
+        let direct = join_contained(rel)?;
+        if direct.exists() {
+            return Some(direct.to_string_lossy().into_owned());
+        }
+        // Also tolerate `--schema-local-base .../schemas` when URL path includes `schemas/`.
+        if let Some(after_schemas) = rel.strip_prefix("schemas/") {
+            if let Some(alt) = join_contained(after_schemas) {
+                if alt.exists() {
+                    return Some(alt.to_string_lossy().into_owned());
+                }
+            }
+        }
+        return Some(direct.to_string_lossy().into_owned());
+    }
+
+    if let Some((_, _, rel)) = split_url_marker(normalized_url, "/schemas/") {
+        for cand_rel in [format!("schemas/{rel}"), rel.to_string()] {
+            if let Some(normalized) = join_contained(&cand_rel) {
+                if normalized.exists() {
+                    return Some(normalized.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    if let Some((_, _, rel)) = split_url_marker(normalized_url, "/services/") {
+        for cand_rel in [format!("services/{rel}"), rel.to_string()] {
+            if let Some(normalized) = join_contained(&cand_rel) {
+                if normalized.exists() {
+                    return Some(normalized.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn relocate_url_to_local_schemas(
@@ -507,16 +669,23 @@ fn relocate_url_to_local_schemas(
     None
 }
 
-/// Resolve a REST service binding's `schema` URL or relative path against `profile_source`,
+/// Resolve a service binding's `schema` URL or relative path against `profile_source`,
+/// applying `base_config` (`--schema-local-base` / `--schema-remote-base`) first and then
 /// relocating `.../services/<rel>` URLs to a sibling `services/` directory of any local
 /// `schemas/` root discovered from the profile's capabilities when available on disk.
 pub(crate) fn resolve_service_schema_target(
     profile_source: &str,
     service_schema_url: &str,
     capabilities: &[Capability],
+    base_config: &SchemaBaseConfig<'_>,
 ) -> Result<String, CodegenError> {
-    let local_schema_roots = collect_local_schema_roots(profile_source, capabilities);
     let file_part = service_schema_url.split('#').next().unwrap_or("");
+    if is_url(file_part) {
+        if let Some(local_hit) = relocate_url_via_base_config(file_part, base_config) {
+            return Ok(local_hit);
+        }
+    }
+    let local_schema_roots = collect_local_schema_roots(profile_source, capabilities, base_config);
     if is_url(file_part) {
         if let Some(local_hit) =
             relocate_url_to_local_services(profile_source, file_part, &local_schema_roots)
@@ -524,16 +693,23 @@ pub(crate) fn resolve_service_schema_target(
             return Ok(local_hit);
         }
     }
-    resolve_schema_target(profile_source, service_schema_url, &local_schema_roots)
+    resolve_schema_target(
+        profile_source,
+        service_schema_url,
+        &local_schema_roots,
+        base_config,
+    )
 }
 
 fn collect_local_schema_roots(
     profile_source: &str,
     capabilities: &[Capability],
+    base_config: &SchemaBaseConfig<'_>,
 ) -> Vec<LocalSchemaRoot> {
     let mut crawler = ProfileCrawler::default();
     for cap in capabilities {
-        let Ok(resolved) = resolve_schema_target(profile_source, &cap.schema_url, &[]) else {
+        let Ok(resolved) = resolve_schema_target(profile_source, &cap.schema_url, &[], base_config)
+        else {
             continue;
         };
         if is_url(&resolved) {
@@ -660,6 +836,16 @@ mod tests {
                     .to_string(),
             }]
         );
+        assert_eq!(
+            parsed.mcp_services,
+            vec![McpServiceBinding {
+                service_name: "dev.ucp.shopping".to_string(),
+                version: "2026-08-25".to_string(),
+                endpoint: Some("https://merchant.example.com/mcp".to_string()),
+                schema_url: "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
+                    .to_string(),
+            }]
+        );
     }
 
     #[test]
@@ -704,10 +890,12 @@ mod tests {
 
     #[test]
     fn resolve_schema_target_handles_relative_urls_and_local_paths() {
+        let default_cfg = SchemaBaseConfig::default();
         let resolved_url = resolve_schema_target(
             "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
             "../ucp.json#/$defs/response_checkout_schema",
             &[],
+            &default_cfg,
         )
         .unwrap();
         assert_eq!(resolved_url, "https://ucp.dev/2026-08-25/schemas/ucp.json");
@@ -716,6 +904,7 @@ mod tests {
             "/work/schemas/shopping/checkout.json",
             "types/line_item.json",
             &[],
+            &default_cfg,
         )
         .unwrap();
         assert_eq!(
@@ -723,9 +912,13 @@ mod tests {
             Path::new("/work/schemas/shopping/types/line_item.json")
         );
 
-        let resolved_rel_parent =
-            resolve_schema_target("profile.json", "../schemas/shopping/checkout.json", &[])
-                .unwrap();
+        let resolved_rel_parent = resolve_schema_target(
+            "profile.json",
+            "../schemas/shopping/checkout.json",
+            &[],
+            &default_cfg,
+        )
+        .unwrap();
         assert_eq!(
             Path::new(&resolved_rel_parent),
             Path::new("../schemas/shopping/checkout.json")
@@ -772,11 +965,14 @@ mod tests {
             path: ucp_root,
         }];
 
+        let default_cfg = SchemaBaseConfig::default();
+
         // Matching origin and version relocates to local file on disk
         let hit = resolve_schema_target(
             "https://shopify.dev/ucp/schemas/2026-08-25/shopify_catalog.json",
             "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
             &roots,
+            &default_cfg,
         )
         .unwrap();
         assert_eq!(Path::new(&hit), normalize_lexical_path(&checkout_path));
@@ -786,6 +982,7 @@ mod tests {
             "https://shopify.dev/ucp/schemas/2026-08-25/shopify_catalog.json",
             "https://ucp.dev/schemas/shopping/checkout.json",
             &roots,
+            &default_cfg,
         )
         .unwrap();
         assert_eq!(
@@ -798,6 +995,7 @@ mod tests {
             "https://shopify.dev/ucp/schemas/2026-08-25/shopify_catalog.json",
             "https://ucp.dev/2026-04-08/schemas/shopping/checkout.json",
             &roots,
+            &default_cfg,
         )
         .unwrap();
         assert_eq!(
@@ -810,11 +1008,83 @@ mod tests {
             "https://shopify.dev/ucp/schemas/2026-08-25/shopify_catalog.json",
             "https://vendor.example.com/schemas/shopping/checkout.json",
             &roots,
+            &default_cfg,
         )
         .unwrap();
         assert_eq!(
             foreign,
             "https://vendor.example.com/schemas/shopping/checkout.json"
+        );
+    }
+
+    #[test]
+    fn schema_base_config_maps_remote_urls_deterministically_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let shopping_dir = source.join("schemas/shopping");
+        let services_dir = source.join("services/shopping");
+        std::fs::create_dir_all(&shopping_dir).unwrap();
+        std::fs::create_dir_all(&services_dir).unwrap();
+        let checkout_path = shopping_dir.join("checkout.json");
+        let mcp_path = services_dir.join("mcp.openrpc.json");
+        std::fs::write(&checkout_path, "{}").unwrap();
+        std::fs::write(&mcp_path, "{}").unwrap();
+
+        let cfg = SchemaBaseConfig {
+            local_base: Some(&source),
+            remote_base: Some("https://ucp.dev/2026-08-25"),
+        };
+
+        let hit = resolve_schema_target(
+            "profile.json",
+            "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+            &[],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(Path::new(&hit), normalize_lexical_path(&checkout_path));
+
+        let svc_hit = resolve_service_schema_target(
+            "profile.json",
+            "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+            &[],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(Path::new(&svc_hit), normalize_lexical_path(&mcp_path));
+
+        // Missing file under matching remote_base maps locally (does not fall back to HTTP).
+        let missing = resolve_schema_target(
+            "profile.json",
+            "https://ucp.dev/2026-08-25/schemas/shopping/missing.json",
+            &[],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            Path::new(&missing),
+            normalize_lexical_path(&shopping_dir.join("missing.json"))
+        );
+
+        // Prefix without a path boundary does NOT match.
+        let non_boundary = resolve_schema_target(
+            "profile.json",
+            "https://ucp.dev/2026-08-25-beta/schemas/shopping/checkout.json",
+            &[],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            non_boundary,
+            "https://ucp.dev/2026-08-25-beta/schemas/shopping/checkout.json"
+        );
+
+        // Dot-segment traversal MUST NOT escape the configured mirror directory.
+        let escaped =
+            relocate_url_via_base_config("https://ucp.dev/2026-08-25/../private.json", &cfg);
+        assert!(
+            escaped.is_none(),
+            "traversal must not map into local mirror"
         );
     }
 }
