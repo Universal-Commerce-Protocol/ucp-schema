@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
-    detect_direction, extract_capabilities, extract_capabilities_from_profile,
+    detect_direction, export_schema, extract_capabilities, extract_capabilities_from_profile,
     extract_jsonrpc_payload, generate_layered_types, generate_mcp, generate_openapi,
     generate_types, is_url, lint, load_schema, load_schema_auto, load_schema_str, resolve,
     select_operation_schema, validate, write_layered_bundle, CodegenError, ComposeError,
@@ -148,6 +148,20 @@ enum Commands {
         /// Print pipeline stages to stderr for debugging
         #[arg(long, short)]
         verbose: bool,
+    },
+
+    /// Export a self-contained schema with only document-local references
+    Export {
+        /// Local schema file to export (no loading, composition, or resolution)
+        schema: PathBuf,
+
+        /// Output file (stdout if not specified)
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Pretty-print JSON output
+        #[arg(long)]
+        pretty: bool,
     },
 
     /// Validate a payload against a resolved schema
@@ -500,6 +514,12 @@ fn main() -> ExitCode {
             verbose,
         ),
 
+        Commands::Export {
+            schema,
+            output,
+            pretty,
+        } => run_export(&schema, output, pretty),
+
         Commands::Validate {
             payload,
             schema,
@@ -780,6 +800,14 @@ fn run_compose(
     let schema = compose_from_payload(&payload, &config).map_err(cli_err(false))?;
 
     write_json_output(&schema, output, pretty)
+}
+
+/// Pure representation export. Input is a local, already self-contained schema;
+/// this command deliberately does not call bundling, composition, or resolution.
+fn run_export(schema_path: &Path, output: Option<PathBuf>, pretty: bool) -> Result<(), u8> {
+    let schema = load_schema(schema_path).map_err(cli_err_ctx(false, "loading schema"))?;
+    let exported = export_schema(&schema).map_err(cli_err(false))?;
+    write_json_output(&exported, output, pretty)
 }
 
 struct ValidateArgs {
