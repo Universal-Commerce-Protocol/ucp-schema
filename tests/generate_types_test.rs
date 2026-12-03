@@ -3733,7 +3733,7 @@ fn container_capabilities_seed_crud_and_complete_requests_with_directional_child
 }
 
 #[test]
-fn generic_and_builtin_shadowing_defs_are_qualified_with_parent_stem() {
+fn generic_feed_defs_are_qualified_with_parent_stem() {
     let dir = tempfile::tempdir().unwrap();
     let common_dir = dir.path().join("common");
     let shopping_dir = dir.path().join("shopping");
