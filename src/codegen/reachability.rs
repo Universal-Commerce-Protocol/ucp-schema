@@ -393,7 +393,7 @@ pub(super) fn is_container_op_key(key: &str) -> bool {
     key.ends_with("_request") || key.ends_with("_response")
 }
 
-pub(super) fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

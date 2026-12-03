@@ -8,10 +8,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
-    detect_direction, extract_capabilities, extract_capabilities_from_profile,
-    extract_jsonrpc_payload, generate_openapi, generate_types, is_url, lint, load_schema,
-    load_schema_auto, load_schema_str, resolve, select_operation_schema, validate, CodegenError,
-    ComposeError, DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions,
+    detect_direction, export_schema, extract_capabilities, extract_capabilities_from_profile,
+    extract_jsonrpc_payload, generate_layered_types, generate_mcp, generate_openapi,
+    generate_types, is_url, lint, load_schema, load_schema_auto, load_schema_str, resolve,
+    select_operation_schema, validate, write_layered_bundle, CodegenError, ComposeError,
+    DetectedDirection, Direction, FileStatus, GenerateMcpOptions, GenerateOpenApiOptions,
     GenerateTypesOptions, ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
 };
 
@@ -149,6 +150,20 @@ enum Commands {
         verbose: bool,
     },
 
+    /// Export a self-contained schema with only document-local references
+    Export {
+        /// Local schema file to export (no loading, composition, or resolution)
+        schema: PathBuf,
+
+        /// Output file (stdout if not specified)
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Pretty-print JSON output
+        #[arg(long)]
+        pretty: bool,
+    },
+
     /// Validate a payload against a resolved schema
     Validate {
         /// Payload file to validate, or '-' to read from stdin
@@ -283,6 +298,30 @@ enum Commands {
         #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
         vertical: Option<String>,
 
+        /// Local directory for offline URL resolution in --profile mode
+        #[arg(long)]
+        schema_local_base: Option<PathBuf>,
+
+        /// URL prefix to strip when mapping profile schema URLs onto --schema-local-base
+        #[arg(long)]
+        schema_remote_base: Option<String>,
+
+        /// Prune ambient protocol $defs not reachable from active capabilities and ErrorResponse
+        #[arg(long)]
+        prune_ambient: bool,
+
+        /// Emit 1 + N layered output (manifest.json, schemas/base/types.json, schemas/extensions/<fqdn>.json)
+        #[arg(long, requires = "out_dir", conflicts_with = "output")]
+        layered: bool,
+
+        /// Output directory for --layered mode
+        #[arg(long, requires = "layered", conflicts_with = "output")]
+        out_dir: Option<PathBuf>,
+
+        /// In --layered mode, copy referenced shared leaf $defs from base into each extension file
+        #[arg(long, requires = "layered")]
+        self_contained_extensions: bool,
+
         /// Output file path (emits JSON to stdout if omitted)
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
@@ -316,6 +355,14 @@ enum Commands {
         #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
         vertical: Option<String>,
 
+        /// Local directory for offline URL resolution in --profile mode
+        #[arg(long)]
+        schema_local_base: Option<PathBuf>,
+
+        /// URL prefix to strip when mapping profile schema/service URLs onto --schema-local-base
+        #[arg(long)]
+        schema_remote_base: Option<String>,
+
         /// Optional service FQDN filter when multiple REST services are present (e.g. dev.ucp.shopping)
         #[arg(long)]
         service: Option<String>,
@@ -323,6 +370,83 @@ enum Commands {
         /// Base server URL injected into servers (overrides the REST service endpoint)
         #[arg(long)]
         server_url: Option<String>,
+
+        /// Output file path (emits JSON to stdout if omitted)
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+
+        /// Pretty-print JSON output (defaults to true; use --pretty=false for compact)
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = clap::ArgAction::Set
+        )]
+        pretty: bool,
+    },
+
+    /// Generate self-contained, host-safe MCP tool schemas from a UCP discovery profile or vertical schema directory
+    #[command(
+        name = "generate-mcp",
+        group(clap::ArgGroup::new("src").required(true).args(["profile", "schema_dir"]))
+    )]
+    GenerateMcp {
+        /// Path or URL to a UCP discovery profile declaring an MCP service binding
+        #[arg(long, short = 'p')]
+        profile: Option<String>,
+
+        /// Local directory containing UCP JSON schema files (mutually exclusive with --profile)
+        #[arg(long, short = 's', requires = "vertical")]
+        schema_dir: Option<PathBuf>,
+
+        /// Vertical directory slug to compile with --schema-dir (e.g. shopping, food, lodging)
+        #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
+        vertical: Option<String>,
+
+        /// Explicit capability FQDN to include in directory mode (repeatable or comma-separated)
+        #[arg(
+            long = "capability",
+            alias = "capabilities",
+            value_delimiter = ',',
+            conflicts_with = "profile",
+            requires = "schema_dir"
+        )]
+        capabilities: Vec<String>,
+
+        /// Explicit capability extension FQDN to include in directory mode (repeatable or comma-separated)
+        #[arg(
+            long = "extension",
+            alias = "extensions",
+            value_delimiter = ',',
+            conflicts_with = "profile",
+            requires = "schema_dir"
+        )]
+        extensions: Vec<String>,
+
+        /// Local directory for offline URL resolution in --profile mode
+        #[arg(long)]
+        schema_local_base: Option<PathBuf>,
+
+        /// URL prefix to strip when mapping profile schema/service URLs onto --schema-local-base
+        #[arg(long)]
+        schema_remote_base: Option<String>,
+
+        /// Optional service FQDN filter when multiple MCP services are present (e.g. dev.ucp.shopping)
+        #[arg(long)]
+        service: Option<String>,
+
+        /// Include compiled outputSchema per tool (omitted by default)
+        #[arg(long)]
+        include_output_schemas: bool,
+
+        /// Disable lossless MCP schema compaction (emit raw composed schemas)
+        #[arg(long)]
+        no_compact: bool,
+
+        /// Omit the UCP OpenRPC `meta` parameter from emitted tool inputSchemas
+        #[arg(long)]
+        omit_meta: bool,
 
         /// Output file path (emits JSON to stdout if omitted)
         #[arg(long, short = 'o')]
@@ -390,6 +514,12 @@ fn main() -> ExitCode {
             verbose,
         ),
 
+        Commands::Export {
+            schema,
+            output,
+            pretty,
+        } => run_export(&schema, output, pretty),
+
         Commands::Validate {
             payload,
             schema,
@@ -431,29 +561,81 @@ fn main() -> ExitCode {
             extensions,
             schema_dir,
             vertical,
+            schema_local_base,
+            schema_remote_base,
+            prune_ambient,
+            layered,
+            out_dir,
+            self_contained_extensions,
             output,
             pretty,
-        } => run_generate_types(
+        } => run_generate_types(GenerateTypesArgs {
             profile,
             capabilities,
             extensions,
             schema_dir,
             vertical,
+            schema_local_base,
+            schema_remote_base,
+            prune_ambient,
+            layered,
+            out_dir,
+            self_contained_extensions,
             output,
             pretty,
-        ),
+        }),
 
         Commands::GenerateOpenapi {
             profile,
             schema_dir,
             vertical,
+            schema_local_base,
+            schema_remote_base,
             service,
             server_url,
             output,
             pretty,
-        } => run_generate_openapi(
-            profile, schema_dir, vertical, service, server_url, output, pretty,
-        ),
+        } => run_generate_openapi(GenerateOpenapiArgs {
+            profile,
+            schema_dir,
+            vertical,
+            schema_local_base,
+            schema_remote_base,
+            service,
+            server_url,
+            output,
+            pretty,
+        }),
+
+        Commands::GenerateMcp {
+            profile,
+            schema_dir,
+            vertical,
+            capabilities,
+            extensions,
+            schema_local_base,
+            schema_remote_base,
+            service,
+            include_output_schemas,
+            no_compact,
+            omit_meta,
+            output,
+            pretty,
+        } => run_generate_mcp(GenerateMcpArgs {
+            profile,
+            schema_dir,
+            vertical,
+            capabilities,
+            extensions,
+            schema_local_base,
+            schema_remote_base,
+            service,
+            include_output_schemas,
+            no_compact,
+            omit_meta,
+            output,
+            pretty,
+        }),
     };
 
     match result {
@@ -618,6 +800,14 @@ fn run_compose(
     let schema = compose_from_payload(&payload, &config).map_err(cli_err(false))?;
 
     write_json_output(&schema, output, pretty)
+}
+
+/// Pure representation export. Input is a local, already self-contained schema;
+/// this command deliberately does not call bundling, composition, or resolution.
+fn run_export(schema_path: &Path, output: Option<PathBuf>, pretty: bool) -> Result<(), u8> {
+    let schema = load_schema(schema_path).map_err(cli_err_ctx(false, "loading schema"))?;
+    let exported = export_schema(&schema).map_err(cli_err(false))?;
+    write_json_output(&exported, output, pretty)
 }
 
 struct ValidateArgs {
@@ -863,26 +1053,47 @@ fn load_payload(path: &Path) -> Result<serde_json::Value, ResolveError> {
     load_schema(path)
 }
 
-fn run_generate_types(
+struct GenerateTypesArgs {
     profile: Option<String>,
     capabilities: Vec<String>,
     extensions: Vec<String>,
     schema_dir: Option<PathBuf>,
     vertical: Option<String>,
+    schema_local_base: Option<PathBuf>,
+    schema_remote_base: Option<String>,
+    prune_ambient: bool,
+    layered: bool,
+    out_dir: Option<PathBuf>,
+    self_contained_extensions: bool,
     output: Option<PathBuf>,
     pretty: bool,
-) -> Result<(), u8> {
-    if let (Some(dir), Some(out)) = (&schema_dir, &output) {
+}
+
+fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
+    if let (Some(dir), Some(out)) = (&args.schema_dir, &args.output) {
         validate_output_outside_schema_dir(dir, out, false)?;
     }
     let mut options = GenerateTypesOptions::new()
-        .capabilities(capabilities)
-        .extensions(extensions);
-    options.profile = profile;
-    options.schema_dir = schema_dir;
-    options.vertical = vertical;
+        .capabilities(args.capabilities)
+        .extensions(args.extensions)
+        .prune_ambient(args.prune_ambient)
+        .self_contained_extensions(args.self_contained_extensions);
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
+    options.schema_local_base = args.schema_local_base;
+    options.schema_remote_base = args.schema_remote_base;
+    if args.layered {
+        let out_dir = args.out_dir.ok_or_else(|| {
+            report_error(false, "--out-dir is required when --layered is set");
+            2u8
+        })?;
+        let bundle = generate_layered_types(&options).map_err(cli_err(false))?;
+        write_layered_bundle(&bundle, &out_dir, args.pretty).map_err(cli_err(false))?;
+        return Ok(());
+    }
     let bundle = generate_types(&options).map_err(cli_err(false))?;
-    write_json_output(&bundle, output, pretty)
+    write_json_output(&bundle, args.output, args.pretty)
 }
 
 fn validate_output_outside_schema_dir(
@@ -947,30 +1158,71 @@ fn resolve_path_for_prefix_check(p: &Path) -> PathBuf {
         .unwrap_or(normalized)
 }
 
-fn run_generate_openapi(
+struct GenerateOpenapiArgs {
     profile: Option<String>,
     schema_dir: Option<PathBuf>,
     vertical: Option<String>,
+    schema_local_base: Option<PathBuf>,
+    schema_remote_base: Option<String>,
     service: Option<String>,
     server_url: Option<String>,
     output: Option<PathBuf>,
     pretty: bool,
-) -> Result<(), u8> {
-    if let (Some(dir), Some(out)) = (&schema_dir, &output) {
+}
+
+fn run_generate_openapi(args: GenerateOpenapiArgs) -> Result<(), u8> {
+    if let (Some(dir), Some(out)) = (&args.schema_dir, &args.output) {
         validate_output_outside_schema_dir(dir, out, true)?;
     }
     let mut options = GenerateOpenApiOptions::default();
-    options.profile = profile;
-    options.schema_dir = schema_dir;
-    options.vertical = vertical;
-    if let Some(svc) = service {
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
+    options.schema_local_base = args.schema_local_base;
+    options.schema_remote_base = args.schema_remote_base;
+    if let Some(svc) = args.service {
         options = options.service(svc);
     }
-    if let Some(url) = server_url {
+    if let Some(url) = args.server_url {
         options = options.server_url(url);
     }
     let spec = generate_openapi(&options).map_err(cli_err(false))?;
-    write_json_output(&spec, output, pretty)
+    write_json_output(&spec, args.output, args.pretty)
+}
+
+struct GenerateMcpArgs {
+    profile: Option<String>,
+    schema_dir: Option<PathBuf>,
+    vertical: Option<String>,
+    capabilities: Vec<String>,
+    extensions: Vec<String>,
+    schema_local_base: Option<PathBuf>,
+    schema_remote_base: Option<String>,
+    service: Option<String>,
+    include_output_schemas: bool,
+    no_compact: bool,
+    omit_meta: bool,
+    output: Option<PathBuf>,
+    pretty: bool,
+}
+
+fn run_generate_mcp(args: GenerateMcpArgs) -> Result<(), u8> {
+    let mut options = GenerateMcpOptions::default()
+        .capabilities(args.capabilities)
+        .extensions(args.extensions)
+        .include_output_schemas(args.include_output_schemas)
+        .compact(!args.no_compact)
+        .omit_meta(args.omit_meta);
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
+    options.schema_local_base = args.schema_local_base;
+    options.schema_remote_base = args.schema_remote_base;
+    if let Some(svc) = args.service {
+        options = options.service(svc);
+    }
+    let doc = generate_mcp(&options).map_err(cli_err(false))?;
+    write_json_output(&doc, args.output, args.pretty)
 }
 
 /// Shared helper: serialize JSON and write to output or stdout.

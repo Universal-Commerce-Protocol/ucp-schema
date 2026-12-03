@@ -2,6 +2,7 @@
 
 mod compose;
 mod hoist;
+pub mod layered;
 pub mod normalizer;
 pub mod profile;
 pub(crate) mod reachability;
@@ -15,16 +16,25 @@ use serde_json::Value;
 
 use crate::codegen::compose::compose_active_extensions;
 use crate::codegen::hoist::hoist_defs;
+pub use crate::codegen::layered::{
+    generate_layered_types, resolve_extension_delta, write_layered_bundle, BaseLayerEntry,
+    ExtensionDeltaDoc, ExtensionLayerEntry, LayerManifest, LayeredTypesBundle, BASE_LAYER_PATH,
+    BASE_LAYER_REL_REF, LAYER_MANIFEST_SCHEMA_VERSION,
+};
 use crate::codegen::normalizer::{
     align_directional_refs, flatten_object_allof, has_directional_annotations,
     is_response_only_envelope, normalize_def_schema, qualify_container_op_name,
     qualify_inline_object_titles, schema_supports_complete,
     slice_directional_schemas_with_complete, slice_single_request_schema, to_pascal_case,
 };
-pub use crate::codegen::profile::{parse_profile_source, ParsedProfile, RestServiceBinding};
-use crate::codegen::reachability::{
-    compute_reachable_closure, load_all_schemas, select_active_schemas, verify_vertical_ref_closure,
+pub use crate::codegen::profile::{
+    parse_profile_source, McpServiceBinding, ParsedProfile, RestServiceBinding,
 };
+use crate::codegen::reachability::{
+    compute_reachable_closure, load_all_schemas, select_active_schemas,
+    verify_vertical_ref_closure, LoadedSchema,
+};
+use crate::compose::SchemaBaseConfig;
 use crate::error::{ComposeError, ResolveError};
 use crate::loader::{for_each_schema_object, for_each_schema_object_mut};
 
@@ -37,6 +47,15 @@ pub struct GenerateTypesOptions {
     pub extensions: Option<Vec<String>>,
     pub schema_dir: Option<PathBuf>,
     pub vertical: Option<String>,
+    /// Local directory containing schema/service files for offline URL resolution in `--profile` mode.
+    pub schema_local_base: Option<PathBuf>,
+    /// URL prefix stripped when mapping profile schema/service URLs onto `schema_local_base`.
+    pub schema_remote_base: Option<String>,
+    /// Prune ambient protocol `$defs` not transitively reachable from active capabilities and `ErrorResponse`.
+    pub prune_ambient: bool,
+    /// In `--layered` mode, copy referenced shared leaf `$defs` from `base` into each extension
+    /// delta document instead of emitting relative `../base/types.json#/$defs/...` `$ref`s.
+    pub self_contained_extensions: bool,
     pub title: String,
     pub description: Option<String>,
 }
@@ -49,6 +68,10 @@ impl Default for GenerateTypesOptions {
             extensions: None,
             schema_dir: None,
             vertical: None,
+            schema_local_base: None,
+            schema_remote_base: None,
+            prune_ambient: false,
+            self_contained_extensions: false,
             title: "UCP Schema Types".to_string(),
             description: None,
         }
@@ -109,6 +132,31 @@ impl GenerateTypesOptions {
         self.description = Some(description.into());
         self
     }
+
+    /// Map remote profile schema URLs onto a local schema directory.
+    pub fn schema_local_base(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.schema_local_base = Some(dir.into());
+        self
+    }
+
+    /// URL prefix to strip before joining against `schema_local_base`.
+    pub fn schema_remote_base(mut self, remote_base: impl Into<String>) -> Self {
+        let base = remote_base.into();
+        self.schema_remote_base = (!base.is_empty()).then_some(base);
+        self
+    }
+
+    /// Prune ambient `$defs` not transitively reachable from active capabilities and `ErrorResponse`.
+    pub fn prune_ambient(mut self, prune: bool) -> Self {
+        self.prune_ambient = prune;
+        self
+    }
+
+    /// Inline referenced shared leaf `$defs` into each extension delta in layered mode.
+    pub fn self_contained_extensions(mut self, self_contained: bool) -> Self {
+        self.self_contained_extensions = self_contained;
+        self
+    }
 }
 
 /// Top-level JSON Schema 2020-12 `$defs` bundle emitted by [`generate_types`].
@@ -144,6 +192,8 @@ pub enum CodegenError {
     ComposeError(#[from] ComposeError),
     #[error("profile '{profile}' does not declare any service binding with transport 'rest'")]
     NoRestServiceBinding { profile: String },
+    #[error("profile '{profile}' does not declare any service binding with transport 'mcp'")]
+    NoMcpServiceBinding { profile: String },
     #[error(
         "no REST OpenAPI service template ('{vertical}/rest.openapi.json') found for schema directory '{}' (requires UCP >= 2026-04-08)",
         schema_dir.display()
@@ -153,18 +203,32 @@ pub enum CodegenError {
         vertical: String,
     },
     #[error(
-        "REST service filter '{service}' did not match any discovered service in directory mode (available: {available})"
+        "no MCP OpenRPC service template ('{vertical}/mcp.openrpc.json') found for schema directory '{}' (requires UCP >= 2026-04-08)",
+        schema_dir.display()
+    )]
+    NoMcpServiceTemplate {
+        schema_dir: PathBuf,
+        vertical: String,
+    },
+    #[error(
+        "service filter '{service}' did not match any discovered service in directory mode (available: {available})"
     )]
     UnmatchedServiceFilter { service: String, available: String },
-    #[error(
-        "REST service binding '{service}' in profile '{profile}' is missing required 'schema' URL"
-    )]
+    #[error("service binding '{service}' in profile '{profile}' is missing required 'schema' URL")]
     MissingServiceSchema { profile: String, service: String },
     #[error(
         "conflicting active OpenAPI route '{path}' declared by both '{first_service}' and '{second_service}' (use --service to scope to a single service)"
     )]
     ConflictingServicePath {
         path: String,
+        first_service: String,
+        second_service: String,
+    },
+    #[error(
+        "conflicting active MCP method '{method}' declared by both '{first_service}' and '{second_service}' (use --service to scope to a single service)"
+    )]
+    ConflictingMcpMethod {
+        method: String,
         first_service: String,
         second_service: String,
     },
@@ -177,72 +241,110 @@ impl CodegenError {
             Self::ResolveError(e) => e.exit_code(),
             Self::ComposeError(e) => e.exit_code(),
             Self::NoRestServiceBinding { .. }
+            | Self::NoMcpServiceBinding { .. }
             | Self::NoRestServiceTemplate { .. }
+            | Self::NoMcpServiceTemplate { .. }
             | Self::UnmatchedServiceFilter { .. }
             | Self::MissingServiceSchema { .. }
-            | Self::ConflictingServicePath { .. } => 2,
+            | Self::ConflictingServicePath { .. }
+            | Self::ConflictingMcpMethod { .. } => 2,
         }
     }
 }
 
+/// Stage 1 loaded schema closure shared between flat [`compile_types`] and layered
+/// [`generate_layered_types`].
+#[derive(Debug, Clone)]
+pub(super) struct Stage1Closure {
+    pub loaded: Vec<LoadedSchema>,
+    pub reachable_indices: BTreeSet<usize>,
+    pub active_cap_indices: BTreeSet<usize>,
+    pub active_ext_indices: BTreeSet<usize>,
+    pub active_capabilities: BTreeSet<String>,
+}
+
+pub(super) fn load_stage1(options: &GenerateTypesOptions) -> Result<Stage1Closure, CodegenError> {
+    let (loaded, reachable_indices, active_cap_indices, active_ext_indices, active_capabilities) =
+        if let Some(profile_source) = options.profile.as_deref() {
+            let has_caps = options
+                .capabilities
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            let has_exts = options.extensions.as_deref().is_some_and(|s| !s.is_empty());
+            if options.schema_dir.is_some() || options.vertical.is_some() || has_caps || has_exts {
+                return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                    message:
+                        "--profile cannot be combined with --schema-dir, --vertical, --capability, or --extension"
+                            .to_string(),
+                }));
+            }
+            let base_config = SchemaBaseConfig {
+                local_base: options.schema_local_base.as_deref(),
+                remote_base: options.schema_remote_base.as_deref(),
+            };
+            profile::load_and_compute_profile_closure(profile_source, &base_config)?
+        } else {
+            let Some(schema_dir) = options.schema_dir.as_deref() else {
+                return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                    message: "--schema-dir is required when --profile is not provided".to_string(),
+                }));
+            };
+            if !schema_dir.exists() {
+                return Err(CodegenError::ResolveError(ResolveError::FileNotFound {
+                    path: schema_dir.to_path_buf(),
+                }));
+            }
+            let loaded = load_all_schemas(schema_dir, options.vertical.as_deref())?;
+            let cap_queries = options.capabilities.as_deref().filter(|s| !s.is_empty());
+            let ext_queries = options.extensions.as_deref().filter(|s| !s.is_empty());
+            let (active_cap_indices, active_ext_indices, active_capabilities) =
+                select_active_schemas(&loaded, cap_queries, ext_queries)?;
+            let include_all = cap_queries.is_none() && ext_queries.is_none();
+            let reachable_indices = compute_reachable_closure(
+                &loaded,
+                &active_cap_indices,
+                &active_ext_indices,
+                &active_capabilities,
+                include_all,
+            );
+            if options.vertical.is_some() {
+                verify_vertical_ref_closure(&loaded, &reachable_indices, &active_capabilities)?;
+            }
+            (
+                loaded,
+                reachable_indices,
+                active_cap_indices,
+                active_ext_indices,
+                active_capabilities,
+            )
+        };
+
+    Ok(Stage1Closure {
+        loaded,
+        reachable_indices,
+        active_cap_indices,
+        active_ext_indices,
+        active_capabilities,
+    })
+}
+
 /// Compile UCP schemas into a self-contained `$defs` type table and intermediate metadata.
 pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, CodegenError> {
-    // Stage 1: Entrypoint & Transitive $ref Reachability Crawl
-    let (
+    let stage1 = load_stage1(options)?;
+    compile_types_from_stage1(stage1, options.prune_ambient)
+}
+
+pub(super) fn compile_types_from_stage1(
+    stage1: Stage1Closure,
+    prune_ambient: bool,
+) -> Result<CompiledTypes, CodegenError> {
+    let Stage1Closure {
         mut loaded,
         reachable_indices,
         active_cap_indices,
         active_ext_indices,
         active_capabilities,
-    ) = if let Some(profile_source) = options.profile.as_deref() {
-        let has_caps = options
-            .capabilities
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        let has_exts = options.extensions.as_deref().is_some_and(|s| !s.is_empty());
-        if options.schema_dir.is_some() || options.vertical.is_some() || has_caps || has_exts {
-            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
-                message:
-                    "--profile cannot be combined with --schema-dir, --vertical, --capability, or --extension"
-                        .to_string(),
-            }));
-        }
-        profile::load_and_compute_profile_closure(profile_source)?
-    } else {
-        let Some(schema_dir) = options.schema_dir.as_deref() else {
-            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
-                message: "--schema-dir is required when --profile is not provided".to_string(),
-            }));
-        };
-        if !schema_dir.exists() {
-            return Err(CodegenError::ResolveError(ResolveError::FileNotFound {
-                path: schema_dir.to_path_buf(),
-            }));
-        }
-        let loaded = load_all_schemas(schema_dir, options.vertical.as_deref())?;
-        let cap_queries = options.capabilities.as_deref().filter(|s| !s.is_empty());
-        let ext_queries = options.extensions.as_deref().filter(|s| !s.is_empty());
-        let (active_cap_indices, active_ext_indices, active_capabilities) =
-            select_active_schemas(&loaded, cap_queries, ext_queries)?;
-        let include_all = cap_queries.is_none() && ext_queries.is_none();
-        let reachable_indices = compute_reachable_closure(
-            &loaded,
-            &active_cap_indices,
-            &active_ext_indices,
-            &active_capabilities,
-            include_all,
-        );
-        if options.vertical.is_some() {
-            verify_vertical_ref_closure(&loaded, &reachable_indices, &active_capabilities)?;
-        }
-        (
-            loaded,
-            reachable_indices,
-            active_cap_indices,
-            active_ext_indices,
-            active_capabilities,
-        )
-    };
+    } = stage1;
 
     // Stage 2: Upfront $defs Hoisting & Collision Qualification
     let mut defs = BTreeMap::new();
@@ -305,6 +407,7 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
 
     // Stage 8: Empty-Object, Inlined-Mixin & Unreachable Request-Slice Pruning
     let mut active_cap_root_requests = BTreeSet::new();
+    let mut active_cap_roots = BTreeSet::new();
     for &idx in &active_cap_indices {
         let item = &loaded[idx];
         let stem = &item.stem_pascal;
@@ -316,26 +419,41 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
             let Some(container_defs) = schema.get("$defs").and_then(Value::as_object) else {
                 continue;
             };
-            active_cap_root_requests.extend(
-                container_defs
-                    .keys()
-                    .filter(|op_key| op_key.ends_with("_request"))
-                    .map(|op_key| qualify_container_op_name(stem, op_key)),
-            );
+            for op_key in container_defs.keys() {
+                let qualified = qualify_container_op_name(stem, op_key);
+                if op_key.ends_with("_request") {
+                    active_cap_root_requests.insert(qualified.clone());
+                }
+                active_cap_roots.insert(qualified);
+            }
+            if defs.contains_key(stem) {
+                active_cap_roots.insert(stem.clone());
+            }
             continue;
         }
-        active_cap_root_requests.extend([
-            format!("{stem}CreateRequest"),
-            format!("{stem}UpdateRequest"),
-        ]);
+        active_cap_roots.insert(stem.clone());
+        let create_req = format!("{stem}CreateRequest");
+        let update_req = format!("{stem}UpdateRequest");
+        active_cap_root_requests.insert(create_req.clone());
+        active_cap_root_requests.insert(update_req.clone());
+        active_cap_roots.insert(create_req);
+        active_cap_roots.insert(update_req);
         if root_raw_schemas
             .get(stem)
             .is_some_and(schema_supports_complete)
         {
-            active_cap_root_requests.insert(format!("{stem}CompleteRequest"));
+            let complete_req = format!("{stem}CompleteRequest");
+            active_cap_root_requests.insert(complete_req.clone());
+            active_cap_roots.insert(complete_req);
         }
     }
+    for res_name in capability_resources.keys() {
+        active_cap_roots.insert(res_name.clone());
+    }
     prune_empty_object_defs(&mut defs, &inlined_mixin_defs, &active_cap_root_requests);
+    if prune_ambient {
+        prune_unreachable_ambient_defs(&mut defs, &active_cap_roots);
+    }
 
     Ok(CompiledTypes {
         defs,
@@ -402,11 +520,19 @@ fn align_all_directional_refs(
     sliced_base_names: &BTreeSet<String>,
 ) {
     let known_defs: BTreeSet<String> = defs.keys().cloned().collect();
+    align_all_directional_refs_with_known(defs, sliced_base_names, &known_defs);
+}
+
+pub(super) fn align_all_directional_refs_with_known(
+    defs: &mut BTreeMap<String, Value>,
+    sliced_base_names: &BTreeSet<String>,
+    known_defs: &BTreeSet<String>,
+) {
     for (def_name, schema_val) in defs.iter_mut() {
         let Some(suffix) = directional_request_suffix(def_name) else {
             continue;
         };
-        align_directional_refs(schema_val, suffix, &known_defs);
+        align_directional_refs(schema_val, suffix, known_defs);
         for_each_schema_object_mut(schema_val, &mut |obj| {
             let Some(Value::Array(all_of)) = obj.get_mut("allOf") else {
                 return;
@@ -423,7 +549,7 @@ fn align_all_directional_refs(
     }
 }
 
-fn compute_directional_schema_names(raw_schemas: &SchemaMap) -> BTreeSet<String> {
+pub(super) fn compute_directional_schema_names(raw_schemas: &SchemaMap) -> BTreeSet<String> {
     let mut directional = BTreeSet::new();
     let mut propagation_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut union_discriminators = reify::collect_lowered_union_discriminators(raw_schemas);
@@ -518,7 +644,7 @@ fn variant_omits_discriminator_on_request(raw_schema: &Value, disc_prop: &str, o
             .is_some_and(|arr| arr.iter().filter_map(Value::as_object).any(omits))
 }
 
-fn ensure_conditional_variant_request_slices(
+pub(super) fn ensure_conditional_variant_request_slices(
     raw_schemas: &SchemaMap,
     directional_names: &BTreeSet<String>,
     defs: &mut SchemaMap,
@@ -596,7 +722,7 @@ fn collect_local_def_refs(val: &Value, out: &mut BTreeSet<String>) {
     });
 }
 
-fn prune_empty_object_defs(
+pub(super) fn prune_empty_object_defs(
     defs: &mut BTreeMap<String, Value>,
     inlined_mixin_defs: &BTreeSet<String>,
     active_cap_root_requests: &BTreeSet<String>,
@@ -647,6 +773,37 @@ fn prune_empty_object_defs(
             break;
         }
     }
+}
+
+/// Keep only `$defs` transitively reachable from `active_cap_roots` (plus `ErrorResponse`),
+/// pruning unreferenced ambient definitions hoisted from shared protocol files like `ucp.json`.
+pub(crate) fn prune_unreachable_ambient_defs(
+    defs: &mut BTreeMap<String, Value>,
+    active_cap_roots: &BTreeSet<String>,
+) {
+    let mut reachable = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for root in active_cap_roots {
+        if defs.contains_key(root) && reachable.insert(root.clone()) {
+            queue.push_back(root.clone());
+        }
+    }
+    if defs.contains_key("ErrorResponse") && reachable.insert("ErrorResponse".to_string()) {
+        queue.push_back("ErrorResponse".to_string());
+    }
+    while let Some(curr) = queue.pop_front() {
+        let Some(val) = defs.get(&curr) else {
+            continue;
+        };
+        let mut refs = BTreeSet::new();
+        collect_local_def_refs(val, &mut refs);
+        for target in refs {
+            if defs.contains_key(&target) && reachable.insert(target.clone()) {
+                queue.push_back(target);
+            }
+        }
+    }
+    defs.retain(|name, _| reachable.contains(name));
 }
 
 fn is_empty_object_schema(val: &Value) -> bool {
@@ -790,5 +947,67 @@ mod tests {
             second_service: "dev.vendor.orders".to_string(),
         };
         assert_eq!(conflicting_path.exit_code(), 2);
+
+        let no_mcp = CodegenError::NoMcpServiceBinding {
+            profile: "p".to_string(),
+        };
+        assert_eq!(no_mcp.exit_code(), 2);
+    }
+
+    #[test]
+    fn prune_unreachable_ambient_defs_drops_unrelated_protocol_envelopes() {
+        let mut defs = BTreeMap::from([
+            (
+                "Checkout".to_string(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ucp": { "$ref": "#/$defs/ResponseCheckoutSchema" },
+                        "line_items": { "type": "array", "items": { "$ref": "#/$defs/LineItem" } }
+                    }
+                }),
+            ),
+            (
+                "ResponseCheckoutSchema".to_string(),
+                json!({
+                    "type": "object",
+                    "properties": { "version": { "$ref": "#/$defs/Version" } }
+                }),
+            ),
+            ("Version".to_string(), json!({ "type": "string" })),
+            ("LineItem".to_string(), json!({ "type": "object" })),
+            ("ErrorResponse".to_string(), json!({ "type": "object" })),
+            (
+                "ResponseBookingSchema".to_string(),
+                json!({ "type": "object" }),
+            ),
+            (
+                "ResponseFeedSchema".to_string(),
+                json!({ "type": "object" }),
+            ),
+            ("DiscoveryProfile".to_string(), json!({ "type": "object" })),
+        ]);
+
+        prune_unreachable_ambient_defs(&mut defs, &BTreeSet::from(["Checkout".to_string()]));
+
+        for kept in [
+            "Checkout",
+            "ResponseCheckoutSchema",
+            "Version",
+            "LineItem",
+            "ErrorResponse",
+        ] {
+            assert!(defs.contains_key(kept), "expected {kept} to remain");
+        }
+        for dropped in [
+            "ResponseBookingSchema",
+            "ResponseFeedSchema",
+            "DiscoveryProfile",
+        ] {
+            assert!(
+                !defs.contains_key(dropped),
+                "expected {dropped} to be pruned"
+            );
+        }
     }
 }

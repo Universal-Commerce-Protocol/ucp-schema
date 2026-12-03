@@ -20,7 +20,7 @@ use crate::codegen::profile::{
 };
 use crate::codegen::reachability::validate_vertical_slug;
 use crate::codegen::{compile_types, CodegenError, GenerateTypesOptions};
-use crate::compose::Capability;
+use crate::compose::{Capability, SchemaBaseConfig};
 use crate::error::ResolveError;
 use crate::loader::{load_schema_auto, INSTANCE_DATA_KEYWORDS};
 
@@ -37,6 +37,8 @@ pub struct GenerateOpenApiOptions {
     pub profile: Option<String>,
     pub schema_dir: Option<PathBuf>,
     pub vertical: Option<String>,
+    pub schema_local_base: Option<PathBuf>,
+    pub schema_remote_base: Option<String>,
     pub service: Option<String>,
     pub server_url: Option<String>,
 }
@@ -80,6 +82,19 @@ impl GenerateOpenApiOptions {
     pub fn server_url(mut self, server_url: impl Into<String>) -> Self {
         let url = server_url.into();
         self.server_url = (!url.is_empty()).then_some(url);
+        self
+    }
+
+    /// Map remote profile schema and service URLs onto a local directory.
+    pub fn schema_local_base(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.schema_local_base = Some(dir.into());
+        self
+    }
+
+    /// URL prefix to strip before joining against `schema_local_base`.
+    pub fn schema_remote_base(mut self, remote_base: impl Into<String>) -> Self {
+        let base = remote_base.into();
+        self.schema_remote_base = (!base.is_empty()).then_some(base);
         self
     }
 }
@@ -152,7 +167,14 @@ pub fn generate_openapi(options: &GenerateOpenApiOptions) -> Result<Value, Codeg
         }
         let parsed = parse_profile_source(profile)?;
         let selected = select_rest_services(Some(profile), parsed.rest_services, options)?;
-        let compiled = compile_types(&GenerateTypesOptions::new().profile(profile))?;
+        let mut type_opts = GenerateTypesOptions::new().profile(profile);
+        if let Some(local_base) = options.schema_local_base.as_ref() {
+            type_opts = type_opts.schema_local_base(local_base.clone());
+        }
+        if let Some(remote_base) = options.schema_remote_base.as_deref() {
+            type_opts = type_opts.schema_remote_base(remote_base);
+        }
+        let compiled = compile_types(&type_opts)?;
         (Some(profile), parsed.capabilities, selected, compiled)
     } else {
         let (Some(dir), Some(vert)) = (options.schema_dir.as_deref(), options.vertical.as_deref())
@@ -298,12 +320,17 @@ fn load_bind_and_merge_templates(
     let mut fallback_metadata: Option<(String, Value, Vec<Value>)> = None;
     let mut path_owners: BTreeMap<String, String> = BTreeMap::new();
 
+    let base_config = SchemaBaseConfig {
+        local_base: options.schema_local_base.as_deref(),
+        remote_base: options.schema_remote_base.as_deref(),
+    };
     for (idx, binding) in selected_services.iter().enumerate() {
         let target: Cow<'_, str> = match profile_source {
             Some(src) => Cow::Owned(resolve_service_schema_target(
                 src,
                 &binding.schema_url,
                 capabilities,
+                &base_config,
             )?),
             None => Cow::Borrowed(binding.schema_url.as_str()),
         };

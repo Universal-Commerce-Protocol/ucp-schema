@@ -165,6 +165,10 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
     // Check `requires` field (version constraints on extension schemas)
     check_requires(&schema, file, &mut diagnostics);
 
+    // Check that extensible capability/extension schemas stay open (no unevaluatedProperties/
+    // unevaluatedItems/additionalProperties: false that breaks allOf and 1+N composition).
+    check_extensibility_closedness(&schema, file, &mut diagnostics);
+
     // Check that `examples` entries validate against their own (sub)schema
     check_examples(&schema, &schema, file, "", &mut diagnostics);
 
@@ -202,6 +206,107 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
 fn pointer_path(path: &str, token: &str) -> String {
     let escaped = token.replace('~', "~0").replace('/', "~1");
     format!("{}/{}", path, escaped)
+}
+
+/// Guard extensible capability and extension schemas against closing keywords that break
+/// `allOf` / `1 + N` layered composition (`unevaluatedProperties: false`, `unevaluatedItems: false`,
+/// `additionalProperties: false`). Closed non-extensible envelopes (schemas without a reverse-domain
+/// capability `name` or capability-keyed `$defs`) remain permitted.
+fn check_extensibility_closedness(schema: &Value, file: &Path, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(root_obj) = schema.as_object() else {
+        return;
+    };
+    let is_extensible_capability_or_ext = root_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(crate::codegen::normalizer::is_reverse_domain_name)
+        || root_obj
+            .get("$defs")
+            .and_then(Value::as_object)
+            .is_some_and(|defs| {
+                defs.keys()
+                    .any(|k| crate::codegen::normalizer::is_reverse_domain_name(k))
+            });
+    if !is_extensible_capability_or_ext {
+        return;
+    }
+    check_closed_keywords_rec(schema, file, "", diagnostics);
+}
+
+/// Walk strictly in JSON Schema positions (never treating property-name maps like `properties`,
+/// `$defs`, `definitions`, `patternProperties`, or `dependentSchemas` as schema objects themselves)
+/// so a property literally named `"additionalProperties": false` is never misclassified as E009.
+fn check_closed_keywords_rec(
+    value: &Value,
+    file: &Path,
+    path: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Value::Object(map) = value else {
+        return;
+    };
+    for kw in [
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "additionalProperties",
+    ] {
+        if map.get(kw) == Some(&Value::Bool(false)) {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: "E009".to_string(),
+                file: file.to_path_buf(),
+                path: pointer_path(path, kw),
+                message: format!(
+                    "extensible capability/extension schema must not set '{kw}: false' (breaks allOf and 1+N layered extension composition)"
+                ),
+            });
+        }
+    }
+    for (k, v) in map {
+        if INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
+            continue;
+        }
+        let child_path = pointer_path(path, k);
+        match k.as_str() {
+            "properties" | "$defs" | "definitions" | "patternProperties" | "dependentSchemas" => {
+                if let Value::Object(submap) = v {
+                    for (sub_k, sub_v) in submap {
+                        check_closed_keywords_rec(
+                            sub_v,
+                            file,
+                            &pointer_path(&child_path, sub_k),
+                            diagnostics,
+                        );
+                    }
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Value::Array(arr) = v {
+                    for (i, item) in arr.iter().enumerate() {
+                        check_closed_keywords_rec(
+                            item,
+                            file,
+                            &format!("{child_path}/{i}"),
+                            diagnostics,
+                        );
+                    }
+                }
+            }
+            "items"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "propertyNames" => {
+                check_closed_keywords_rec(v, file, &child_path, diagnostics);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Validate that every `examples` entry conforms to its enclosing (sub)schema.

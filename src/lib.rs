@@ -57,8 +57,10 @@
 pub mod codegen;
 mod compose;
 mod error;
+mod export;
 mod linter;
 mod loader;
+pub mod mcp;
 mod namespace;
 pub mod openapi;
 mod resolver;
@@ -66,8 +68,11 @@ mod types;
 mod validator;
 
 pub use codegen::{
-    compile_types, generate_types, parse_profile_source, CodegenError, CompiledTypes,
-    GenerateTypesOptions, ParsedProfile, RestServiceBinding, TypesBundleDoc,
+    compile_types, generate_layered_types, generate_types, parse_profile_source,
+    resolve_extension_delta, write_layered_bundle, BaseLayerEntry, CodegenError, CompiledTypes,
+    ExtensionDeltaDoc, ExtensionLayerEntry, GenerateTypesOptions, LayerManifest,
+    LayeredTypesBundle, McpServiceBinding, ParsedProfile, RestServiceBinding, TypesBundleDoc,
+    BASE_LAYER_PATH, BASE_LAYER_REL_REF, LAYER_MANIFEST_SCHEMA_VERSION,
 };
 pub use compose::{
     capability_short_name, check_version_constraints, compose_from_payload, compose_schema,
@@ -76,10 +81,15 @@ pub use compose::{
     SchemaBaseConfig, VersionViolation,
 };
 pub use error::{ComposeError, ResolveError, SchemaError, ValidateError};
+pub use export::export_schema;
 pub use linter::{lint, lint_file, Diagnostic, FileResult, FileStatus, LintResult, Severity};
 pub use loader::{
     bundle_refs, bundle_refs_with_url_mapping, is_url, load_schema, load_schema_auto,
     load_schema_str, navigate_fragment,
+};
+pub use mcp::{
+    compact_mcp_schema, compose_layered_op_schema, generate_mcp, CompactOptions,
+    GenerateMcpOptions, McpToolSpec, McpToolsDoc,
 };
 pub use namespace::{reverse_labels, validate_binding, BindingError};
 pub use openapi::{generate_openapi, rewrite_defs_to_component_schemas, GenerateOpenApiOptions};
