@@ -11,7 +11,7 @@ use crate::codegen::normalizer::{
 };
 use crate::codegen::reachability::{is_container_op_key, LoadedSchema};
 use crate::codegen::reify::{
-    extract_const_or_single_enum_str, extract_if_discriminator, split_pascal_words,
+    extract_const_or_single_enum_str, is_conditional_ref_variant, split_pascal_words,
 };
 use crate::codegen::{collision_qualified_name, local_def_ref, CodegenError, SchemaMap};
 use crate::resolver::resolve;
@@ -129,20 +129,20 @@ impl<'a> ComposeCtx<'a> {
                 }
                 continue;
             }
-            if !is_discriminator_union_branch(b_obj) {
+            if !is_conditional_ref_variant(b_obj) {
                 return None;
             }
             cond_branches.push(branch.clone());
         }
 
         if obj.contains_key("if") || obj.contains_key("then") {
-            let (Some(if_val), Some(then_val)) = (obj.get("if"), obj.get("then")) else {
-                return None;
-            };
             let mut top_cond = Map::new();
-            top_cond.insert("if".to_string(), if_val.clone());
-            top_cond.insert("then".to_string(), then_val.clone());
-            if !is_discriminator_union_branch(&top_cond) {
+            for key in ["if", "then"] {
+                if let Some(val) = obj.get(key) {
+                    top_cond.insert(key.to_string(), val.clone());
+                }
+            }
+            if !is_conditional_ref_variant(&top_cond) {
                 return None;
             }
             cond_branches.push(Value::Object(top_cond));
@@ -484,7 +484,7 @@ impl<'a> ComposeCtx<'a> {
             let mut word_lists: Vec<Vec<String>> =
                 suffix_quals.into_iter().map(split_pascal_words).collect();
             let mut shared_tail = Vec::new();
-            while !word_lists.is_empty() && word_lists.iter().all(|w| w.len() > 1) {
+            while word_lists.iter().all(|w| w.len() > 1) {
                 let candidate = word_lists[0].last().cloned().unwrap_or_default();
                 if word_lists.iter().all(|w| w.last() == Some(&candidate)) {
                     for w in &mut word_lists {
@@ -588,27 +588,6 @@ impl<'a> ComposeCtx<'a> {
         }
         append_unique_allof_branches(target, &extra_applicators);
     }
-}
-
-fn is_discriminator_union_branch(obj: &Map<String, Value>) -> bool {
-    let (Some(if_obj), Some(then_val)) =
-        (obj.get("if").and_then(Value::as_object), obj.get("then"))
-    else {
-        return false;
-    };
-    let Some(then_obj) = then_val.as_object() else {
-        return false;
-    };
-    obj.keys().all(|k| {
-        matches!(
-            k.as_str(),
-            "if" | "then" | "title" | "description" | "$comment"
-        )
-    }) && extract_if_discriminator(if_obj).is_some()
-        && local_def_ref(then_val).is_some()
-        && then_obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "$ref" | "title" | "description" | "$comment"))
 }
 
 fn collect_allof_ref_targets<'a>(
