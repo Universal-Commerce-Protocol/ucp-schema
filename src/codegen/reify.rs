@@ -310,7 +310,7 @@ pub(crate) fn extract_const_or_single_enum_str(prop_val: &Value) -> Option<Strin
         .flatten()
 }
 
-fn split_pascal_words(s: &str) -> Vec<String> {
+pub(crate) fn split_pascal_words(s: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     for ch in s.chars() {
@@ -437,6 +437,22 @@ pub fn lower_conditional_unions(
     lowered_unions
 }
 
+pub(crate) fn is_conditional_ref_variant(branch: &Map<String, Value>) -> bool {
+    !branch.contains_key("else")
+        && branch.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "if" | "then" | "title" | "description" | "$comment"
+            )
+        })
+        && branch.get("then").and_then(local_def_ref).is_some()
+        && branch
+            .get("if")
+            .and_then(Value::as_object)
+            .and_then(extract_if_discriminator)
+            .is_some()
+}
+
 pub(super) fn extract_conditional_union_branches(
     parent_schema: &Value,
 ) -> Option<ConditionalUnionBranches> {
@@ -452,20 +468,7 @@ pub(super) fn extract_conditional_union_branches(
             non_variant_branches.push(branch.clone());
             continue;
         };
-        let is_ref_variant = !branch_obj.contains_key("else")
-            && branch_obj.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "if" | "then" | "title" | "description" | "$comment"
-                )
-            })
-            && branch_obj.get("then").and_then(local_def_ref).is_some()
-            && branch_obj
-                .get("if")
-                .and_then(Value::as_object)
-                .and_then(extract_if_discriminator)
-                .is_some();
-        if !is_ref_variant {
+        if !is_conditional_ref_variant(branch_obj) {
             non_variant_branches.push(branch.clone());
             continue;
         }
