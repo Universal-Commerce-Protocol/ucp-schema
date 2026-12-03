@@ -9,11 +9,11 @@ use clap::{Parser, Subcommand};
 use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
     detect_direction, extract_capabilities, extract_capabilities_from_profile,
-    extract_jsonrpc_payload, generate_layered_types, generate_openapi, generate_types, is_url,
-    lint, load_schema, load_schema_auto, load_schema_str, resolve, select_operation_schema,
-    validate, write_layered_bundle, CodegenError, ComposeError, DetectedDirection, Direction,
-    FileStatus, GenerateOpenApiOptions, GenerateTypesOptions, ResolveError, ResolveOptions,
-    SchemaBaseConfig, ValidateError,
+    extract_jsonrpc_payload, generate_layered_types, generate_mcp, generate_openapi,
+    generate_types, is_url, lint, load_schema, load_schema_auto, load_schema_str, resolve,
+    select_operation_schema, validate, write_layered_bundle, CodegenError, ComposeError,
+    DetectedDirection, Direction, FileStatus, GenerateMcpOptions, GenerateOpenApiOptions,
+    GenerateTypesOptions, ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
 };
 
 /// Errors with associated CLI exit codes.
@@ -371,6 +371,83 @@ enum Commands {
         )]
         pretty: bool,
     },
+
+    /// Generate self-contained, host-safe MCP tool schemas from a UCP discovery profile or vertical schema directory
+    #[command(
+        name = "generate-mcp",
+        group(clap::ArgGroup::new("src").required(true).args(["profile", "schema_dir"]))
+    )]
+    GenerateMcp {
+        /// Path or URL to a UCP discovery profile declaring an MCP service binding
+        #[arg(long, short = 'p')]
+        profile: Option<String>,
+
+        /// Local directory containing UCP JSON schema files (mutually exclusive with --profile)
+        #[arg(long, short = 's', requires = "vertical")]
+        schema_dir: Option<PathBuf>,
+
+        /// Vertical directory slug to compile with --schema-dir (e.g. shopping, food, lodging)
+        #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
+        vertical: Option<String>,
+
+        /// Explicit capability FQDN to include in directory mode (repeatable or comma-separated)
+        #[arg(
+            long = "capability",
+            alias = "capabilities",
+            value_delimiter = ',',
+            conflicts_with = "profile",
+            requires = "schema_dir"
+        )]
+        capabilities: Vec<String>,
+
+        /// Explicit capability extension FQDN to include in directory mode (repeatable or comma-separated)
+        #[arg(
+            long = "extension",
+            alias = "extensions",
+            value_delimiter = ',',
+            conflicts_with = "profile",
+            requires = "schema_dir"
+        )]
+        extensions: Vec<String>,
+
+        /// Local directory for offline URL resolution in --profile mode
+        #[arg(long)]
+        schema_local_base: Option<PathBuf>,
+
+        /// URL prefix to strip when mapping profile schema/service URLs onto --schema-local-base
+        #[arg(long)]
+        schema_remote_base: Option<String>,
+
+        /// Optional service FQDN filter when multiple MCP services are present (e.g. dev.ucp.shopping)
+        #[arg(long)]
+        service: Option<String>,
+
+        /// Include compiled outputSchema per tool (omitted by default)
+        #[arg(long)]
+        include_output_schemas: bool,
+
+        /// Disable lossless MCP schema compaction (emit raw composed schemas)
+        #[arg(long)]
+        no_compact: bool,
+
+        /// Omit the UCP OpenRPC `meta` parameter from emitted tool inputSchemas
+        #[arg(long)]
+        omit_meta: bool,
+
+        /// Output file path (emits JSON to stdout if omitted)
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+
+        /// Pretty-print JSON output (defaults to true; use --pretty=false for compact)
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = clap::ArgAction::Set
+        )]
+        pretty: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -506,6 +583,36 @@ fn main() -> ExitCode {
             schema_remote_base,
             service,
             server_url,
+            output,
+            pretty,
+        }),
+
+        Commands::GenerateMcp {
+            profile,
+            schema_dir,
+            vertical,
+            capabilities,
+            extensions,
+            schema_local_base,
+            schema_remote_base,
+            service,
+            include_output_schemas,
+            no_compact,
+            omit_meta,
+            output,
+            pretty,
+        } => run_generate_mcp(GenerateMcpArgs {
+            profile,
+            schema_dir,
+            vertical,
+            capabilities,
+            extensions,
+            schema_local_base,
+            schema_remote_base,
+            service,
+            include_output_schemas,
+            no_compact,
+            omit_meta,
             output,
             pretty,
         }),
@@ -1053,6 +1160,41 @@ fn run_generate_openapi(args: GenerateOpenapiArgs) -> Result<(), u8> {
     }
     let spec = generate_openapi(&options).map_err(cli_err(false))?;
     write_json_output(&spec, args.output, args.pretty)
+}
+
+struct GenerateMcpArgs {
+    profile: Option<String>,
+    schema_dir: Option<PathBuf>,
+    vertical: Option<String>,
+    capabilities: Vec<String>,
+    extensions: Vec<String>,
+    schema_local_base: Option<PathBuf>,
+    schema_remote_base: Option<String>,
+    service: Option<String>,
+    include_output_schemas: bool,
+    no_compact: bool,
+    omit_meta: bool,
+    output: Option<PathBuf>,
+    pretty: bool,
+}
+
+fn run_generate_mcp(args: GenerateMcpArgs) -> Result<(), u8> {
+    let mut options = GenerateMcpOptions::default()
+        .capabilities(args.capabilities)
+        .extensions(args.extensions)
+        .include_output_schemas(args.include_output_schemas)
+        .compact(!args.no_compact)
+        .omit_meta(args.omit_meta);
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
+    options.schema_local_base = args.schema_local_base;
+    options.schema_remote_base = args.schema_remote_base;
+    if let Some(svc) = args.service {
+        options = options.service(svc);
+    }
+    let doc = generate_mcp(&options).map_err(cli_err(false))?;
+    write_json_output(&doc, args.output, args.pretty)
 }
 
 /// Shared helper: serialize JSON and write to output or stdout.
