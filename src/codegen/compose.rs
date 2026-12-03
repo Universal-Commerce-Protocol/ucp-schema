@@ -10,7 +10,9 @@ use crate::codegen::normalizer::{
     rewrite_refs_to_defs,
 };
 use crate::codegen::reachability::{is_container_op_key, LoadedSchema};
-use crate::codegen::reify::{extract_const_or_single_enum_str, split_pascal_words};
+use crate::codegen::reify::{
+    extract_const_or_single_enum_str, extract_if_discriminator, split_pascal_words,
+};
 use crate::codegen::{collision_qualified_name, local_def_ref, CodegenError, SchemaMap};
 use crate::resolver::resolve;
 use crate::types::{Direction, ResolveOptions};
@@ -20,6 +22,7 @@ struct ComposeCtx<'a> {
     defs: &'a mut SchemaMap,
     inlined_mixin_defs: &'a mut BTreeSet<String>,
     composed_wrappers: BTreeMap<String, (String, BTreeSet<String>)>,
+    active_targets: BTreeSet<String>,
 }
 
 impl<'a> ComposeCtx<'a> {
@@ -33,6 +36,7 @@ impl<'a> ComposeCtx<'a> {
             defs,
             inlined_mixin_defs,
             composed_wrappers: BTreeMap::new(),
+            active_targets: BTreeSet::new(),
         }
     }
 
@@ -51,18 +55,23 @@ impl<'a> ComposeCtx<'a> {
     }
 
     fn modify_target_def(&mut self, name: &str, f: impl FnOnce(&mut Value, &mut Self)) -> bool {
+        if self.active_targets.contains(name) {
+            return false;
+        }
         let is_root = self.root_raw_schemas.contains_key(name);
         let Some(mut schema) = self.get_schema(name).cloned() else {
             return false;
         };
+        self.active_targets.insert(name.to_string());
         f(&mut schema, self);
+        self.active_targets.remove(name);
         if let Some(extra_all_of) = self
             .get_schema(name)
             .and_then(|s| s.get("allOf"))
             .and_then(Value::as_array)
             .cloned()
         {
-            append_unique_allof_branches(&mut schema, extra_all_of);
+            append_unique_allof_branches(&mut schema, &extra_all_of);
         }
         if is_root {
             self.root_raw_schemas.insert(name.to_string(), schema);
@@ -120,25 +129,21 @@ impl<'a> ComposeCtx<'a> {
                 }
                 continue;
             }
-            let is_cond = (b_obj.contains_key("if") || b_obj.contains_key("then"))
-                && b_obj.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "if" | "then" | "title" | "description" | "$comment"
-                    )
-                });
-            if !is_cond {
+            if !is_discriminator_union_branch(b_obj) {
                 return None;
             }
             cond_branches.push(branch.clone());
         }
 
         if obj.contains_key("if") || obj.contains_key("then") {
+            let (Some(if_val), Some(then_val)) = (obj.get("if"), obj.get("then")) else {
+                return None;
+            };
             let mut top_cond = Map::new();
-            for key in ["if", "then"] {
-                if let Some(val) = obj.get(key) {
-                    top_cond.insert(key.to_string(), val.clone());
-                }
+            top_cond.insert("if".to_string(), if_val.clone());
+            top_cond.insert("then".to_string(), then_val.clone());
+            if !is_discriminator_union_branch(&top_cond) {
+                return None;
             }
             cond_branches.push(Value::Object(top_cond));
         }
@@ -158,34 +163,93 @@ impl<'a> ComposeCtx<'a> {
         Some((base_name.to_string(), cond_branches, wrapped))
     }
 
+    fn wrapper_inlines_def(
+        &self,
+        wrapper: &str,
+        target_def: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        if !visited.insert(wrapper.to_string()) {
+            return false;
+        }
+        let Some((common_base, constituents)) = self.composed_wrappers.get(wrapper) else {
+            return false;
+        };
+        if common_base == target_def || self.wrapper_inlines_def(common_base, target_def, visited) {
+            return true;
+        }
+        if self.def_extends_target(common_base, target_def) {
+            return false;
+        }
+        constituents
+            .iter()
+            .any(|c| self.def_extends_target(c, target_def))
+    }
+
+    fn append_allof_branches_to_def(&mut self, base_def: &str, branches: &[Value]) -> bool {
+        let Some(target_schema) = self.get_schema_mut(base_def) else {
+            return false;
+        };
+        append_unique_allof_branches(target_schema, branches);
+        let derived_wrappers: Vec<String> = self
+            .composed_wrappers
+            .keys()
+            .filter(|wrapper| {
+                wrapper.as_str() != base_def
+                    && self.wrapper_inlines_def(wrapper, base_def, &mut BTreeSet::new())
+            })
+            .cloned()
+            .collect();
+        for wrapper in derived_wrappers {
+            if let Some(wrapper_schema) = self.get_schema_mut(&wrapper) {
+                append_unique_allof_branches(wrapper_schema, branches);
+            }
+        }
+        true
+    }
+
     fn try_fold_pure_conditional_wrapper(&mut self, def_name: &str) -> Option<String> {
         let (base_def, cond_branches, wrapped) = self.peek_pure_conditional_wrapper(def_name)?;
-        let target_schema = self.get_schema_mut(&base_def)?;
-        append_unique_allof_branches(target_schema, cond_branches);
+        if !self.append_allof_branches_to_def(&base_def, &cond_branches) {
+            return None;
+        }
         self.inlined_mixin_defs.extend(wrapped);
         Some(base_def)
     }
 
     fn ancestor_ranks(&self, start: &str) -> BTreeMap<String, (usize, usize)> {
+        fn push_parent(
+            parent: &str,
+            dist: usize,
+            max_idx: usize,
+            idx: usize,
+            ranks: &mut BTreeMap<String, (usize, usize)>,
+            queue: &mut VecDeque<(String, usize, usize)>,
+        ) {
+            let next_rank = (dist + 1, max_idx.max(idx));
+            if ranks.get(parent).is_none_or(|&prev| next_rank < prev) {
+                ranks.insert(parent.to_string(), next_rank);
+                queue.push_back((parent.to_string(), next_rank.0, next_rank.1));
+            }
+        }
+
         let mut ranks = BTreeMap::from([(start.to_string(), (0usize, 0usize))]);
         let mut queue = VecDeque::from([(start.to_string(), 0usize, 0usize)]);
         while let Some((curr, dist, max_idx)) = queue.pop_front() {
-            let Some(all_of) = self
-                .get_schema(&curr)
-                .and_then(|s| s.get("allOf"))
-                .and_then(Value::as_array)
-            else {
+            if let Some((common_base, constituents)) = self.composed_wrappers.get(&curr) {
+                push_parent(common_base, dist, max_idx, 0, &mut ranks, &mut queue);
+                for (idx, constituent) in constituents.iter().enumerate() {
+                    push_parent(constituent, dist, max_idx, idx + 1, &mut ranks, &mut queue);
+                }
+                continue;
+            }
+            let Some(schema) = self.get_schema(&curr) else {
                 continue;
             };
-            for (idx, branch) in all_of.iter().enumerate() {
-                let Some(parent) = local_def_ref(branch) else {
-                    continue;
-                };
-                let next_rank = (dist + 1, max_idx.max(idx));
-                if ranks.get(parent).is_none_or(|&prev| next_rank < prev) {
-                    ranks.insert(parent.to_string(), next_rank);
-                    queue.push_back((parent.to_string(), next_rank.0, next_rank.1));
-                }
+            let mut parents = Vec::new();
+            collect_allof_ref_targets(schema, None, &mut parents);
+            for (parent, idx) in parents {
+                push_parent(parent, dist, max_idx, idx, &mut ranks, &mut queue);
             }
         }
         ranks
@@ -289,6 +353,9 @@ impl<'a> ComposeCtx<'a> {
             }
         }
         constituents.remove(&common_base);
+        if constituents.is_empty() {
+            return common_base;
+        }
         if constituents.len() == 1 {
             return constituents.into_iter().next().expect("single constituent");
         }
@@ -377,29 +444,38 @@ impl<'a> ComposeCtx<'a> {
         let Some(schema) = self.get_schema(def_name) else {
             return;
         };
-        fn scan_props(obj: &Value, out: &mut BTreeMap<String, String>) {
-            let Some(props) = obj.get("properties").and_then(Value::as_object) else {
-                return;
-            };
-            for (k, v) in props {
-                if let Some(c) = extract_const_or_single_enum_str(v) {
-                    out.insert(k.clone(), c);
-                }
-            }
+        self.collect_consts_in_node(schema, stop_base, visited, out);
+    }
+
+    fn collect_consts_in_node(
+        &self,
+        node: &Value,
+        stop_base: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        if let Some(parent) = local_def_ref(node) {
+            self.collect_consts_above_base(parent, stop_base, visited, out);
         }
-        if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
+        if let Some(all_of) = node.get("allOf").and_then(Value::as_array) {
             for branch in all_of {
-                if let Some(parent) = local_def_ref(branch) {
-                    self.collect_consts_above_base(parent, stop_base, visited, out);
-                } else {
-                    scan_props(branch, out);
-                }
+                self.collect_consts_in_node(branch, stop_base, visited, out);
             }
         }
-        scan_props(schema, out);
+        let Some(props) = node.get("properties").and_then(Value::as_object) else {
+            return;
+        };
+        for (k, v) in props {
+            if let Some(c) = extract_const_or_single_enum_str(v) {
+                out.insert(k.clone(), c);
+            }
+        }
     }
 
     fn compose_wrapper_name(&self, base_def: &str, constituents: &BTreeSet<String>) -> String {
+        if constituents.is_empty() {
+            return base_def.to_string();
+        }
         let base_stem = if let Some(suffix_quals) = constituents
             .iter()
             .map(|c| c.strip_suffix(base_def).filter(|s| !s.is_empty()))
@@ -408,7 +484,7 @@ impl<'a> ComposeCtx<'a> {
             let mut word_lists: Vec<Vec<String>> =
                 suffix_quals.into_iter().map(split_pascal_words).collect();
             let mut shared_tail = Vec::new();
-            while word_lists.iter().all(|w| w.len() > 1) {
+            while !word_lists.is_empty() && word_lists.iter().all(|w| w.len() > 1) {
                 let candidate = word_lists[0].last().cloned().unwrap_or_default();
                 if word_lists.iter().all(|w| w.last() == Some(&candidate)) {
                     for w in &mut word_lists {
@@ -468,41 +544,86 @@ impl<'a> ComposeCtx<'a> {
         let Some(schema) = self.get_schema(def_name).cloned() else {
             return;
         };
-        if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
-            for branch in all_of {
-                if let Some(ref_target) = local_def_ref(branch) {
-                    self.merge_def_delta_above_base(target, ref_target, stop_base, visited);
-                    continue;
-                }
-                self.merge_wrapper_node_into_target(target, branch);
-            }
-        }
-        self.merge_wrapper_node_into_target(target, &schema);
+        self.merge_wrapper_node_into_target(target, &schema, stop_base, visited);
     }
 
-    fn merge_wrapper_node_into_target(&mut self, target: &mut Value, node: &Value) {
+    fn merge_wrapper_node_into_target(
+        &mut self,
+        target: &mut Value,
+        node: &Value,
+        stop_base: &str,
+        visited: &mut BTreeSet<String>,
+    ) {
+        if let Some(ref_target) = local_def_ref(node) {
+            self.merge_def_delta_above_base(target, ref_target, stop_base, visited);
+        }
+        if let Some(all_of) = node.get("allOf").and_then(Value::as_array) {
+            for branch in all_of {
+                self.merge_wrapper_node_into_target(target, branch, stop_base, visited);
+            }
+        }
         merge_single_branch_into_target(target, node, self);
         merge_branch_dependent_required(target, node);
         let Some(node_obj) = node.as_object() else {
             return;
         };
-        let mut applicators = Map::new();
-        for key in [
-            "if",
-            "then",
-            "else",
-            "anyOf",
-            "oneOf",
-            "not",
-            "dependentSchemas",
-        ] {
+        if node_obj.contains_key("if")
+            && (node_obj.contains_key("then") || node_obj.contains_key("else"))
+        {
+            let mut conditional = Map::new();
+            for key in ["if", "then", "else"] {
+                if let Some(val) = node_obj.get(key) {
+                    conditional.insert(key.to_string(), val.clone());
+                }
+            }
+            append_unique_allof_branches(target, &[Value::Object(conditional)]);
+        }
+        let mut extra_applicators = Vec::new();
+        for key in ["anyOf", "oneOf", "not", "dependentSchemas"] {
             if let Some(val) = node_obj.get(key) {
-                applicators.insert(key.to_string(), val.clone());
+                let mut entry = Map::new();
+                entry.insert(key.to_string(), val.clone());
+                extra_applicators.push(Value::Object(entry));
             }
         }
-        if !applicators.is_empty() {
-            append_unique_allof_branches(target, vec![Value::Object(applicators)]);
-        }
+        append_unique_allof_branches(target, &extra_applicators);
+    }
+}
+
+fn is_discriminator_union_branch(obj: &Map<String, Value>) -> bool {
+    let (Some(if_obj), Some(then_val)) =
+        (obj.get("if").and_then(Value::as_object), obj.get("then"))
+    else {
+        return false;
+    };
+    let Some(then_obj) = then_val.as_object() else {
+        return false;
+    };
+    obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "if" | "then" | "title" | "description" | "$comment"
+        )
+    }) && extract_if_discriminator(if_obj).is_some()
+        && local_def_ref(then_val).is_some()
+        && then_obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "$ref" | "title" | "description" | "$comment"))
+}
+
+fn collect_allof_ref_targets<'a>(
+    node: &'a Value,
+    base_idx: Option<usize>,
+    out: &mut Vec<(&'a str, usize)>,
+) {
+    if let Some(parent) = local_def_ref(node) {
+        out.push((parent, base_idx.unwrap_or(0)));
+    }
+    let Some(all_of) = node.get("allOf").and_then(Value::as_array) else {
+        return;
+    };
+    for (idx, branch) in all_of.iter().enumerate() {
+        collect_allof_ref_targets(branch, Some(base_idx.unwrap_or(idx)), out);
     }
 }
 
@@ -866,7 +987,7 @@ fn merge_extension_items(
     };
     let cond_branches: Vec<Value> = if let Some(Value::Array(arr)) = ext_items_obj.get("allOf") {
         arr.clone()
-    } else if ext_items_obj.contains_key("if") || ext_items_obj.contains_key("then") {
+    } else if ext_items_obj.contains_key("if") && ext_items_obj.contains_key("then") {
         vec![ext_items.clone()]
     } else {
         return;
@@ -877,18 +998,20 @@ fn merge_extension_items(
         .and_then(local_def_ref)
         .map(str::to_string)
     {
-        if let Some(target_schema) = ctx.get_schema_mut(&item_def) {
-            append_unique_allof_branches(target_schema, cond_branches);
+        if ctx.append_allof_branches_to_def(&item_def, &cond_branches) {
             return;
         }
     }
 
     if let Some(base_items) = base_obj.get_mut("items") {
-        append_unique_allof_branches(base_items, cond_branches);
+        append_unique_allof_branches(base_items, &cond_branches);
     }
 }
 
-fn append_unique_allof_branches(target: &mut Value, branches: Vec<Value>) {
+fn append_unique_allof_branches(target: &mut Value, branches: &[Value]) {
+    if branches.is_empty() {
+        return;
+    }
     let Some(all_of) = target.as_object_mut().and_then(|o| {
         o.entry("allOf".to_string())
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -897,8 +1020,8 @@ fn append_unique_allof_branches(target: &mut Value, branches: Vec<Value>) {
         return;
     };
     for branch in branches {
-        if !all_of.contains(&branch) {
-            all_of.push(branch);
+        if !all_of.contains(branch) {
+            all_of.push(branch.clone());
         }
     }
 }
@@ -1596,6 +1719,558 @@ mod tests {
         assert!(all_of.contains(&json!({
             "if": { "required": ["b_flag"] },
             "then": { "required": ["variant"] }
+        })));
+    }
+
+    #[test]
+    fn modify_target_def_guards_reentrancy_and_restores_access_on_exit() {
+        let mut roots = BTreeMap::from([(
+            "Category".to_string(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "parent": { "$ref": "#/$defs/Category" }
+                }
+            }),
+        )]);
+        let mut defs = BTreeMap::new();
+        let mut inlined = BTreeSet::new();
+        let overlay = json!({
+            "type": "object",
+            "required": ["slug"],
+            "properties": {
+                "slug": { "type": "string" },
+                "parent": {
+                    "required": ["parent_note"],
+                    "properties": { "parent_note": { "type": "string" } }
+                }
+            }
+        });
+
+        let mut ctx = ComposeCtx::new(&mut roots, &mut defs, &mut inlined);
+        assert!(ctx.modify_target_def("Category", |target, ctx| {
+            assert!(!ctx.modify_target_def("Category", |_, _| {}));
+            merge_extension_into_schema(target, &overlay, "Category", ctx);
+        }));
+        assert!(ctx.modify_target_def("Category", |target, _| {
+            if let Some(props) = target.get_mut("properties").and_then(Value::as_object_mut) {
+                props.insert("after_exit".to_string(), json!({ "type": "boolean" }));
+            }
+        }));
+
+        let category = &roots["Category"];
+        assert!(category["properties"].get("slug").is_some());
+        assert!(category["properties"].get("after_exit").is_some());
+        assert!(category["properties"].get("parent_note").is_none());
+        assert_eq!(category["required"], json!(["slug"]));
+        assert!(category["properties"]["parent"]["properties"]
+            .get("parent_note")
+            .is_some());
+        assert_eq!(
+            category["properties"]["parent"]["required"],
+            json!(["parent_note"])
+        );
+    }
+
+    #[test]
+    fn conditional_wrapper_requires_discriminator_if_then_ref_and_keeps_validation_scoped() {
+        let mut roots = BTreeMap::from([
+            (
+                "Policy".to_string(),
+                json!({ "type": "object", "properties": { "type": { "type": "string" } } }),
+            ),
+            (
+                "IncompleteAllOfIfOnly".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        { "if": { "properties": { "type": { "const": "return" } } } }
+                    ]
+                }),
+            ),
+            (
+                "IncompleteTopIfOnly".to_string(),
+                json!({
+                    "allOf": [{ "$ref": "#/$defs/Policy" }],
+                    "if": { "properties": { "type": { "const": "return" } } }
+                }),
+            ),
+            (
+                "IncompleteTopThenOnly".to_string(),
+                json!({
+                    "allOf": [{ "$ref": "#/$defs/Policy" }],
+                    "then": { "$ref": "#/$defs/ReturnPolicy" }
+                }),
+            ),
+            (
+                "ReturnPoliciesItem".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        {
+                            "if": { "properties": { "type": { "const": "return" } } },
+                            "then": { "$ref": "#/$defs/ReturnPolicy" }
+                        }
+                    ]
+                }),
+            ),
+            (
+                "LineItem".to_string(),
+                json!({ "type": "object", "properties": { "id": { "type": "string" } } }),
+            ),
+            (
+                "ScopedValidationLineItem".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/LineItem" },
+                        {
+                            "if": { "required": ["gift_wrap"] },
+                            "then": { "required": ["gift_note"] }
+                        }
+                    ]
+                }),
+            ),
+            (
+                "GiftLineItem".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/LineItem" },
+                        { "type": "object", "properties": { "gift_wrap": { "type": "boolean" } } }
+                    ]
+                }),
+            ),
+        ]);
+        let mut defs = BTreeMap::new();
+        let mut inlined = BTreeSet::new();
+        let mut checkout = json!({
+            "type": "object",
+            "properties": {
+                "policies": { "type": "array", "items": { "$ref": "#/$defs/Policy" } },
+                "line_items": { "type": "array", "items": { "$ref": "#/$defs/LineItem" } }
+            }
+        });
+        let ext_scoped = json!({
+            "type": "object",
+            "properties": {
+                "policies": { "type": "array", "items": { "if": { "required": ["type"] } } },
+                "line_items": { "type": "array", "items": { "$ref": "#/$defs/ScopedValidationLineItem" } }
+            }
+        });
+        let ext_gift = json!({
+            "type": "object",
+            "properties": {
+                "line_items": { "type": "array", "items": { "$ref": "#/$defs/GiftLineItem" } }
+            }
+        });
+
+        let mut ctx = ComposeCtx::new(&mut roots, &mut defs, &mut inlined);
+        assert!(ctx
+            .peek_pure_conditional_wrapper("IncompleteAllOfIfOnly")
+            .is_none());
+        assert!(ctx
+            .peek_pure_conditional_wrapper("IncompleteTopIfOnly")
+            .is_none());
+        assert!(ctx
+            .peek_pure_conditional_wrapper("IncompleteTopThenOnly")
+            .is_none());
+        assert!(ctx
+            .peek_pure_conditional_wrapper("ScopedValidationLineItem")
+            .is_none());
+        assert!(ctx
+            .peek_pure_conditional_wrapper("ReturnPoliciesItem")
+            .is_some());
+
+        merge_extension_into_schema(&mut checkout, &ext_scoped, "Checkout", &mut ctx);
+        merge_extension_into_schema(&mut checkout, &ext_gift, "Checkout", &mut ctx);
+
+        assert!(roots["Policy"].get("allOf").is_none());
+        assert!(roots["LineItem"].get("allOf").is_none());
+        assert_eq!(
+            checkout["properties"]["line_items"]["items"]["$ref"],
+            "#/$defs/GiftScopedValidationLineItem"
+        );
+        let composed_all_of = roots["GiftScopedValidationLineItem"]["allOf"]
+            .as_array()
+            .expect("composed line item allOf");
+        assert!(composed_all_of.contains(&json!({
+            "if": { "required": ["gift_wrap"] },
+            "then": { "required": ["gift_note"] }
+        })));
+    }
+
+    #[test]
+    fn composed_wrappers_stay_order_independent_with_late_conditional_folds_and_secondary_ancestors(
+    ) {
+        let base_roots = BTreeMap::from([
+            (
+                "Policy".to_string(),
+                json!({
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": { "type": { "type": "string" } }
+                }),
+            ),
+            (
+                "ReturnPoliciesItem".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        {
+                            "if": { "properties": { "type": { "const": "return" } } },
+                            "then": { "$ref": "#/$defs/ReturnPolicy" }
+                        }
+                    ]
+                }),
+            ),
+            (
+                "ExtAPolicy".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        { "type": "object", "properties": { "a_meta": { "type": "string" } } }
+                    ]
+                }),
+            ),
+            (
+                "ExtBPolicy".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        { "type": "object", "properties": { "b_meta": { "type": "boolean" } } }
+                    ]
+                }),
+            ),
+            (
+                "ExtCPolicy".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        { "type": "object", "properties": { "c_meta": { "type": "integer" } } }
+                    ]
+                }),
+            ),
+            (
+                "SubPolicy".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        { "type": "object", "properties": { "region": { "type": "string" } } }
+                    ]
+                }),
+            ),
+            (
+                "ExtASubPolicy".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/SubPolicy" },
+                        { "type": "object", "properties": { "sub_a": { "type": "string" } } }
+                    ]
+                }),
+            ),
+            (
+                "ExtBSubPolicy".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/SubPolicy" },
+                        { "type": "object", "properties": { "sub_b": { "type": "string" } } }
+                    ]
+                }),
+            ),
+            (
+                "Base".to_string(),
+                json!({ "type": "object", "properties": { "id": { "type": "string" } } }),
+            ),
+            (
+                "MixinX".to_string(),
+                json!({
+                    "type": "object",
+                    "properties": { "type": { "type": "string" }, "x_tag": { "type": "string" } }
+                }),
+            ),
+            (
+                "MixinXCondItem".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/MixinX" },
+                        {
+                            "if": { "properties": { "type": { "const": "special" } } },
+                            "then": { "$ref": "#/$defs/SpecialMixinX" }
+                        }
+                    ]
+                }),
+            ),
+            (
+                "ExtABase".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Base" },
+                        { "$ref": "#/$defs/MixinX" },
+                        { "type": "object", "properties": { "a_only": { "type": "string" } } }
+                    ]
+                }),
+            ),
+            (
+                "ExtBBase".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Base" },
+                        { "type": "object", "properties": { "b_only": { "type": "string" } } }
+                    ]
+                }),
+            ),
+        ]);
+
+        let ext_return = json!({
+            "type": "object",
+            "properties": {
+                "policies": { "type": "array", "items": { "$ref": "#/$defs/ReturnPoliciesItem" } }
+            }
+        });
+        let ext_a = json!({
+            "type": "object",
+            "properties": {
+                "policies": { "type": "array", "items": { "$ref": "#/$defs/ExtAPolicy" } },
+                "sub_policies": { "type": "array", "items": { "$ref": "#/$defs/ExtASubPolicy" } }
+            }
+        });
+        let ext_b = json!({
+            "type": "object",
+            "properties": {
+                "policies": { "type": "array", "items": { "$ref": "#/$defs/ExtBPolicy" } },
+                "sub_policies": { "type": "array", "items": { "$ref": "#/$defs/ExtBSubPolicy" } }
+            }
+        });
+        let ext_c = json!({
+            "type": "object",
+            "properties": {
+                "policies": { "type": "array", "items": { "$ref": "#/$defs/ExtCPolicy" } }
+            }
+        });
+
+        let run_policy_order = |exts: &[&Value]| {
+            let mut roots = base_roots.clone();
+            let mut defs = BTreeMap::new();
+            let mut inlined = BTreeSet::new();
+            let mut cart = json!({
+                "type": "object",
+                "properties": {
+                    "policies": { "type": "array", "items": { "$ref": "#/$defs/Policy" } },
+                    "sub_policies": { "type": "array", "items": { "$ref": "#/$defs/SubPolicy" } }
+                }
+            });
+            let mut checkout = cart.clone();
+            let mut ctx = ComposeCtx::new(&mut roots, &mut defs, &mut inlined);
+            for ext in exts {
+                merge_extension_into_schema(&mut cart, ext, "Cart", &mut ctx);
+                merge_extension_into_schema(&mut checkout, ext, "Checkout", &mut ctx);
+            }
+            merge_extension_into_schema(&mut checkout, &ext_c, "Checkout", &mut ctx);
+            // Re-apply return wrapper to verify propagation is idempotent.
+            merge_extension_into_schema(&mut checkout, &ext_return, "Checkout", &mut ctx);
+            (cart, checkout, roots)
+        };
+
+        let (cart_early, co_early, roots_early) = run_policy_order(&[&ext_return, &ext_a, &ext_b]);
+        let (cart_late, co_late, roots_late) = run_policy_order(&[&ext_a, &ext_b, &ext_return]);
+
+        assert_eq!(
+            cart_early["properties"]["policies"]["items"]["$ref"],
+            "#/$defs/ExtAExtBPolicy"
+        );
+        assert_eq!(cart_early, cart_late);
+        assert_eq!(co_early, co_late);
+        assert_eq!(roots_early["Policy"], roots_late["Policy"]);
+        assert_eq!(roots_early["ExtAExtBPolicy"], roots_late["ExtAExtBPolicy"]);
+        assert_eq!(
+            roots_early["ExtAExtBExtCPolicy"],
+            roots_late["ExtAExtBExtCPolicy"]
+        );
+        assert_eq!(
+            roots_early["ExtAExtBSubPolicy"],
+            roots_late["ExtAExtBSubPolicy"]
+        );
+        assert_eq!(
+            roots_late["ExtAExtBPolicy"]["allOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            roots_late["ExtAExtBExtCPolicy"]["allOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Secondary ancestor preservation and late conditional fold propagation via constituent.
+        let mut roots = base_roots;
+        let mut defs = BTreeMap::new();
+        let mut inlined = BTreeSet::new();
+        let mut doc = json!({
+            "type": "object",
+            "properties": { "item": { "$ref": "#/$defs/Base" } }
+        });
+        let mut ctx = ComposeCtx::new(&mut roots, &mut defs, &mut inlined);
+        for target_ref in [
+            "#/$defs/ExtABase",
+            "#/$defs/ExtBBase",
+            "#/$defs/MixinX",
+            "#/$defs/MixinXCondItem",
+        ] {
+            let ext = json!({
+                "type": "object",
+                "properties": { "item": { "$ref": target_ref } }
+            });
+            merge_extension_into_schema(&mut doc, &ext, "Doc", &mut ctx);
+        }
+        assert_eq!(doc["properties"]["item"]["$ref"], "#/$defs/ExtAExtBBase");
+        let cond = json!({
+            "if": { "properties": { "type": { "const": "special" } } },
+            "then": { "$ref": "#/$defs/SpecialMixinX" }
+        });
+        assert!(roots["MixinX"]["allOf"].as_array().unwrap().contains(&cond));
+        assert!(roots["ExtAExtBBase"]["allOf"]
+            .as_array()
+            .unwrap()
+            .contains(&cond));
+    }
+
+    #[test]
+    fn compose_wrapper_name_handles_empty_constituents_without_panicking() {
+        let mut roots = BTreeMap::from([("Policy".to_string(), json!({ "type": "object" }))]);
+        let mut defs = BTreeMap::new();
+        let mut inlined = BTreeSet::new();
+        let mut ctx = ComposeCtx::new(&mut roots, &mut defs, &mut inlined);
+
+        assert_eq!(
+            ctx.compose_wrapper_name("Policy", &BTreeSet::new()),
+            "Policy"
+        );
+
+        ctx.composed_wrappers.insert(
+            "EmptyAliasA".to_string(),
+            ("Policy".to_string(), BTreeSet::new()),
+        );
+        ctx.composed_wrappers.insert(
+            "EmptyAliasB".to_string(),
+            ("Policy".to_string(), BTreeSet::new()),
+        );
+        assert_eq!(
+            ctx.resolve_merged_def_ref("EmptyAliasA", "EmptyAliasB"),
+            "Policy"
+        );
+    }
+
+    #[test]
+    fn wrapper_delta_preserves_ref_siblings_nested_allof_and_separates_union_applicators() {
+        let mut roots = BTreeMap::from([
+            (
+                "Policy".to_string(),
+                json!({
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": { "type": { "type": "string" } }
+                }),
+            ),
+            (
+                "ExtAPolicy".to_string(),
+                json!({
+                    "allOf": [{
+                        "$ref": "#/$defs/Policy",
+                        "properties": { "ref_sibling": { "type": "string" } },
+                        "required": ["ref_sibling"],
+                        "dependentRequired": { "ref_sibling": ["type"] },
+                        "not": { "required": ["forbidden"] }
+                    }]
+                }),
+            ),
+            (
+                "ExtBPolicy".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/Policy" },
+                        {
+                            "allOf": [
+                                {
+                                    "properties": { "nested_prop": { "type": "integer" } },
+                                    "required": ["nested_prop"]
+                                },
+                                {
+                                    "if": { "properties": { "type": { "const": "return" } } },
+                                    "then": { "$ref": "#/$defs/ReturnPolicy" },
+                                    "not": { "required": ["legacy_flag"] },
+                                    "anyOf": [
+                                        { "required": ["nested_prop"] },
+                                        { "required": ["type"] }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }),
+            ),
+            (
+                "DestBase".to_string(),
+                json!({ "type": "object", "properties": { "type": { "type": "string" } } }),
+            ),
+            (
+                "ShipDest".to_string(),
+                json!({
+                    "allOf": [{
+                        "$ref": "#/$defs/DestBase",
+                        "properties": { "type": { "const": "ship" } }
+                    }]
+                }),
+            ),
+            (
+                "PickupDest".to_string(),
+                json!({
+                    "allOf": [
+                        { "$ref": "#/$defs/DestBase" },
+                        { "allOf": [{ "properties": { "type": { "const": "pickup" } } }] }
+                    ]
+                }),
+            ),
+        ]);
+        let mut defs = BTreeMap::new();
+        let mut inlined = BTreeSet::new();
+        let mut ctx = ComposeCtx::new(&mut roots, &mut defs, &mut inlined);
+
+        let composed_name = ctx.resolve_merged_def_ref("ExtAPolicy", "ExtBPolicy");
+        assert_eq!(composed_name, "ExtAExtBPolicy");
+        // Conflicting consts on a $ref sibling and inside nested allOf must still be detected.
+        assert_eq!(
+            ctx.resolve_merged_def_ref("ShipDest", "PickupDest"),
+            "PickupDest"
+        );
+
+        let composed = &roots["ExtAExtBPolicy"];
+        assert!(composed["properties"].get("ref_sibling").is_some());
+        assert!(composed["properties"].get("nested_prop").is_some());
+        let reqs = composed["required"].as_array().expect("composed required");
+        assert!(reqs.contains(&json!("ref_sibling")));
+        assert!(reqs.contains(&json!("nested_prop")));
+        assert_eq!(
+            composed["dependentRequired"]["ref_sibling"],
+            json!(["type"])
+        );
+
+        let (disc, variants, non_variants) =
+            crate::codegen::reify::extract_conditional_union_branches(composed).expect(
+                "if/then union variant must remain recognizable alongside sibling applicators",
+            );
+        assert_eq!(disc, "type");
+        assert_eq!(
+            variants,
+            vec![("return".to_string(), "ReturnPolicy".to_string())]
+        );
+        assert!(non_variants.contains(&json!({ "not": { "required": ["forbidden"] } })));
+        assert!(non_variants.contains(&json!({ "not": { "required": ["legacy_flag"] } })));
+        assert!(non_variants.contains(&json!({
+            "anyOf": [{ "required": ["nested_prop"] }, { "required": ["type"] }]
         })));
     }
 }
