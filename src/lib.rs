@@ -57,6 +57,7 @@
 pub mod codegen;
 mod compose;
 mod error;
+mod export;
 mod linter;
 mod loader;
 pub mod mcp;
@@ -80,6 +81,7 @@ pub use compose::{
     SchemaBaseConfig, VersionViolation,
 };
 pub use error::{ComposeError, ResolveError, SchemaError, ValidateError};
+pub use export::export_schema;
 pub use linter::{lint, lint_file, Diagnostic, FileResult, FileStatus, LintResult, Severity};
 pub use loader::{
     bundle_refs, bundle_refs_with_url_mapping, is_url, load_schema, load_schema_auto,
