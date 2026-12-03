@@ -66,8 +66,11 @@ mod types;
 mod validator;
 
 pub use codegen::{
-    compile_types, generate_types, parse_profile_source, CodegenError, CompiledTypes,
-    GenerateTypesOptions, McpServiceBinding, ParsedProfile, RestServiceBinding, TypesBundleDoc,
+    compile_types, generate_layered_types, generate_types, parse_profile_source,
+    resolve_extension_delta, write_layered_bundle, BaseLayerEntry, CodegenError, CompiledTypes,
+    ExtensionDeltaDoc, ExtensionLayerEntry, GenerateTypesOptions, LayerManifest,
+    LayeredTypesBundle, McpServiceBinding, ParsedProfile, RestServiceBinding, TypesBundleDoc,
+    BASE_LAYER_PATH, BASE_LAYER_REL_REF, LAYER_MANIFEST_SCHEMA_VERSION,
 };
 pub use compose::{
     capability_short_name, check_version_constraints, compose_from_payload, compose_schema,
