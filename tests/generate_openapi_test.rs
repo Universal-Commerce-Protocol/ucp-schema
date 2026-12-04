@@ -3258,3 +3258,214 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
         }
     }
 }
+
+#[test]
+fn generate_openapi_strict_preserves_validation_constraints_via_api_and_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas = tmp.path().join("schemas");
+    let shopping = schemas.join("shopping");
+    let common_types = schemas.join("common/types");
+    let services = tmp.path().join("services/shopping");
+    std::fs::create_dir_all(&shopping).unwrap();
+    std::fs::create_dir_all(&common_types).unwrap();
+    std::fs::create_dir_all(&services).unwrap();
+
+    let offset_pattern = "(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$";
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &schemas.join("ucp.json"),
+        &json!({
+            "$defs": {
+                "base": {
+                    "type": "object",
+                    "required": ["version"],
+                    "properties": { "version": { "type": "string" } }
+                }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("error_response.json"),
+        &json!({
+            "type": "object",
+            "required": ["code"],
+            "additionalProperties": false,
+            "properties": { "code": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_types.join("totals.json"),
+        &json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["type"],
+                "properties": { "type": { "type": "string" } }
+            },
+            "allOf": [{
+                "contains": { "properties": { "type": { "const": "total" } }, "required": ["type"] },
+                "minContains": 1,
+                "maxContains": 1
+            }]
+        }),
+    );
+    write_json(
+        &shopping.join("checkout.json"),
+        &json!({
+            "name": "dev.ucp.shopping.checkout",
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "ucp": { "$ref": "../ucp.json#/$defs/base", "ucp_request": "omit" },
+                "id": { "type": "string", "ucp_request": { "create": "omit" } },
+                "open_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": offset_pattern
+                },
+                "totals": { "$ref": "../common/types/totals.json" }
+            }
+        }),
+    );
+    let tpl_path = services.join("rest.openapi.json");
+    write_json(
+        &tpl_path,
+        &json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Shopping REST", "version": "1.0.0" },
+            "paths": {
+                "/checkouts": {
+                    "post": {
+                        "operationId": "create_checkout",
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/Checkout" }
+                                }
+                            }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "OK",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/CheckoutResp" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Checkout": { "$ref": "../../schemas/shopping/checkout.json" },
+                    "CheckoutResp": {
+                        "oneOf": [
+                            { "$ref": "../../schemas/shopping/checkout.json" },
+                            { "$ref": "../../schemas/common/types/error_response.json" }
+                        ]
+                    }
+                }
+            }
+        }),
+    );
+    let profile_path = tmp.path().join("profile.json");
+    write_json(
+        &profile_path,
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://shop.example.com/ucp",
+                        "schema": tpl_path.to_str().unwrap()
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{
+                        "version": "2026-08-25",
+                        "schema": shopping.join("checkout.json").to_str().unwrap()
+                    }]
+                }
+            }
+        }),
+    );
+
+    let default_dir =
+        generate_openapi(&GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("shopping"))
+            .unwrap();
+    assert_openapi_invariants(&default_dir);
+    assert!(
+        default_dir["components"]["schemas"]["Checkout"]["properties"]["open_at"]
+            .get("pattern")
+            .is_none()
+    );
+    assert_eq!(
+        default_dir["components"]["schemas"]["ErrorResponse"]["additionalProperties"],
+        Value::Bool(true)
+    );
+    assert!(default_dir["components"]["schemas"]["Totals"]
+        .get("allOf")
+        .is_none());
+
+    for strict_spec in [
+        generate_openapi(
+            &GenerateOpenApiOptions::from_schema_dir(&schemas)
+                .vertical("shopping")
+                .strict(true),
+        )
+        .unwrap(),
+        generate_openapi(
+            &GenerateOpenApiOptions::from_profile(profile_path.to_str().unwrap()).strict(true),
+        )
+        .unwrap(),
+    ] {
+        assert_openapi_invariants(&strict_spec);
+        let comp = &strict_spec["components"]["schemas"];
+        assert_eq!(
+            comp["Checkout"]["properties"]["open_at"]["pattern"],
+            offset_pattern
+        );
+        assert_eq!(
+            comp["CheckoutCreateRequest"]["properties"]["open_at"]["pattern"],
+            offset_pattern
+        );
+        assert_eq!(
+            comp["ErrorResponse"]["additionalProperties"],
+            Value::Bool(false)
+        );
+        assert_eq!(comp["Totals"]["allOf"][0]["minContains"], 1);
+    }
+
+    let bin = env!("CARGO_BIN_EXE_ucp-schema");
+    let cli_out = std::process::Command::new(bin)
+        .args([
+            "generate-openapi",
+            "--schema-dir",
+            schemas.to_str().unwrap(),
+            "--vertical",
+            "shopping",
+            "--strict",
+        ])
+        .output()
+        .expect("run ucp-schema generate-openapi --strict");
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_spec: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    let api_spec = generate_openapi(
+        &GenerateOpenApiOptions::from_schema_dir(&schemas)
+            .vertical("shopping")
+            .strict(true),
+    )
+    .unwrap();
+    assert_eq!(cli_spec, api_spec);
+}

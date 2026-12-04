@@ -330,8 +330,15 @@ fn attach_default_if_const(obj: &mut Map<String, Value>) {
 /// `items.allOf` on array schemas and validation-only `contains` `allOf` branches on array roots)
 /// into flat `"type": "object"` schemas while preserving conditional `if`/`then` union blocks.
 pub fn flatten_object_allof(defs: &mut BTreeMap<String, Value>) {
+    flatten_object_allof_with_strict(defs, false);
+}
+
+pub(crate) fn flatten_object_allof_with_strict(defs: &mut BTreeMap<String, Value>, strict: bool) {
     for schema_val in defs.values_mut() {
         normalize_presence_if_then_to_dependent_required(schema_val);
+        if strict {
+            continue;
+        }
         let Some(obj) = schema_val.as_object_mut() else {
             continue;
         };
@@ -437,9 +444,20 @@ pub fn normalize_dto_openness_and_formats(value: &mut Value) {
 /// `"additionalProperties": true` on object schemas that omit `"additionalProperties"`
 /// to preserve UCP's open-world property semantics.
 pub fn normalize_def_schema(schema: &Value, current_def: &str, parent_name: Option<&str>) -> Value {
+    normalize_def_schema_with_strict(schema, current_def, parent_name, false)
+}
+
+pub(crate) fn normalize_def_schema_with_strict(
+    schema: &Value,
+    current_def: &str,
+    parent_name: Option<&str>,
+    strict: bool,
+) -> Value {
     let mut val = schema.clone();
     strip_ucp_keywords(&mut val);
-    normalize_dto_openness_and_formats(&mut val);
+    if !strict {
+        normalize_dto_openness_and_formats(&mut val);
+    }
     distribute_properties_in_bare_anyof(&mut val);
     normalize_scalar_or_array_unions(&mut val);
     rewrite_refs_to_defs(&mut val, current_def, parent_name);
@@ -522,6 +540,7 @@ pub fn slice_directional_schemas(
         raw_schema,
         base_name,
         schema_supports_complete(raw_schema),
+        false,
     )
 }
 
@@ -530,10 +549,12 @@ pub(crate) fn slice_single_request_schema(
     base_name: &str,
     suffix: &str,
     op: &str,
+    strict: bool,
 ) -> Result<(String, Value), ResolveError> {
     let resolved = resolve(raw_schema, &ResolveOptions::new(Direction::Request, op))?;
     let slice_name = format!("{base_name}{suffix}");
-    let mut normalized = normalize_def_schema(&resolved, &slice_name, Some(base_name));
+    let mut normalized =
+        normalize_def_schema_with_strict(&resolved, &slice_name, Some(base_name), strict);
     update_request_slice_metadata(&mut normalized, &slice_name, base_name, op);
     Ok((slice_name, normalized))
 }
@@ -542,6 +563,7 @@ pub(crate) fn slice_directional_schemas_with_complete(
     raw_schema: &Value,
     base_name: &str,
     include_complete: bool,
+    strict: bool,
 ) -> Result<Vec<(String, Value)>, ResolveError> {
     let mut out = Vec::new();
     let mut req_ops = vec![("CreateRequest", "create"), ("UpdateRequest", "update")];
@@ -551,7 +573,7 @@ pub(crate) fn slice_directional_schemas_with_complete(
 
     for (suffix, op) in req_ops {
         let (slice_name, normalized) =
-            slice_single_request_schema(raw_schema, base_name, suffix, op)?;
+            slice_single_request_schema(raw_schema, base_name, suffix, op, strict)?;
         if is_non_empty_request_slice(&normalized) {
             out.push((slice_name, normalized));
         }
@@ -561,7 +583,8 @@ pub(crate) fn slice_directional_schemas_with_complete(
         raw_schema,
         &ResolveOptions::new(Direction::Response, "read"),
     )?;
-    let resp_normalized = normalize_def_schema(&resp_resolved, base_name, Some(base_name));
+    let resp_normalized =
+        normalize_def_schema_with_strict(&resp_resolved, base_name, Some(base_name), strict);
     out.push((base_name.to_string(), resp_normalized));
 
     Ok(out)
@@ -2953,5 +2976,48 @@ mod tests {
             multi_branch["Selector"]["anyOf"][2]["title"],
             "SelectorCode"
         );
+    }
+
+    #[test]
+    fn flatten_object_allof_strict_retains_array_contains_branches() {
+        let mut defs = BTreeMap::from([
+            (
+                "Total".to_string(),
+                json!({
+                    "title": "Total",
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": { "type": { "type": "string" } },
+                    "additionalProperties": true
+                }),
+            ),
+            (
+                "Totals".to_string(),
+                json!({
+                    "title": "Totals",
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            { "$ref": "#/$defs/Total" },
+                            { "type": "object", "properties": { "label": { "type": "string" } } }
+                        ]
+                    },
+                    "allOf": [{
+                        "contains": { "properties": { "type": { "const": "total" } }, "required": ["type"] },
+                        "minContains": 1,
+                        "maxContains": 1
+                    }]
+                }),
+            ),
+        ]);
+
+        let mut dto_defs = defs.clone();
+        flatten_object_allof_with_strict(&mut dto_defs, false);
+        assert!(dto_defs["Totals"].get("allOf").is_none());
+
+        flatten_object_allof_with_strict(&mut defs, true);
+        assert_eq!(defs["Totals"]["allOf"][0]["minContains"], 1);
+        assert_eq!(defs["Totals"]["allOf"][0]["maxContains"], 1);
+        assert!(defs["Totals"]["items"]["properties"].get("label").is_some());
     }
 }

@@ -4658,3 +4658,284 @@ fn generic_feed_defs_are_qualified_with_parent_stem() {
     );
     assert_lacks_defs(&feed_only.defs, &["File", "Manifest", "CatalogFeedRecord"]);
 }
+
+#[test]
+fn strict_mode_preserves_validation_constraints_via_api_cli_and_jsonschema() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_dir = dir.path().join("common");
+    let common_types = common_dir.join("types");
+    std::fs::create_dir_all(&common_types).unwrap();
+
+    let offset_pattern = "(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$";
+    let uuid_pattern = "^[0-9a-f-]{36}$";
+    let write_json = |path: &Path, val: &Value| {
+        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+    };
+
+    write_json(
+        &common_types.join("location_filter.json"),
+        &serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Location Filter",
+            "type": "object",
+            "properties": {
+                "hours": {
+                    "type": "object",
+                    "required": ["open_at"],
+                    "properties": {
+                        "open_at": {
+                            "type": "string",
+                            "format": "date-time",
+                            "pattern": offset_pattern
+                        }
+                    }
+                }
+            },
+            "additionalProperties": true
+        }),
+    );
+    write_json(
+        &common_types.join("error_response.json"),
+        &serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Error Response",
+            "type": "object",
+            "required": ["code"],
+            "additionalProperties": false,
+            "properties": { "code": { "type": "string" } }
+        }),
+    );
+    write_json(
+        &common_types.join("total.json"),
+        &serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Total",
+            "type": "object",
+            "required": ["type", "amount"],
+            "properties": {
+                "type": { "type": "string" },
+                "amount": { "type": "integer" }
+            }
+        }),
+    );
+    write_json(
+        &common_types.join("totals.json"),
+        &serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Totals",
+            "type": "array",
+            "items": {
+                "allOf": [
+                    { "$ref": "total.json" },
+                    { "type": "object", "properties": { "display_text": { "type": "string" } } }
+                ]
+            },
+            "allOf": [
+                {
+                    "contains": { "properties": { "type": { "const": "subtotal" } }, "required": ["type"] },
+                    "minContains": 1,
+                    "maxContains": 1
+                },
+                {
+                    "contains": { "properties": { "type": { "const": "total" } }, "required": ["type"] },
+                    "minContains": 1,
+                    "maxContains": 1
+                }
+            ]
+        }),
+    );
+    write_json(
+        &common_dir.join("location_search.json"),
+        &serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "dev.ucp.common.location.search",
+            "$defs": {
+                "search_request": {
+                    "type": "object",
+                    "required": ["request_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "request_id": { "type": "string", "format": "uuid", "pattern": uuid_pattern },
+                        "filter": { "$ref": "types/location_filter.json" }
+                    }
+                },
+                "search_response": {
+                    "type": "object",
+                    "properties": {
+                        "totals": { "$ref": "types/totals.json" }
+                    }
+                }
+            }
+        }),
+    );
+    write_json(
+        &common_dir.join("booking.json"),
+        &serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "dev.ucp.common.booking",
+            "type": "object",
+            "required": ["check_in"],
+            "additionalProperties": false,
+            "properties": {
+                "id": { "type": "string", "ucp_request": { "create": "omit", "update": "required" } },
+                "check_in": { "type": "string", "format": "date-time", "pattern": offset_pattern }
+            }
+        }),
+    );
+
+    let default_bundle =
+        generate_types(&GenerateTypesOptions::new().schema_dir(dir.path())).unwrap();
+    let strict_bundle = generate_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(dir.path())
+            .strict(true),
+    )
+    .unwrap();
+    assert_bundle_invariants(&default_bundle.defs);
+    assert_bundle_invariants(&strict_bundle.defs);
+
+    // Default DTO mode relaxes pattern next to format, additionalProperties: false, and Totals contains
+    assert!(
+        default_bundle.defs["LocationFilter"]["properties"]["hours"]["properties"]["open_at"]
+            .get("pattern")
+            .is_none()
+    );
+    assert!(
+        default_bundle.defs["LocationSearchRequest"]["properties"]["request_id"]
+            .get("pattern")
+            .is_none()
+    );
+    assert_eq!(
+        default_bundle.defs["ErrorResponse"]["additionalProperties"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        default_bundle.defs["LocationSearchRequest"]["additionalProperties"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        default_bundle.defs["BookingCreateRequest"]["additionalProperties"],
+        Value::Bool(true)
+    );
+    assert!(default_bundle.defs["Totals"].get("allOf").is_none());
+
+    // Strict mode preserves every authored validation constraint across all compilation paths
+    assert_eq!(
+        strict_bundle.defs["LocationFilter"]["properties"]["hours"]["properties"]["open_at"]
+            ["pattern"],
+        offset_pattern
+    );
+    assert_eq!(
+        strict_bundle.defs["LocationSearchRequest"]["properties"]["request_id"]["pattern"],
+        uuid_pattern
+    );
+    assert_eq!(
+        strict_bundle.defs["LocationSearchRequest"]["additionalProperties"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        strict_bundle.defs["ErrorResponse"]["additionalProperties"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        strict_bundle.defs["BookingCreateRequest"]["additionalProperties"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        strict_bundle.defs["BookingCreateRequest"]["properties"]["check_in"]["pattern"],
+        offset_pattern
+    );
+    assert_eq!(
+        strict_bundle.defs["LocationFilter"]["additionalProperties"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        strict_bundle.defs["Totals"]["allOf"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Draft 2020-12 jsonschema validation against strict bundle enforces pattern, closed objects, and contains
+    let bundle_val = serde_json::to_value(&strict_bundle).unwrap();
+    let build_ref_validator = |def_name: &str| {
+        let mut root = bundle_val.clone();
+        root.as_object_mut().unwrap().insert(
+            "$ref".to_string(),
+            Value::String(format!("#/$defs/{def_name}")),
+        );
+        jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&root)
+            .unwrap()
+    };
+
+    let filter_v = build_ref_validator("LocationFilter");
+    assert!(!filter_v.is_valid(&serde_json::json!({
+        "hours": { "open_at": "2026-01-01T10:00:00" }
+    })));
+    assert!(filter_v.is_valid(&serde_json::json!({
+        "hours": { "open_at": "2026-01-01T10:00:00Z" }
+    })));
+    assert!(filter_v.is_valid(&serde_json::json!({
+        "hours": { "open_at": "2026-01-01T10:00:00+02:00" }
+    })));
+
+    let err_v = build_ref_validator("ErrorResponse");
+    assert!(err_v.is_valid(&serde_json::json!({ "code": "invalid" })));
+    assert!(!err_v.is_valid(&serde_json::json!({ "code": "invalid", "extra": 1 })));
+
+    let totals_v = build_ref_validator("Totals");
+    assert!(!totals_v.is_valid(&serde_json::json!([])));
+    assert!(!totals_v.is_valid(&serde_json::json!([
+        { "type": "subtotal", "amount": 100 }
+    ])));
+    assert!(!totals_v.is_valid(&serde_json::json!([
+        { "type": "subtotal", "amount": 100 },
+        { "type": "total", "amount": 100 },
+        { "type": "total", "amount": 100 }
+    ])));
+    assert!(totals_v.is_valid(&serde_json::json!([
+        { "type": "subtotal", "amount": 100 },
+        { "type": "total", "amount": 100 }
+    ])));
+
+    // CLI --strict produces identical output to library strict(true)
+    let bin = env!("CARGO_BIN_EXE_ucp-schema");
+    let cli_out = std::process::Command::new(bin)
+        .args([
+            "generate-types",
+            "--schema-dir",
+            dir.path().to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .expect("run ucp-schema generate-types --strict");
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_bundle: ucp_schema::TypesBundleDoc = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_bundle, strict_bundle);
+
+    if let Some(schema_dir) = ucp_schemas_dir() {
+        let corpus = generate_types(
+            &GenerateTypesOptions::new()
+                .schema_dir(&schema_dir)
+                .strict(true),
+        )
+        .unwrap();
+        assert_bundle_invariants(&corpus.defs);
+        let open_at =
+            &corpus.defs["LocationFilter"]["properties"]["hours"]["properties"]["open_at"];
+        assert_eq!(open_at["format"], "date-time");
+        assert_eq!(open_at["pattern"], offset_pattern);
+        assert_eq!(
+            corpus.defs["ErrorResponse"]["additionalProperties"],
+            Value::Bool(false)
+        );
+        assert_eq!(corpus.defs["Totals"]["allOf"].as_array().unwrap().len(), 2);
+    }
+}

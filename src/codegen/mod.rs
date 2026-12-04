@@ -16,8 +16,8 @@ use serde_json::Value;
 use crate::codegen::compose::compose_active_extensions;
 use crate::codegen::hoist::hoist_defs;
 use crate::codegen::normalizer::{
-    align_directional_refs, flatten_object_allof, has_directional_annotations,
-    is_response_only_envelope, normalize_def_schema, qualify_container_op_name,
+    align_directional_refs, flatten_object_allof_with_strict, has_directional_annotations,
+    is_response_only_envelope, normalize_def_schema_with_strict, qualify_container_op_name,
     qualify_inline_object_titles, schema_supports_complete,
     slice_directional_schemas_with_complete, slice_single_request_schema, to_pascal_case,
 };
@@ -39,6 +39,10 @@ pub struct GenerateTypesOptions {
     pub vertical: Option<String>,
     pub title: String,
     pub description: Option<String>,
+    /// Preserve authored validation constraints by skipping DTO-oriented relaxations
+    /// (`pattern` next to non-string-mapped `format`, explicit `additionalProperties: false`,
+    /// and array-root `contains` / `minContains` / `maxContains` constraints).
+    pub strict: bool,
 }
 
 impl Default for GenerateTypesOptions {
@@ -51,6 +55,7 @@ impl Default for GenerateTypesOptions {
             vertical: None,
             title: "UCP Schema Types".to_string(),
             description: None,
+            strict: false,
         }
     }
 }
@@ -107,6 +112,12 @@ impl GenerateTypesOptions {
     /// Set the bundle document description.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Enable strict validation mode (skip DTO-oriented constraint relaxations).
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
         self
     }
 }
@@ -254,6 +265,7 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
         &active_ext_indices,
         &active_capabilities,
         &mut defs,
+        options.strict,
     )?;
 
     // Stage 3: Capability & Sub-Type Extension Composition
@@ -266,13 +278,15 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
         &mut root_raw_schemas,
         &mut defs,
         &mut inlined_mixin_defs,
+        options.strict,
     )?;
 
     // Stage 4: Inline Conditional Variant Hoisting
-    reify::hoist_inline_conditional_variants(
+    reify::hoist_inline_conditional_variants_with_strict(
         &mut root_raw_schemas,
         &mut defs,
         &mut sliced_base_names,
+        options.strict,
     )?;
 
     // Stage 5: Transitive Directional Slicing & Base Normalization
@@ -280,23 +294,36 @@ pub fn compile_types(options: &GenerateTypesOptions) -> Result<CompiledTypes, Co
     for (base_name, raw_schema) in &root_raw_schemas {
         if directional_names.contains(base_name) {
             sliced_base_names.insert(base_name.clone());
-            for (slice_name, slice_val) in
-                slice_directional_schemas_with_complete(raw_schema, base_name, true)?
-            {
+            for (slice_name, slice_val) in slice_directional_schemas_with_complete(
+                raw_schema,
+                base_name,
+                true,
+                options.strict,
+            )? {
                 defs.insert(slice_name, slice_val);
             }
         } else {
             defs.insert(
                 base_name.clone(),
-                normalize_def_schema(raw_schema, base_name, Some(base_name)),
+                normalize_def_schema_with_strict(
+                    raw_schema,
+                    base_name,
+                    Some(base_name),
+                    options.strict,
+                ),
             );
         }
     }
-    ensure_conditional_variant_request_slices(&root_raw_schemas, &directional_names, &mut defs)?;
+    ensure_conditional_variant_request_slices(
+        &root_raw_schemas,
+        &directional_names,
+        &mut defs,
+        options.strict,
+    )?;
 
     // Stage 6: Directional $ref Alignment & Single-Object/Array allOf Flattening
     align_all_directional_refs(&mut defs, &sliced_base_names);
-    flatten_object_allof(&mut defs);
+    flatten_object_allof_with_strict(&mut defs, options.strict);
 
     // Stage 7: Ordered anyOf Union Lowering & Subtype Registration
     let lowered_unions = reify::lower_conditional_unions(&mut defs);
@@ -522,6 +549,7 @@ fn ensure_conditional_variant_request_slices(
     raw_schemas: &SchemaMap,
     directional_names: &BTreeSet<String>,
     defs: &mut SchemaMap,
+    strict: bool,
 ) -> Result<(), CodegenError> {
     const REQ_OPS: [(&str, &str); 3] = [
         ("CreateRequest", "create"),
@@ -558,7 +586,7 @@ fn ensure_conditional_variant_request_slices(
                         continue;
                     }
                     let (_, slice_val) =
-                        slice_single_request_schema(raw_variant, variant_name, suffix, op)?;
+                        slice_single_request_schema(raw_variant, variant_name, suffix, op, strict)?;
                     defs.insert(slice_name, slice_val);
                     added = true;
                 }
@@ -761,6 +789,8 @@ mod tests {
             .capabilities(Vec::<&str>::new())
             .extensions(Vec::<&str>::new())
             .title("");
+        assert!(!opts.strict);
+        assert!(opts.clone().strict(true).strict);
         assert_eq!(
             opts.profile.as_deref(),
             Some("https://example.com/profile.json")

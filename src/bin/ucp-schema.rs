@@ -296,6 +296,10 @@ enum Commands {
             action = clap::ArgAction::Set
         )]
         pretty: bool,
+
+        /// Validation mode: skip DTO-oriented relaxations (preserve pattern next to format, explicit additionalProperties: false, and array contains constraints)
+        #[arg(long)]
+        strict: bool,
     },
 
     /// Generate an OpenAPI 3.1.0 specification from a UCP discovery profile or vertical schema directory
@@ -337,6 +341,10 @@ enum Commands {
             action = clap::ArgAction::Set
         )]
         pretty: bool,
+
+        /// Validation mode: skip DTO-oriented relaxations (preserve pattern next to format, explicit additionalProperties: false, and array contains constraints)
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -433,6 +441,7 @@ fn main() -> ExitCode {
             vertical,
             output,
             pretty,
+            strict,
         } => run_generate_types(
             profile,
             capabilities,
@@ -441,6 +450,7 @@ fn main() -> ExitCode {
             vertical,
             output,
             pretty,
+            strict,
         ),
 
         Commands::GenerateOpenapi {
@@ -451,8 +461,9 @@ fn main() -> ExitCode {
             server_url,
             output,
             pretty,
+            strict,
         } => run_generate_openapi(
-            profile, schema_dir, vertical, service, server_url, output, pretty,
+            profile, schema_dir, vertical, service, server_url, output, pretty, strict,
         ),
     };
 
@@ -863,6 +874,7 @@ fn load_payload(path: &Path) -> Result<serde_json::Value, ResolveError> {
     load_schema(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generate_types(
     profile: Option<String>,
     capabilities: Vec<String>,
@@ -871,13 +883,15 @@ fn run_generate_types(
     vertical: Option<String>,
     output: Option<PathBuf>,
     pretty: bool,
+    strict: bool,
 ) -> Result<(), u8> {
     if let (Some(dir), Some(out)) = (&schema_dir, &output) {
         validate_output_outside_schema_dir(dir, out, false)?;
     }
     let mut options = GenerateTypesOptions::new()
         .capabilities(capabilities)
-        .extensions(extensions);
+        .extensions(extensions)
+        .strict(strict);
     options.profile = profile;
     options.schema_dir = schema_dir;
     options.vertical = vertical;
@@ -947,6 +961,7 @@ fn resolve_path_for_prefix_check(p: &Path) -> PathBuf {
         .unwrap_or(normalized)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generate_openapi(
     profile: Option<String>,
     schema_dir: Option<PathBuf>,
@@ -955,11 +970,12 @@ fn run_generate_openapi(
     server_url: Option<String>,
     output: Option<PathBuf>,
     pretty: bool,
+    strict: bool,
 ) -> Result<(), u8> {
     if let (Some(dir), Some(out)) = (&schema_dir, &output) {
         validate_output_outside_schema_dir(dir, out, true)?;
     }
-    let mut options = GenerateOpenApiOptions::default();
+    let mut options = GenerateOpenApiOptions::default().strict(strict);
     options.profile = profile;
     options.schema_dir = schema_dir;
     options.vertical = vertical;
