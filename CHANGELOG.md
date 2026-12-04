@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.1.1](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.1.0...v2.1.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **codegen:** compose sibling extension wrapper refs instead of overwriting ([#112](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/112)) ([daadc8e](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/daadc8e131b4752c6b0c284ff50fd536b03c5fe4))
+* **codegen:** qualify generic file, manifest, and record $defs names ([#115](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/115)) ([6c6269a](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/6c6269aaa3dcb06e3cf5bd510522a77c49f903fc))
+* **loader:** resolve pointer fragments through arrays and empty keys ([#105](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/105)) ([8b207fe](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/8b207fe62b2bb863a7e43ca079d73dea1c57a651))
+
 ## [2.1.0](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.0.0...v2.1.0) (2026-12-01)
 
 
