@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Zero-dependency white-box grader for the UCP Tool Schema Profile (`ucp-tool-core`).
+
+Usage:
+  # 1. Instant offline demo (3 synthetic adapters)
+  python3 tool-schema-profile/verify.py --demo
+
+  # 2. Export combined fixture JSON for a harness shim
+  python3 tool-schema-profile/verify.py --dump-fixtures
+
+  # 3. Grade a harness adapter via stdin pipe (JSON Schema or TypeScript output)
+  node my_adapter.mjs | python3 tool-schema-profile/verify.py [--provider anthropic|gemini|openai]
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import copy
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any, NamedTuple
+
+HERE = Path(__file__).parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from _schema import (  # noqa: E402
+    CORPUS_ORDER,
+    DEFAULT_FIXTURES_DIR,
+    collect_property_keys,
+    deref_node,
+    find_dangling_refs,
+    find_keywords,
+    load_fixtures,
+    resolve_ptr,
+)
+
+try:
+    import jsonschema  # type: ignore
+except ImportError:
+    jsonschema = None
+
+_ANTHROPIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+_GEMINI_UNDOCUMENTED = {"allOf", "oneOf", "not", "const", "if", "then", "else"}
+
+
+class GradeResult(NamedTuple):
+    verdict: str
+    notes: list[str]
+
+
+def _ts_has_key(ts: str, key: str) -> bool:
+    return any(p in ts for p in (f"{key}?:", f"{key}:", f'"{key}"?:', f'"{key}":', f"'{key}'?:", f"'{key}':"))
+
+
+def _exact_json_eq(a: Any, b: Any) -> bool:
+    return type(a) is type(b) and a == b
+
+
+def _expected_keys(fix: dict[str, Any]) -> set[str]:
+    explicit = fix.get("assertions", {}).get("expected_keys_anywhere")
+    if explicit:
+        return set(explicit)
+    keys: set[str] = set()
+    collect_property_keys(fix["tool"]["inputSchema"], keys)
+    return keys
+
+
+def _check_provider_rules(provider: str, schema: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (omissions, mutations) for static provider-API checks."""
+    omissions: list[str] = []
+    mutations: list[str] = []
+    if provider == "anthropic":
+        for bad in ("allOf", "anyOf", "oneOf"):
+            if bad in schema:
+                omissions.append(f"ANTHROPIC_400: root `{bad}` rejected by Messages API")
+        if find_keywords(schema, {"nullable"}):
+            mutations.append("ANTHROPIC_MUTATION: leaked OpenAPI `nullable:true` into Anthropic payload")
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for key in props:
+                if not _ANTHROPIC_KEY_RE.match(key):
+                    omissions.append(f"ANTHROPIC_400: invalid top-level key `{key[:32]}`")
+    elif provider == "gemini":
+        undoc = find_keywords(schema, _GEMINI_UNDOCUMENTED)
+        if undoc:
+            mutations.append(f"GEMINI_UNDOCUMENTED_KEYWORDS: {sorted({k for _, k in undoc})}")
+    elif provider == "openai":
+        if find_keywords(schema, {"nullable"}):
+            mutations.append("OPENAI_MUTATION: OpenAPI `nullable:true` is not Draft 2020-12")
+    return omissions, mutations
+
+
+def _grade_typescript(fix: dict[str, Any], rec: dict[str, Any]) -> GradeResult:
+    ts = rec.get("ts", "")
+    sig = rec.get("signature", ts)
+    assertions = fix.get("assertions", {})
+    omissions: list[str] = []
+    mutations: list[str] = []
+
+    if ts.strip() == "unknown":
+        omissions.append("entire inputSchema collapsed to `unknown`")
+    for key in sorted(_expected_keys(fix)):
+        if not _ts_has_key(ts, key):
+            omissions.append(f"TS dropped property `{key}`")
+    for ptr, vals in assertions.get("enums", {}).items():
+        for val in vals:
+            if json.dumps(val) not in ts:
+                mutations.append(f"TS lost enum literal {json.dumps(val)} at `{ptr}`")
+    for lit in assertions.get("expected_literals_anywhere", []):
+        if json.dumps(lit) not in ts:
+            mutations.append(f"TS lost literal {json.dumps(lit)}")
+    if rec.get("signature") is not None:
+        for ptr, desc in assertions.get("descriptions", {}).items():
+            if desc[:24] not in sig:
+                mutations.append(f"TS signature lost use-site description at `{ptr}`")
+        fb = assertions.get("def_site_description_fallback")
+        if fb and fb["expected"][:24] not in sig:
+            mutations.append(f"TS signature lost def-site description fallback at `{fb['path']}`")
+
+    if omissions:
+        return GradeResult("FAIL_SILENT_OMISSION", omissions + mutations)
+    if mutations:
+        return GradeResult("FAIL_SILENT_MUTATION", mutations)
+    return GradeResult("ACCEPT_EXACT", [])
+
+
+def _check_optional_witnesses(
+    fix: dict[str, Any],
+    schema: dict[str, Any],
+    provider: str,
+    omissions: list[str],
+    mutations: list[str],
+) -> None:
+    if jsonschema is None or provider == "gemini":
+        return
+    try:
+        validator = jsonschema.Draft202012Validator(schema)
+    except Exception as exc:  # pragma: no cover
+        omissions.append(f"Draft 2020-12 compile failed: {exc}")
+        return
+    witnesses = fix.get("witnesses", {})
+    bad_valid = [i for i, inst in enumerate(witnesses.get("valid", [])) if not validator.is_valid(inst)]
+    bad_invalid = [i for i, inst in enumerate(witnesses.get("invalid", [])) if validator.is_valid(inst)]
+    if bad_valid:
+        mutations.append(f"witness narrowed: valid indices failed {bad_valid}")
+    if bad_invalid:
+        mutations.append(f"witness widened: invalid indices passed {bad_invalid}")
+
+
+def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) -> GradeResult:
+    schema = rec.get("schema")
+    if not isinstance(schema, dict):
+        return GradeResult("FAIL_SILENT_OMISSION", ["missing emitted `schema` object"])
+
+    assertions = fix.get("assertions", {})
+    raw_schema = fix["tool"]["inputSchema"]
+    omissions: list[str] = []
+    mutations: list[str] = []
+    transforms: list[str] = []
+
+    if rec.get("lossy"):
+        omissions.append("host triggered lossy schema compaction")
+
+    dangling = find_dangling_refs(schema)
+    if dangling:
+        omissions.append(f"dangling $ref: {dangling}")
+
+    got_keys: set[str] = set()
+    collect_property_keys(schema, got_keys)
+    dropped = sorted(_expected_keys(fix) - got_keys)
+    if dropped:
+        omissions.append(f"dropped properties: {dropped}")
+
+    for ptr in assertions.get("required_paths", []):
+        if not resolve_ptr(schema, ptr)[0]:
+            omissions.append(f"missing path `{ptr}`")
+
+    for ptr, reqs in assertions.get("required_lists", {}).items():
+        ok, node = resolve_ptr(schema, ptr)
+        node = deref_node(schema, node) if ok else None
+        if not isinstance(node, dict):
+            omissions.append(f"missing object at `{ptr}`")
+            continue
+        missing_req = [r for r in reqs if r not in set(node.get("required", []))]
+        if missing_req:
+            mutations.append(f"dropped required {missing_req} at `{ptr}`")
+
+    for ptr, vals in assertions.get("enums", {}).items():
+        ok, node = resolve_ptr(schema, ptr)
+        node = deref_node(schema, node) if ok else None
+        if not isinstance(node, dict) or "enum" not in node:
+            omissions.append(f"dropped enum at `{ptr}`")
+            continue
+        got = node["enum"]
+        if len(got) != len(vals) or not all(_exact_json_eq(a, b) for a, b in zip(got, vals)):
+            mutations.append(f"mutated enum at `{ptr}`: expected {vals!r}, got {got!r}")
+
+    for ptr in assertions.get("nullable_paths", []):
+        ok, node = resolve_ptr(schema, ptr)
+        if not ok or not isinstance(node, dict):
+            omissions.append(f"missing nullable node `{ptr}`")
+            continue
+        has_anyof_null = isinstance(node.get("anyOf"), list) and any(
+            isinstance(b, dict) and b.get("type") == "null" for b in node["anyOf"]
+        )
+        has_type_null = isinstance(node.get("type"), list) and "null" in node["type"]
+        has_openapi_null = node.get("nullable") is True
+        if not (has_anyof_null or has_type_null or has_openapi_null):
+            mutations.append(f"lost nullability at `{ptr}`")
+        elif has_openapi_null:
+            if provider in ("anthropic", "openai"):
+                mutations.append(f"leaked OpenAPI `nullable:true` at `{ptr}`")
+            else:
+                transforms.append(f"nullable:true rewrite at `{ptr}`")
+
+    for ptr, expected_desc in assertions.get("descriptions", {}).items():
+        ok, node = resolve_ptr(schema, ptr)
+        if not ok or not isinstance(node, dict):
+            omissions.append(f"missing described node `{ptr}`")
+            continue
+        if node.get("description") != expected_desc:
+            mutations.append(f"lost/altered use-site description at `{ptr}`")
+
+    fb = assertions.get("def_site_description_fallback")
+    if fb:
+        ok, node = resolve_ptr(schema, fb["path"])
+        eff = deref_node(schema, node) if ok and isinstance(node, dict) else None
+        if not isinstance(eff, dict) or eff.get("description") != fb["expected"]:
+            mutations.append(f"lost def-site description fallback at `{fb['path']}`")
+
+    for ptr in assertions.get("open_object_paths", []):
+        ok, node = resolve_ptr(schema, ptr)
+        if ok and isinstance(node, dict) and node.get("additionalProperties") is False:
+            mutations.append(f"silently closed open object at `{ptr}`")
+    for ptr in assertions.get("closed_object_paths", []):
+        ok, node = resolve_ptr(schema, ptr)
+        if ok and isinstance(node, dict) and node.get("additionalProperties") is not False:
+            mutations.append(f"silently opened closed object at `{ptr}`")
+
+    prov_omissions, prov_mutations = _check_provider_rules(provider, schema)
+    omissions.extend(prov_omissions)
+    mutations.extend(prov_mutations)
+    _check_optional_witnesses(fix, schema, provider, omissions, mutations)
+
+    if omissions:
+        return GradeResult("FAIL_SILENT_OMISSION", omissions + mutations)
+    if mutations:
+        return GradeResult("FAIL_SILENT_MUTATION", mutations)
+    if transforms or schema != raw_schema:
+        return GradeResult("ACCEPT_ALLOWED_TRANSFORM", transforms or ["normalized"])
+    return GradeResult("ACCEPT_EXACT", [])
+
+
+def grade_one(fix: dict[str, Any], kind: str, provider: str, rec: dict[str, Any] | None) -> GradeResult:
+    if rec is None:
+        return GradeResult("FAIL_SILENT_OMISSION", ["tool omitted from emitted output"])
+    if not rec.get("ok"):
+        return GradeResult("REJECT_DIAGNOSTIC", [rec.get("error", "rejected with diagnostic")])
+    if kind == "typescript":
+        return _grade_typescript(fix, rec)
+    return _grade_json_schema(fix, provider, rec)
+
+
+def evaluate_submission(
+    fixtures: list[dict[str, Any]],
+    submission: dict[str, Any],
+    provider: str,
+) -> dict[str, Any]:
+    route = submission.get("route", "unnamed-route")
+    kind = submission.get("kind", "json_schema")
+    results = submission.get("results", {})
+    by_corpus: dict[str, Counter[str]] = {}
+    scored: list[dict[str, Any]] = []
+    core_failures = 0
+
+    for fix in fixtures:
+        corpus = fix["corpus"]
+        by_corpus.setdefault(corpus, Counter())
+        res = grade_one(fix, kind, provider, results.get(fix["tool"]["name"]))
+        by_corpus[corpus][res.verdict] += 1
+        if corpus == "core" and res.verdict not in ("ACCEPT_EXACT", "ACCEPT_ALLOWED_TRANSFORM"):
+            core_failures += 1
+        scored.append({
+            "id": fix["id"],
+            "tool": fix["tool"]["name"],
+            "corpus": corpus,
+            "verdict": res.verdict,
+            "notes": res.notes,
+        })
+
+    return {
+        "route": route,
+        "kind": kind,
+        "provider": provider,
+        "core_pass": core_failures == 0,
+        "summary": {c: dict(cnt) for c, cnt in by_corpus.items()},
+        "fixtures": scored,
+    }
+
+
+def print_report(report: dict[str, Any]) -> None:
+    print(f"\n=== Route: {report['route']} (kind={report['kind']}, provider={report['provider']}) ===")
+    for corpus in CORPUS_ORDER:
+        cnt = report["summary"].get(corpus, {})
+        if not cnt:
+            continue
+        tot = sum(cnt.values())
+        ok = cnt.get("ACCEPT_EXACT", 0) + cnt.get("ACCEPT_ALLOWED_TRANSFORM", 0)
+        rej = cnt.get("REJECT_DIAGNOSTIC", 0)
+        mut = cnt.get("FAIL_SILENT_MUTATION", 0)
+        omi = cnt.get("FAIL_SILENT_OMISSION", 0)
+        print(f"  {corpus:<14} ok={ok:>2}/{tot:<2}  reject_diag={rej}  silent_mut={mut}  silent_drop={omi}")
+    fails = [f for f in report["fixtures"] if f["verdict"].startswith("FAIL")]
+    if fails:
+        print("  Findings:")
+        for f in fails:
+            print(f"    - [{f['corpus']}] {f['id']}: {f['verdict']} -> {'; '.join(f['notes'])}")
+    print(f"  core baseline verdict: {'PASS' if report['core_pass'] else 'FAIL'}")
+
+
+def _run_demo(fixtures: list[dict[str, Any]]) -> int:
+    def drop_siblings(node: Any) -> Any:
+        if isinstance(node, list):
+            return [drop_siblings(x) for x in node]
+        if not isinstance(node, dict):
+            return node
+        for comb in ("anyOf", "oneOf", "allOf"):
+            if comb in node:
+                return {comb: drop_siblings(node[comb])}
+        return {k: drop_siblings(v) for k, v in node.items()}
+
+    def leak_nullable(node: Any) -> Any:
+        if isinstance(node, list):
+            return [leak_nullable(x) for x in node]
+        if not isinstance(node, dict):
+            return node
+        if isinstance(node.get("anyOf"), list) and len(node["anyOf"]) == 2:
+            non_null = [b for b in node["anyOf"] if not (isinstance(b, dict) and b.get("type") == "null")]
+            if len(non_null) == 1 and isinstance(non_null[0], dict):
+                out = {k: v for k, v in node.items() if k != "anyOf"}
+                out.update(non_null[0])
+                out["nullable"] = True
+                return out
+        return {k: leak_nullable(v) for k, v in node.items()}
+
+    demos = (
+        ("demo/faithful-passthrough", "generic", copy.deepcopy),
+        ("demo/buggy-sibling-dropper", "generic", drop_siblings),
+        ("demo/buggy-anthropic-nullable-leak", "anthropic", leak_nullable),
+    )
+    print(f"Running {len(demos)} built-in offline demo adapters against {len(fixtures)} fixtures...")
+    for route, provider, transform in demos:
+        sub = {
+            "route": route,
+            "kind": "json_schema",
+            "results": {
+                f["tool"]["name"]: {"ok": True, "schema": transform(copy.deepcopy(f["tool"]["inputSchema"]))}
+                for f in fixtures
+            },
+        }
+        print_report(evaluate_submission(fixtures, sub, provider))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Grade a Platform schema adapter against ucp-tool-core.")
+    ap.add_argument("input", nargs="?", help="Adapter output JSON file (reads stdin if omitted).")
+    ap.add_argument("--fixtures-dir", type=Path, default=DEFAULT_FIXTURES_DIR)
+    ap.add_argument("--corpus", choices=(*CORPUS_ORDER, "all"), default="all")
+    ap.add_argument("--provider", choices=("generic", "anthropic", "gemini", "openai"), default="generic")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON report.")
+    ap.add_argument("--demo", action="store_true", help="Run 3 built-in offline demo adapters.")
+    ap.add_argument("--dump-fixtures", action="store_true", help="Print combined fixtures JSON to stdout.")
+    args = ap.parse_args()
+
+    fixtures = load_fixtures(args.fixtures_dir, args.corpus)
+    if args.dump_fixtures:
+        print(json.dumps({"profile": "ucp-tool-core", "fixtures": fixtures}, ensure_ascii=False))
+        return 0
+    if args.demo:
+        return _run_demo(fixtures)
+
+    raw_text = Path(args.input).read_text(encoding="utf-8") if args.input else sys.stdin.read()
+    report = evaluate_submission(fixtures, json.loads(raw_text), args.provider)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print_report(report)
+    return 0 if report["core_pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1465 @@
+{
+  "profile": "ucp-tool-core",
+  "corpus": "probe-budget",
+  "fixtures": [
+    {
+      "id": "P14-budget-deep-under-5kb",
+      "corpus": "probe-budget",
+      "description": "Budget probe: valid 6-level nested Core v1 schema ~4,750 B (below Codex 5,000 B cliff).",
+      "tool": {
+        "name": "deep_under_5kb",
+        "description": "Deep nested schema under 5 KB.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["request"],
+          "properties": {
+            "request": {
+              "type": "object",
+              "required": ["envelope"],
+              "properties": {
+                "envelope": {
+                  "type": "object",
+                  "required": ["batches"],
+                  "properties": {
+                    "batches": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["entries"],
+                        "properties": {
+                          "entries": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": ["item_00"],
+                              "properties": {
+                                "item_00": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 00 used in workflow step processing."
+                                },
+                                "item_01": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 01 used in workflow step processing."
+                                },
+                                "item_02": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 02 used in workflow step processing."
+                                },
+                                "item_03": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 03 used in workflow step processing."
+                                },
+                                "item_04": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 04 used in workflow step processing."
+                                },
+                                "item_05": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 05 used in workflow step processing."
+                                },
+                                "item_06": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 06 used in workflow step processing."
+                                },
+                                "item_07": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 07 used in workflow step processing."
+                                },
+                                "item_08": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 08 used in workflow step processing."
+                                },
+                                "item_09": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 09 used in workflow step processing."
+                                },
+                                "item_10": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 10 used in workflow step processing."
+                                },
+                                "item_11": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 11 used in workflow step processing."
+                                },
+                                "item_12": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 12 used in workflow step processing."
+                                },
+                                "item_13": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 13 used in workflow step processing."
+                                },
+                                "item_14": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 14 used in workflow step processing."
+                                },
+                                "item_15": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 15 used in workflow step processing."
+                                },
+                                "item_16": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 16 used in workflow step processing."
+                                },
+                                "item_17": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 17 used in workflow step processing."
+                                },
+                                "item_18": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 18 used in workflow step processing."
+                                },
+                                "item_19": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 19 used in workflow step processing."
+                                },
+                                "item_20": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 20 used in workflow step processing."
+                                },
+                                "item_21": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 21 used in workflow step processing."
+                                },
+                                "item_22": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 22 used in workflow step processing."
+                                },
+                                "item_23": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 23 used in workflow step processing."
+                                },
+                                "item_24": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 24 used in workflow step processing."
+                                },
+                                "item_25": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 25 used in workflow step processing."
+                                },
+                                "item_26": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 26 used in workflow step processing."
+                                },
+                                "item_27": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 27 used in workflow step processing."
+                                },
+                                "item_28": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 28 used in workflow step processing."
+                                },
+                                "item_29": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 29 used in workflow step processing."
+                                },
+                                "item_30": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 30 used in workflow step processing."
+                                },
+                                "item_31": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 31 used in workflow step processing."
+                                },
+                                "item_32": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 32 used in workflow step processing."
+                                },
+                                "item_33": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 33 used in workflow step processing."
+                                },
+                                "item_34": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 34 used in workflow step processing."
+                                },
+                                "item_35": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 35 used in workflow step processing."
+                                },
+                                "item_36": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 36 used in workflow step processing."
+                                },
+                                "item_37": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 37 used in workflow step processing."
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "request",
+          "envelope",
+          "batches",
+          "entries",
+          "item_00"
+        ],
+        "budget_class": "under-5k"
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "request": {
+              "envelope": {
+                "batches": [
+                  {
+                    "entries": [
+                      {
+                        "item_00": "ok"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "request": {
+              "envelope": {
+                "batches": [
+                  {
+                    "entries": [{}]
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "P15-budget-deep-over-5kb",
+      "corpus": "probe-budget",
+      "description": "Budget probe: valid 6-level nested Core v1 schema ~6,400 B (triggers Codex 5 KB lossy cliff).",
+      "tool": {
+        "name": "deep_over_5kb",
+        "description": "Deep nested schema over 5 KB.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["request"],
+          "properties": {
+            "request": {
+              "type": "object",
+              "required": ["envelope"],
+              "properties": {
+                "envelope": {
+                  "type": "object",
+                  "required": ["batches"],
+                  "properties": {
+                    "batches": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["entries"],
+                        "properties": {
+                          "entries": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "required": ["deep_00"],
+                              "properties": {
+                                "deep_00": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 00 used in workflow step processing."
+                                },
+                                "deep_01": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 01 used in workflow step processing."
+                                },
+                                "deep_02": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 02 used in workflow step processing."
+                                },
+                                "deep_03": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 03 used in workflow step processing."
+                                },
+                                "deep_04": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 04 used in workflow step processing."
+                                },
+                                "deep_05": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 05 used in workflow step processing."
+                                },
+                                "deep_06": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 06 used in workflow step processing."
+                                },
+                                "deep_07": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 07 used in workflow step processing."
+                                },
+                                "deep_08": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 08 used in workflow step processing."
+                                },
+                                "deep_09": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 09 used in workflow step processing."
+                                },
+                                "deep_10": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 10 used in workflow step processing."
+                                },
+                                "deep_11": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 11 used in workflow step processing."
+                                },
+                                "deep_12": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 12 used in workflow step processing."
+                                },
+                                "deep_13": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 13 used in workflow step processing."
+                                },
+                                "deep_14": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 14 used in workflow step processing."
+                                },
+                                "deep_15": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 15 used in workflow step processing."
+                                },
+                                "deep_16": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 16 used in workflow step processing."
+                                },
+                                "deep_17": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 17 used in workflow step processing."
+                                },
+                                "deep_18": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 18 used in workflow step processing."
+                                },
+                                "deep_19": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 19 used in workflow step processing."
+                                },
+                                "deep_20": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 20 used in workflow step processing."
+                                },
+                                "deep_21": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 21 used in workflow step processing."
+                                },
+                                "deep_22": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 22 used in workflow step processing."
+                                },
+                                "deep_23": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 23 used in workflow step processing."
+                                },
+                                "deep_24": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 24 used in workflow step processing."
+                                },
+                                "deep_25": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 25 used in workflow step processing."
+                                },
+                                "deep_26": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 26 used in workflow step processing."
+                                },
+                                "deep_27": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 27 used in workflow step processing."
+                                },
+                                "deep_28": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 28 used in workflow step processing."
+                                },
+                                "deep_29": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 29 used in workflow step processing."
+                                },
+                                "deep_30": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 30 used in workflow step processing."
+                                },
+                                "deep_31": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 31 used in workflow step processing."
+                                },
+                                "deep_32": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 32 used in workflow step processing."
+                                },
+                                "deep_33": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 33 used in workflow step processing."
+                                },
+                                "deep_34": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 34 used in workflow step processing."
+                                },
+                                "deep_35": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 35 used in workflow step processing."
+                                },
+                                "deep_36": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 36 used in workflow step processing."
+                                },
+                                "deep_37": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 37 used in workflow step processing."
+                                },
+                                "deep_38": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 38 used in workflow step processing."
+                                },
+                                "deep_39": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 39 used in workflow step processing."
+                                },
+                                "deep_40": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 40 used in workflow step processing."
+                                },
+                                "deep_41": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 41 used in workflow step processing."
+                                },
+                                "deep_42": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 42 used in workflow step processing."
+                                },
+                                "deep_43": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 43 used in workflow step processing."
+                                },
+                                "deep_44": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 44 used in workflow step processing."
+                                },
+                                "deep_45": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 45 used in workflow step processing."
+                                },
+                                "deep_46": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 46 used in workflow step processing."
+                                },
+                                "deep_47": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 47 used in workflow step processing."
+                                },
+                                "deep_48": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 48 used in workflow step processing."
+                                },
+                                "deep_49": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 49 used in workflow step processing."
+                                },
+                                "deep_50": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 50 used in workflow step processing."
+                                },
+                                "deep_51": {
+                                  "type": "string",
+                                  "description": "Normalized value for nested field 51 used in workflow step processing."
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "request",
+          "envelope",
+          "batches",
+          "entries",
+          "deep_00"
+        ],
+        "budget_class": "over-5k"
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "request": {
+              "envelope": {
+                "batches": [
+                  {
+                    "entries": [
+                      {
+                        "deep_00": "ok"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "request": {
+              "envelope": {
+                "batches": [
+                  {
+                    "entries": [{}]
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "P17-budget-deep-linear-ts",
+      "corpus": "probe-budget",
+      "description": "Budget probe: 10-level deeply nested Core v1 schema (~7-8 KB rendered TS, well under 16 KB cap) testing O(output_size) vs O(depth*size) TS collapse.",
+      "tool": {
+        "name": "deep_linear_ts",
+        "description": "Deep 10-level nested schema under 16 KB TS budget.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["l1"],
+          "properties": {
+            "l1": {
+              "type": "object",
+              "required": ["l2"],
+              "properties": {
+                "l2": {
+                  "type": "object",
+                  "required": ["l3"],
+                  "properties": {
+                    "l3": {
+                      "type": "object",
+                      "required": ["l4"],
+                      "properties": {
+                        "l4": {
+                          "type": "object",
+                          "required": ["l5"],
+                          "properties": {
+                            "l5": {
+                              "type": "object",
+                              "required": ["l6"],
+                              "properties": {
+                                "l6": {
+                                  "type": "object",
+                                  "required": ["l7"],
+                                  "properties": {
+                                    "l7": {
+                                      "type": "object",
+                                      "required": ["l8"],
+                                      "properties": {
+                                        "l8": {
+                                          "type": "object",
+                                          "required": ["leaf_00"],
+                                          "properties": {
+                                            "leaf_00": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_01": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_02": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_03": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_04": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_05": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_06": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_07": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_08": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_09": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_10": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_11": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_12": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_13": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_14": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_15": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_16": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_17": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_18": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_19": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_20": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_21": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_22": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_23": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_24": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_25": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_26": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_27": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_28": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_29": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_30": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_31": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_32": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_33": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_34": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_35": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_36": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_37": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_38": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_39": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_40": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            },
+                                            "leaf_41": {
+                                              "type": "object",
+                                              "required": ["id", "label"],
+                                              "properties": {
+                                                "id": {
+                                                  "type": "string"
+                                                },
+                                                "label": {
+                                                  "type": "string"
+                                                },
+                                                "kind": {
+                                                  "type": "string",
+                                                  "enum": ["alpha", "beta"]
+                                                },
+                                                "count": {
+                                                  "type": "integer"
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "l1",
+          "l2",
+          "l3",
+          "l4",
+          "l5",
+          "l6",
+          "l7",
+          "l8",
+          "leaf_00",
+          "leaf_41",
+          "id",
+          "label",
+          "kind",
+          "count"
+        ],
+        "budget_class": "under-16k-ts"
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "l1": {
+              "l2": {
+                "l3": {
+                  "l4": {
+                    "l5": {
+                      "l6": {
+                        "l7": {
+                          "l8": {
+                            "leaf_00": {
+                              "id": "1",
+                              "label": "ok"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "l1": {
+              "l2": {
+                "l3": {
+                  "l4": {
+                    "l5": {
+                      "l6": {
+                        "l7": {
+                          "l8": {}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

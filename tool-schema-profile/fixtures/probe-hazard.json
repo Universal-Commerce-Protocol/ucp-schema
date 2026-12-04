@@ -1,0 +1,294 @@
+{
+  "profile": "ucp-tool-core",
+  "corpus": "probe-hazard",
+  "fixtures": [
+    {
+      "id": "P09-hazard-root-combinator",
+      "corpus": "probe-hazard",
+      "description": "HAZARD: root anyOf + sibling properties (Anthropic 400; Claude Code #95504; Pi Codemode sibling drop).",
+      "tool": {
+        "name": "legacy_search",
+        "description": "Legacy root-combinator tool.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string"
+            },
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "anyOf": [
+            {
+              "required": ["query"]
+            },
+            {
+              "required": ["ids"]
+            }
+          ]
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["query", "ids"],
+        "expect_core_reject": true
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "query": "hat"
+          },
+          {
+            "ids": ["1"]
+          }
+        ],
+        "invalid": [{}]
+      }
+    },
+    {
+      "id": "P10-hazard-nested-anyof-siblings",
+      "corpus": "probe-hazard",
+      "description": "HAZARD: nested anyOf + sibling properties (isolated Pi Codemode + Codex #64554 sibling drop).",
+      "tool": {
+        "name": "nested_xor",
+        "description": "Nested anyOf beside properties.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["payload"],
+          "properties": {
+            "payload": {
+              "type": "object",
+              "properties": {
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "cart_id": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "anyOf": [
+                {
+                  "required": ["items"]
+                },
+                {
+                  "required": ["cart_id"]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["payload", "items", "cart_id", "note"],
+        "expect_core_reject": true
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "payload": {
+              "items": ["a"],
+              "note": "hi"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "payload": {
+              "note": "hi"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "P11-hazard-allof-siblings",
+      "corpus": "probe-hazard",
+      "description": "HAZARD: nested allOf + sibling properties (tests conjunctive-applicator sibling drops).",
+      "tool": {
+        "name": "submit_instrument",
+        "description": "Nested allOf beside properties.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["instrument"],
+          "properties": {
+            "instrument": {
+              "type": "object",
+              "required": ["id", "handler_id"],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "handler_id": {
+                  "type": "string"
+                },
+                "token": {
+                  "type": "string"
+                },
+                "billing_zip": {
+                  "type": "string"
+                }
+              },
+              "allOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "extra_tag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "instrument",
+          "id",
+          "handler_id",
+          "token",
+          "billing_zip",
+          "extra_tag"
+        ],
+        "expect_core_reject": true
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "instrument": {
+              "id": "1",
+              "handler_id": "h1",
+              "token": "t"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "instrument": {
+              "id": "1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "P12-hazard-discriminated-if-then",
+      "corpus": "probe-hazard",
+      "description": "HAZARD: raw if/then conditional declaring endpoint property (tests conditional property drops).",
+      "tool": {
+        "name": "set_transport",
+        "description": "Raw if/then conditional property.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["transport"],
+          "properties": {
+            "transport": {
+              "type": "object",
+              "allOf": [
+                {
+                  "type": "object",
+                  "required": ["mode"],
+                  "properties": {
+                    "mode": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "mode": {
+                        "const": "remote"
+                      }
+                    },
+                    "required": ["mode"]
+                  },
+                  "then": {
+                    "properties": {
+                      "endpoint": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["transport", "mode", "endpoint"],
+        "expect_core_reject": true
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "transport": {
+              "mode": "remote",
+              "endpoint": "https://a"
+            }
+          },
+          {
+            "transport": {
+              "mode": "local"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "transport": {
+              "mode": "remote",
+              "endpoint": 123
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "P13-hazard-identifier-65-collision",
+      "corpus": "probe-hazard",
+      "description": "HAZARD: two 65-char property keys sharing identical 64-char prefix (tests Hermes truncation/collision).",
+      "tool": {
+        "name": "long_keys",
+        "description": "Two 65-char keys colliding at 64 chars.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1": {
+              "type": "string"
+            },
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx2": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1",
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx2"
+        ],
+        "expect_core_reject": true
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1": "a",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx2": 1
+          }
+        ],
+        "invalid": []
+      }
+    }
+  ]
+}
