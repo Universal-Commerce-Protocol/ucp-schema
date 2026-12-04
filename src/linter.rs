@@ -168,6 +168,11 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
     // Check that `examples` entries validate against their own (sub)schema
     check_examples(&schema, &schema, file, "", &mut diagnostics);
 
+    // Check compiler- and Platform-friendly authoring hygiene (W008–W013) on JSON Schemas
+    if !is_service_definition(&schema) {
+        check_authoring_hygiene(&schema, file, "", true, &mut diagnostics);
+    }
+
     // Check for missing $id (warning). Service definitions are OpenAPI/OpenRPC
     // documents, not JSON Schemas: neither root object defines $id, so requiring
     // one would ask authors to add a key their own specification rejects.
@@ -911,6 +916,230 @@ fn check_requires(schema: &Value, file: &Path, diagnostics: &mut Vec<Diagnostic>
                         cap_name
                     ),
                 });
+            }
+        }
+    }
+}
+
+/// Safe non-validation sibling keys allowed alongside `$ref` without triggering W012.
+const REF_ANNOTATION_SIBLINGS: &[&str] = &[
+    "$ref",
+    "description",
+    "title",
+    "$comment",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "examples",
+    "ucp_request",
+    "ucp_response",
+    "name",
+    "version",
+];
+
+/// Additional root-only metadata keys allowed on top-level `$ref` alias schema files.
+const REF_ROOT_META_SIBLINGS: &[&str] = &["$schema", "$id", "$defs", "requires"];
+
+fn is_portable_property_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
+/// Opinionated source-authoring hygiene checks (`W008`–`W013`) guiding UCP schema authors away
+/// from Draft 2020-12 anti-patterns that break downstream compilers or LLM Platforms:
+///
+/// - W008: `if` with `properties` missing matching `required` (vacuously matches `{}` and blocks lowering)
+/// - W009: `if`/`then` carrying an `else` branch (breaks 3P `allOf` extension composability)
+/// - W010: Property key outside portable 64-char ASCII pattern `^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$`
+/// - W011: Legacy Draft-07 `definitions` instead of Draft 2020-12 `$defs`
+/// - W012: `$ref` carrying non-annotation validation/default siblings
+/// - W013: `anyOf`/`oneOf` with sibling `properties` or `required`
+fn check_authoring_hygiene(
+    node: &Value,
+    file: &Path,
+    path: &str,
+    is_root: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    let loc = if path.is_empty() { "/" } else { path };
+
+    // W008 & W009: conditional `if`/`then`/`else` discipline
+    if let Some(if_val) = obj.get("if") {
+        if let Some(if_obj) = if_val.as_object() {
+            if let Some(if_props) = if_obj.get("properties").and_then(Value::as_object) {
+                if !if_props.is_empty() {
+                    let req_set: std::collections::HashSet<&str> = if_obj
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let missing: Vec<&str> = if_props
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|k| !req_set.contains(*k))
+                        .collect();
+                    if !missing.is_empty() {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Warning,
+                            code: "W008".to_string(),
+                            file: file.to_path_buf(),
+                            path: loc.to_string(),
+                            message: format!(
+                                "`if` schema constrains properties {:?} without listing them in `if.required` (vacuously matches absent keys and prevents compiler lowering)",
+                                missing
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if obj.contains_key("else") {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                code: "W009".to_string(),
+                file: file.to_path_buf(),
+                path: loc.to_string(),
+                message: "`if`/`then` should avoid `else` (breaks third-party `allOf` extension composability and complicates LLM host lowering)".to_string(),
+            });
+        }
+    }
+
+    // W011: legacy Draft-07 `definitions`
+    if obj.contains_key("definitions") {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            code: "W011".to_string(),
+            file: file.to_path_buf(),
+            path: pointer_path(path, "definitions"),
+            message: "use Draft 2020-12 `$defs` instead of legacy Draft-07 `definitions`"
+                .to_string(),
+        });
+    }
+
+    // W012: `$ref` with validation/default siblings
+    if obj.contains_key("$ref") {
+        let bad_siblings: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| {
+                !(REF_ANNOTATION_SIBLINGS.contains(k)
+                    || is_root && REF_ROOT_META_SIBLINGS.contains(k))
+            })
+            .collect();
+        if !bad_siblings.is_empty() {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                code: "W012".to_string(),
+                file: file.to_path_buf(),
+                path: loc.to_string(),
+                message: format!(
+                    "`$ref` has non-annotation sibling keyword(s) {:?} that downstream adapters and OpenAPI tools often ignore or reject",
+                    bad_siblings
+                ),
+            });
+        }
+    }
+
+    // W013: `anyOf` / `oneOf` with sibling `properties` or `required`
+    for comb in ["anyOf", "oneOf"] {
+        if obj.contains_key(comb)
+            && (obj.contains_key("properties") || obj.contains_key("required"))
+        {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                code: "W013".to_string(),
+                file: file.to_path_buf(),
+                path: loc.to_string(),
+                message: format!(
+                    "`{comb}` co-located with sibling `properties`/`required` (causes silent field drops in Code Mode renderers and strict API rejections; wrap in `allOf` or isolate `{comb}`)"
+                ),
+            });
+        }
+    }
+
+    // Recurse strictly through JSON Schema schema-valued positions (never instance-data maps)
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        let props_path = pointer_path(path, "properties");
+        for (pk, pv) in props {
+            let prop_path = pointer_path(&props_path, pk);
+            if !is_portable_property_key(pk) {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    code: "W010".to_string(),
+                    file: file.to_path_buf(),
+                    path: prop_path.clone(),
+                    message: format!(
+                        "property key \"{}\" violates portable identifier rule ^[a-zA-Z_][a-zA-Z0-9_.-]{{0,63}}$",
+                        pk
+                    ),
+                });
+            }
+            check_authoring_hygiene(pv, file, &prop_path, false, diagnostics);
+        }
+    }
+
+    for map_key in [
+        "$defs",
+        "definitions",
+        "patternProperties",
+        "dependentSchemas",
+    ] {
+        if let Some(map) = obj.get(map_key).and_then(Value::as_object) {
+            let map_path = pointer_path(path, map_key);
+            for (k, v) in map {
+                check_authoring_hygiene(v, file, &pointer_path(&map_path, k), false, diagnostics);
+            }
+        }
+    }
+
+    for list_key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+        if let Some(arr) = obj.get(list_key).and_then(Value::as_array) {
+            let list_path = pointer_path(path, list_key);
+            for (i, item) in arr.iter().enumerate() {
+                check_authoring_hygiene(
+                    item,
+                    file,
+                    &pointer_path(&list_path, &i.to_string()),
+                    false,
+                    diagnostics,
+                );
+            }
+        }
+    }
+
+    for single_key in [
+        "items",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+    ] {
+        if let Some(sub) = obj.get(single_key) {
+            if sub.is_object() {
+                check_authoring_hygiene(
+                    sub,
+                    file,
+                    &pointer_path(path, single_key),
+                    false,
+                    diagnostics,
+                );
             }
         }
     }
@@ -2060,5 +2289,103 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.code == "E008" && d.path == "/properties/endpoint/examples/0"));
+    }
+
+    #[test]
+    fn lint_authoring_hygiene_w008_to_w013() {
+        let mut bad = NamedTempFile::new().unwrap();
+        let overlong = "k".repeat(65);
+        writeln!(
+            bad,
+            r##"{{
+            "$id": "https://example.com/hygiene.json",
+            "type": "object",
+            "definitions": {{ "Old": {{ "type": "string" }} }},
+            "$defs": {{ "Base": {{ "type": "string" }} }},
+            "properties": {{
+                "{overlong}": {{ "type": "string" }},
+                "ref_with_type": {{ "$ref": "#/$defs/Base", "type": "string", "default": "x" }},
+                "sibling_union": {{
+                    "type": "object",
+                    "properties": {{ "a": {{ "type": "string" }} }},
+                    "anyOf": [{{ "required": ["a"] }}]
+                }}
+            }},
+            "allOf": [
+                {{
+                    "if": {{ "properties": {{ "kind": {{ "const": "a" }} }} }},
+                    "then": {{ "properties": {{ "x": {{ "type": "string" }} }} }},
+                    "else": {{ "properties": {{ "y": {{ "type": "string" }} }} }}
+                }}
+            ]
+        }}"##
+        )
+        .unwrap();
+
+        let res = lint_file(bad.path(), bad.path().parent().unwrap());
+        let codes: std::collections::BTreeSet<&str> =
+            res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        for expected in ["W008", "W009", "W010", "W011", "W012", "W013"] {
+            assert!(
+                codes.contains(expected),
+                "expected {expected} in diagnostics: {:?}",
+                res.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn lint_authoring_hygiene_clean_and_instance_data_no_false_positives() {
+        let mut ok = NamedTempFile::new().unwrap();
+        writeln!(
+            ok,
+            r##"{{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/clean.json",
+            "type": "object",
+            "$defs": {{ "Code": {{ "type": "string" }} }},
+            "properties": {{
+                "idempotency-key": {{ "$ref": "#/$defs/Code", "description": "Use-site doc." }},
+                "definitions": {{ "type": "string", "const": "ok" }},
+                "else": {{ "type": "object", "default": {{ "definitions": 1, "anyOf": [] }} }}
+            }},
+            "allOf": [
+                {{
+                    "if": {{ "properties": {{ "kind": {{ "const": "a" }} }}, "required": ["kind"] }},
+                    "then": {{ "properties": {{ "x": {{ "type": "string" }} }} }}
+                }}
+            ]
+        }}"##
+        )
+        .unwrap();
+
+        let res = lint_file(ok.path(), ok.path().parent().unwrap());
+        assert_eq!(
+            res.status,
+            FileStatus::Ok,
+            "unexpected diagnostics: {:?}",
+            res.diagnostics
+        );
+
+        // Root $ref alias file with $schema/$id must not trigger W012.
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("target.json"),
+            r#"{"$id": "https://example.com/target.json", "type": "string"}"#,
+        )
+        .unwrap();
+        let alias = dir.path().join("alias.json");
+        std::fs::write(
+            &alias,
+            r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://example.com/alias.json", "$ref": "target.json"}"#,
+        )
+        .unwrap();
+        let alias_res = lint_file(&alias, dir.path());
+        assert_eq!(
+            alias_res.status,
+            FileStatus::Ok,
+            "unexpected alias diagnostics: {:?}",
+            alias_res.diagnostics
+        );
     }
 }
