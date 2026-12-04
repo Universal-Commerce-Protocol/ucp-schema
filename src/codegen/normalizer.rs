@@ -58,18 +58,37 @@ pub fn is_reverse_domain_name(s: &str) -> bool {
         })
 }
 
+fn is_generic_pascal(name: &str) -> bool {
+    matches!(
+        name,
+        "Base"
+            | "Entity"
+            | "PlatformSchema"
+            | "BusinessSchema"
+            | "ResponseSchema"
+            | "Request"
+            | "Response"
+            | "Error"
+            | "Config"
+            | "Endpoint"
+            | "Quantity"
+            | "File"
+            | "Manifest"
+            | "Record"
+    )
+}
+
 /// Returns `true` when a `$defs` key name is generic and must be qualified with its parent
 /// schema name when hoisted into the shared `#/$defs/` namespace.
 pub fn is_generic_def_name(name: &str) -> bool {
-    const GENERIC: &str = "base|Base|entity|Entity|platform_schema|PlatformSchema|business_schema|BusinessSchema|response_schema|ResponseSchema|request|Request|response|Response|error|Error|config|Config|endpoint|Endpoint|quantity|Quantity";
-    !name.is_empty() && GENERIC.split('|').any(|g| g == name)
+    !name.is_empty() && !is_reverse_domain_name(name) && is_generic_pascal(&to_pascal_case(name))
 }
 
 /// Qualify a hoisted `$defs` entry name with `parent_pascal` when `def_key` is generic
 /// or represents a container operation definition.
 pub fn qualify_def_name(parent_pascal: &str, def_key: &str) -> String {
     let def_pascal = to_pascal_case(def_key);
-    if is_generic_def_name(def_key) || is_generic_def_name(&def_pascal) {
+    if !is_reverse_domain_name(def_key) && is_generic_pascal(&def_pascal) {
         if parent_pascal.is_empty() || def_pascal.starts_with(parent_pascal) {
             def_pascal
         } else {
@@ -1746,35 +1765,31 @@ mod tests {
 
     #[test]
     fn is_generic_def_name_matches_spec_list() {
-        for generic in [
-            "Base",
+        for snake in [
             "base",
-            "Entity",
             "entity",
-            "PlatformSchema",
             "platform_schema",
-            "BusinessSchema",
             "business_schema",
-            "ResponseSchema",
             "response_schema",
-            "Request",
             "request",
-            "Response",
             "response",
-            "Error",
             "error",
-            "Config",
             "config",
-            "Endpoint",
             "endpoint",
-            "Quantity",
             "quantity",
+            "file",
+            "manifest",
+            "record",
         ] {
+            let pascal = to_pascal_case(snake);
+            assert!(is_generic_def_name(snake), "expected {snake} to be generic");
             assert!(
-                is_generic_def_name(generic),
-                "expected {generic} to be generic"
+                is_generic_def_name(&pascal),
+                "expected {pascal} to be generic"
             );
         }
+        assert!(!is_generic_def_name(""));
+        assert!(!is_generic_def_name("dev.ucp.shopping.config"));
         assert!(!is_generic_def_name("jwk_public_key"));
         assert!(!is_generic_def_name("lookup_variant"));
         assert!(!is_generic_def_name("discounts_object"));
@@ -1799,6 +1814,16 @@ mod tests {
             "PermalinkEndpoint"
         );
         assert_eq!(qualify_def_name("Permalink", "config"), "PermalinkConfig");
+        assert_eq!(
+            qualify_def_name("CatalogFeed", "record"),
+            "CatalogFeedRecord"
+        );
+        assert_eq!(qualify_def_name("Feed", "file"), "FeedFile");
+        assert_eq!(qualify_def_name("Feed", "manifest"), "FeedManifest");
+        assert_eq!(
+            qualify_def_name("CatalogFeed", "manifest"),
+            "CatalogFeedManifest"
+        );
         assert_eq!(
             qualify_def_name("CatalogLookup", "lookup_variant"),
             "LookupVariant"
