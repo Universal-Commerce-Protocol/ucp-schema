@@ -45,7 +45,8 @@ use serde_json::{json, Value};
 
 use crate::error::ComposeError;
 use crate::loader::{
-    bundle_refs, bundle_refs_with_url_mapping, is_url, load_schema, RemoteSession,
+    bundle_refs, bundle_refs_with_url_mapping, collect_referenced_embedded_resources, is_url,
+    load_schema, unique_def_key, without_embedded_defs, RemoteSession,
 };
 use crate::types::{is_valid_version, Direction, Requires, VersionConstraint};
 
@@ -510,6 +511,15 @@ pub fn compose_schema(
     // Compose: for each extension, extract its self-contained `$defs[root.name]`
     // (or `$defs[parent]` when exactly one active declared parent has an entry).
     let mut ext_defs = Vec::new();
+    let mut embedded_resources = serde_json::Map::new();
+    let mut embedded_ids: HashSet<String> = root_schema
+        .get("$defs")
+        .and_then(Value::as_object)
+        .filter(|_| container)
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(|def| def.get("$id")?.as_str().map(str::to_string))
+        .collect();
 
     for ext in &extensions {
         let ext_schema =
@@ -544,9 +554,19 @@ pub fn compose_schema(
         let ext_def = select_extension_def(ext, defs, &root.name, &cap_map)?;
 
         // Anchor any root-local refs the bundler retained (recursion), so the
-        // extracted def stays correct outside its source document.
+        // extracted def stays correct outside its source document. Strip
+        // `$id`-bearing embedded resources from the anchored source copy and
+        // hoist any referenced ones once to the composed root below.
         let mut inlined = ext_def.clone();
-        anchor_extracted_def(&mut inlined, &ext_schema, &ext.name)?;
+        let stripped_source = without_embedded_defs(&ext_schema);
+        let anchor_source = stripped_source.as_ref().unwrap_or(&ext_schema);
+        anchor_extracted_def(&mut inlined, anchor_source, &ext.name)?;
+        collect_referenced_embedded_resources(
+            &inlined,
+            &ext_schema,
+            &mut embedded_resources,
+            &mut embedded_ids,
+        );
 
         ext_defs.push(inlined);
     }
@@ -556,9 +576,17 @@ pub fn compose_schema(
     // per operation shape. Both use `allOf`, and in both the base is included
     // because each extension re-`$ref`s it.
     if container {
-        compose_container(&root_schema, &extensions, &ext_defs, &root.name)
-    } else {
+        compose_container(
+            &root_schema,
+            &extensions,
+            &ext_defs,
+            &embedded_resources,
+            &root.name,
+        )
+    } else if embedded_resources.is_empty() {
         Ok(json!({ "allOf": ext_defs }))
+    } else {
+        Ok(json!({ "allOf": ext_defs, "$defs": embedded_resources }))
     }
 }
 
@@ -604,6 +632,7 @@ fn compose_container(
     root_schema: &Value,
     extensions: &[&Capability],
     ext_defs: &[Value],
+    embedded_resources: &serde_json::Map<String, Value>,
     capability: &str,
 ) -> Result<Value, ComposeError> {
     // Seed with the base container's $defs (operation shapes + helper defs).
@@ -649,6 +678,11 @@ fn compose_container(
             json!({ "allOf": contribs })
         };
         merged_defs.insert(op_key, merged);
+    }
+
+    for (preferred_key, resource) in embedded_resources {
+        let key = unique_def_key(&merged_defs, preferred_key);
+        merged_defs.insert(key, resource.clone());
     }
 
     let mut result = root_schema.clone();
