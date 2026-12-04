@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use serde_json::{json, Map, Value};
 
 use crate::codegen::normalizer::{
-    is_reverse_domain_name, normalize_def_schema, qualify_container_op_name, qualify_def_name,
-    rewrite_refs_to_defs,
+    is_reverse_domain_name, normalize_def_schema_with_strict, qualify_container_op_name,
+    qualify_def_name, rewrite_refs_to_defs,
 };
 use crate::codegen::reachability::{is_container_op_key, LoadedSchema};
 use crate::codegen::reify::{
@@ -642,6 +642,7 @@ fn merge_branch_dependent_required(target: &mut Value, branch: &Value) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compose_active_extensions(
     loaded: &[LoadedSchema],
     active_cap_indices: &BTreeSet<usize>,
@@ -650,6 +651,7 @@ pub(super) fn compose_active_extensions(
     root_raw_schemas: &mut SchemaMap,
     defs: &mut SchemaMap,
     inlined_mixin_defs: &mut BTreeSet<String>,
+    strict: bool,
 ) -> Result<(SchemaMap, Vec<(PathBuf, Value)>), CodegenError> {
     let mut ctx = ComposeCtx::new(root_raw_schemas, defs, inlined_mixin_defs);
 
@@ -715,7 +717,7 @@ pub(super) fn compose_active_extensions(
         }
         let composed =
             compose_container_capability(cap_item, active_ext_indices, loaded, &mut ctx)?;
-        hoist_container_operations(cap_item, &composed, ctx.defs)?;
+        hoist_container_operations(cap_item, &composed, ctx.defs, strict)?;
         container_schemas.push((cap_item.path.clone(), composed));
     }
 
@@ -1091,6 +1093,7 @@ fn hoist_container_operations(
     cap_item: &LoadedSchema,
     composed_container: &Value,
     defs: &mut BTreeMap<String, Value>,
+    strict: bool,
 ) -> Result<(), CodegenError> {
     let Some(container_defs) = composed_container.get("$defs").and_then(Value::as_object) else {
         return Ok(());
@@ -1108,7 +1111,12 @@ fn hoist_container_operations(
         let resolved = resolve(op_schema, &opts)?;
         defs.insert(
             hoisted_name.clone(),
-            normalize_def_schema(&resolved, &hoisted_name, Some(&cap_item.stem_pascal)),
+            normalize_def_schema_with_strict(
+                &resolved,
+                &hoisted_name,
+                Some(&cap_item.stem_pascal),
+                strict,
+            ),
         );
     }
     Ok(())
@@ -1352,7 +1360,7 @@ mod tests {
         };
 
         assert!(inlined_mixin_defs.contains("ReqMixin"));
-        hoist_container_operations(&loaded[0], &composed, &mut defs).unwrap();
+        hoist_container_operations(&loaded[0], &composed, &mut defs, false).unwrap();
 
         assert_eq!(
             defs["CatalogLookupRequest"]["properties"]["context"]["$ref"],

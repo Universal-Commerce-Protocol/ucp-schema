@@ -50,6 +50,15 @@ pub fn hoist_inline_conditional_variants(
     defs: &mut BTreeMap<String, Value>,
     sliced_base_names: &mut BTreeSet<String>,
 ) -> Result<(), CodegenError> {
+    hoist_inline_conditional_variants_with_strict(root_raw_schemas, defs, sliced_base_names, false)
+}
+
+pub(crate) fn hoist_inline_conditional_variants_with_strict(
+    root_raw_schemas: &mut BTreeMap<String, Value>,
+    defs: &mut BTreeMap<String, Value>,
+    sliced_base_names: &mut BTreeSet<String>,
+    strict: bool,
+) -> Result<(), CodegenError> {
     let root_entries: Vec<(String, Value)> = root_raw_schemas
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -80,6 +89,7 @@ pub fn hoist_inline_conditional_variants(
                 &parent_name,
                 defs,
                 sliced_base_names,
+                strict,
             )?;
         }
     }

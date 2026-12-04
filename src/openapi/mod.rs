@@ -39,6 +39,8 @@ pub struct GenerateOpenApiOptions {
     pub vertical: Option<String>,
     pub service: Option<String>,
     pub server_url: Option<String>,
+    /// Preserve authored validation constraints by skipping DTO-oriented relaxations.
+    pub strict: bool,
 }
 
 impl GenerateOpenApiOptions {
@@ -80,6 +82,12 @@ impl GenerateOpenApiOptions {
     pub fn server_url(mut self, server_url: impl Into<String>) -> Self {
         let url = server_url.into();
         self.server_url = (!url.is_empty()).then_some(url);
+        self
+    }
+
+    /// Enable strict validation mode (skip DTO-oriented constraint relaxations).
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
         self
     }
 }
@@ -152,7 +160,11 @@ pub fn generate_openapi(options: &GenerateOpenApiOptions) -> Result<Value, Codeg
         }
         let parsed = parse_profile_source(profile)?;
         let selected = select_rest_services(Some(profile), parsed.rest_services, options)?;
-        let compiled = compile_types(&GenerateTypesOptions::new().profile(profile))?;
+        let compiled = compile_types(
+            &GenerateTypesOptions::new()
+                .profile(profile)
+                .strict(options.strict),
+        )?;
         (Some(profile), parsed.capabilities, selected, compiled)
     } else {
         let (Some(dir), Some(vert)) = (options.schema_dir.as_deref(), options.vertical.as_deref())
@@ -164,7 +176,12 @@ pub fn generate_openapi(options: &GenerateOpenApiOptions) -> Result<Value, Codeg
         validate_vertical_slug(dir, vert)?;
         let selected =
             select_rest_services(None, discover_directory_rest_services(dir, vert)?, options)?;
-        let compiled = compile_types(&GenerateTypesOptions::new().schema_dir(dir).vertical(vert))?;
+        let compiled = compile_types(
+            &GenerateTypesOptions::new()
+                .schema_dir(dir)
+                .vertical(vert)
+                .strict(options.strict),
+        )?;
         (None, Vec::new(), selected, compiled)
     };
 

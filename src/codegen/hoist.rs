@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::codegen::normalizer::{
-    has_directional_annotations, is_reverse_domain_name, normalize_def_schema, qualify_def_name,
-    ref_to_def_name, rewrite_refs_to_defs, slice_directional_schemas, to_pascal_case,
+    has_directional_annotations, is_reverse_domain_name, normalize_def_schema_with_strict,
+    qualify_def_name, ref_to_def_name, rewrite_refs_to_defs, schema_supports_complete,
+    slice_directional_schemas_with_complete, to_pascal_case,
 };
 use crate::codegen::reachability::{
     compute_inactive_local_defs, is_container_op_key, normalize_lexical_path, LoadedSchema,
@@ -35,6 +36,7 @@ pub(super) fn hoist_defs(
     active_ext_indices: &BTreeSet<usize>,
     active_capabilities: &BTreeSet<String>,
     defs: &mut SchemaMap,
+    strict: bool,
 ) -> Result<(SchemaMap, Vec<(String, Value)>), CodegenError> {
     let file_renames = disambiguate_colliding_standalone_stems(loaded, reachable_indices)?;
     let standalone_type_names: BTreeSet<String> = reachable_indices
@@ -109,6 +111,7 @@ pub(super) fn hoist_defs(
                             defs_obj.get("base"),
                             &hoisted_name,
                             defs,
+                            strict,
                         )?;
                     } else {
                         let mut prepared = def_val.clone();
@@ -562,18 +565,25 @@ pub(super) fn insert_sliced_or_normalized_def(
     parent_pascal: &str,
     defs: &mut BTreeMap<String, Value>,
     sliced_base_names: &mut BTreeSet<String>,
+    strict: bool,
 ) -> Result<(), CodegenError> {
     if has_directional_annotations(raw_val) {
         sliced_base_names.insert(hoisted_name.to_string());
         let mut prepared = raw_val.clone();
         rewrite_refs_to_defs(&mut prepared, hoisted_name, Some(parent_pascal));
-        for (slice_name, slice_val) in slice_directional_schemas(&prepared, hoisted_name)? {
+        let include_complete = schema_supports_complete(&prepared);
+        for (slice_name, slice_val) in slice_directional_schemas_with_complete(
+            &prepared,
+            hoisted_name,
+            include_complete,
+            strict,
+        )? {
             defs.insert(slice_name, slice_val);
         }
     } else {
         defs.insert(
             hoisted_name.to_string(),
-            normalize_def_schema(raw_val, hoisted_name, Some(parent_pascal)),
+            normalize_def_schema_with_strict(raw_val, hoisted_name, Some(parent_pascal), strict),
         );
     }
     Ok(())
@@ -585,6 +595,7 @@ fn insert_ucp_def(
     raw_ucp_base: Option<&Value>,
     hoisted_name: &str,
     defs: &mut BTreeMap<String, Value>,
+    strict: bool,
 ) -> Result<(), CodegenError> {
     let mut prepared = raw_val.clone();
     let is_request_envelope = def_key.starts_with("request_");
@@ -619,7 +630,7 @@ fn insert_ucp_def(
 
     defs.insert(
         hoisted_name.to_string(),
-        normalize_def_schema(&prepared, hoisted_name, Some("Ucp")),
+        normalize_def_schema_with_strict(&prepared, hoisted_name, Some("Ucp"), strict),
     );
     Ok(())
 }
@@ -698,6 +709,7 @@ mod tests {
             &active_exts,
             &active_names,
             &mut defs,
+            false,
         )
         .unwrap();
 
@@ -771,6 +783,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &mut defs,
+            false,
         )
         .unwrap();
 
