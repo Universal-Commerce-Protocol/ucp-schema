@@ -1,0 +1,531 @@
+{
+  "profile": "ucp-tool-core",
+  "corpus": "probe-compat",
+  "fixtures": [
+    {
+      "id": "P16-defs-with-default-sibling",
+      "corpus": "probe-compat",
+      "description": "Diagnostic: $ref with sibling default (out of strict local-defs-v1; Hermes strips default, Moonshot strips all siblings).",
+      "tool": {
+        "name": "query_window",
+        "description": "Query a time window.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/TimeUnit",
+              "description": "Window granularity.",
+              "default": "day"
+            }
+          },
+          "$defs": {
+            "TimeUnit": {
+              "type": "string",
+              "enum": ["hour", "day", "week"]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["unit"],
+        "expected_literals_anywhere": ["hour", "day", "week"],
+        "descriptions": {
+          "/properties/unit": "Window granularity."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {},
+          {
+            "unit": "day"
+          }
+        ],
+        "invalid": [
+          {
+            "unit": "year"
+          }
+        ]
+      }
+    },
+    {
+      "id": "P01-const-literal",
+      "corpus": "probe-compat",
+      "description": "Draft 2020-12 const literal (Google parametersJsonSchema undocumented; Pi/Codex rewrite to enum).",
+      "tool": {
+        "name": "emit_v2",
+        "description": "Emit v2 envelope.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "express"
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["kind"],
+        "expected_literals_anywhere": ["express"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "kind": "express"
+          }
+        ],
+        "invalid": [
+          {
+            "kind": "standard"
+          }
+        ]
+      }
+    },
+    {
+      "id": "P02-nullable-type-array",
+      "corpus": "probe-compat",
+      "description": "type:[\"string\",\"null\"] — detects Gemini nullable:true rewrite and Anthropic nullable leak.",
+      "tool": {
+        "name": "set_label",
+        "description": "Set nullable label via type array.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["label"],
+          "properties": {
+            "label": {
+              "type": ["string", "null"]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": ["/properties/label"],
+        "nullable_paths": ["/properties/label"],
+        "forbid_anthropic_nullable_leak": true
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "label": "ok"
+          },
+          {
+            "label": null
+          }
+        ],
+        "invalid": [
+          {
+            "label": 123
+          }
+        ]
+      }
+    },
+    {
+      "id": "P03-legacy-definitions",
+      "corpus": "probe-compat",
+      "description": "Legacy Draft-07 definitions + #/definitions/... instead of $defs.",
+      "tool": {
+        "name": "add_contact",
+        "description": "Add a contact using legacy definitions.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["contact"],
+          "properties": {
+            "contact": {
+              "$ref": "#/definitions/Contact"
+            }
+          },
+          "definitions": {
+            "Contact": {
+              "type": "object",
+              "required": ["email"],
+              "properties": {
+                "email": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["contact", "email"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "contact": {
+              "email": "a@b.com"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "contact": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "P04-subproperty-ref",
+      "corpus": "probe-compat",
+      "description": "Deep sub-property JSON Pointer #/$defs/User/properties/email.",
+      "tool": {
+        "name": "notify_email",
+        "description": "Notify via sub-property ref.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["recipient"],
+          "properties": {
+            "recipient": {
+              "$ref": "#/$defs/User/properties/email"
+            }
+          },
+          "$defs": {
+            "User": {
+              "type": "object",
+              "properties": {
+                "email": {
+                  "type": "string",
+                  "format": "email"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["recipient"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "recipient": "a@b.com"
+          }
+        ],
+        "invalid": [
+          {
+            "recipient": 42
+          }
+        ]
+      }
+    },
+    {
+      "id": "P05-required-undeclared-prop",
+      "corpus": "probe-compat",
+      "description": "required naming key absent from sibling properties (tests OpenCode/Hermes dangling-required pruning).",
+      "tool": {
+        "name": "filter_records",
+        "description": "Filter by either query or tag.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["filter"],
+          "properties": {
+            "filter": {
+              "type": "object",
+              "allOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "query": {
+                      "type": "string"
+                    },
+                    "tag": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "anyOf": [
+                    {
+                      "required": ["query"]
+                    },
+                    {
+                      "required": ["tag"]
+                    }
+                  ]
+                }
+              ]
+            },
+            "strict_box": {
+              "type": "object",
+              "properties": {},
+              "required": ["undeclared_key"]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["filter", "query", "tag", "strict_box"],
+        "check_dangling_required_pruned": "/properties/strict_box"
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "filter": {
+              "query": "shoe"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "filter": {}
+          },
+          {
+            "filter": {
+              "query": "shoe"
+            },
+            "strict_box": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "P06-allof-base-plus-open-anyof",
+      "corpus": "probe-compat",
+      "description": "Lowered discriminated-union shape: allOf:[base, anyOf:[variant, {type:{not:{const}}}]]",
+      "tool": {
+        "name": "set_delivery_methods",
+        "description": "Configure delivery methods.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["methods"],
+          "properties": {
+            "methods": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "allOf": [
+                  {
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "group_id": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "required": ["type"],
+                        "properties": {
+                          "type": {
+                            "const": "shipping",
+                            "type": "string"
+                          },
+                          "destinations": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "street": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "not": {
+                              "const": "shipping"
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "methods",
+          "type",
+          "group_id",
+          "destinations",
+          "street"
+        ],
+        "expected_literals_anywhere": ["shipping"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "methods": [
+              {
+                "type": "shipping",
+                "destinations": [
+                  {
+                    "street": "1 Main"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "methods": [
+              {
+                "type": "pickup"
+              }
+            ]
+          },
+          {
+            "methods": [
+              {
+                "type": "pickup",
+                "destinations": 42
+              }
+            ]
+          }
+        ],
+        "invalid": [
+          {
+            "methods": [
+              {
+                "type": "shipping",
+                "destinations": "bad"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "P07-allof-with-ref",
+      "corpus": "probe-compat",
+      "description": "Shared-subset composition shape: allOf:[{$ref}, {properties}] (Anthropic strict rejects).",
+      "tool": {
+        "name": "set_destination",
+        "description": "Set extended address.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["dest"],
+          "properties": {
+            "dest": {
+              "type": "object",
+              "allOf": [
+                {
+                  "$ref": "#/$defs/BaseAddr"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "dest_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "$defs": {
+            "BaseAddr": {
+              "type": "object",
+              "properties": {
+                "street": {
+                  "type": "string"
+                },
+                "postal_code": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["dest", "dest_id", "street", "postal_code"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "dest": {
+              "dest_id": "d1",
+              "street": "1 Main"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "dest": {
+              "street": 123
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "P08-nested-oneof",
+      "corpus": "probe-compat",
+      "description": "Nested exclusive union shape: nested oneOf.",
+      "tool": {
+        "name": "match_reference",
+        "description": "Match by ID or URL.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["target"],
+          "properties": {
+            "target": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["id"],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": ["url"],
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["target", "id", "url"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "target": {
+              "id": "1"
+            }
+          },
+          {
+            "target": {
+              "url": "https://example.com"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "target": {
+              "id": "1",
+              "url": "https://example.com"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
