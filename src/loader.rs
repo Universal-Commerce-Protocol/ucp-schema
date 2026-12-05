@@ -78,33 +78,15 @@ pub fn load_schema_str(content: &str) -> Result<Value, ResolveError> {
 /// or `ResolveError::InvalidJson` if the response isn't valid JSON.
 #[cfg(feature = "remote")]
 pub fn load_schema_url(url: &str) -> Result<Value, ResolveError> {
-    let client = http_client().map_err(|source| ResolveError::NetworkError {
+    let net_err = |source| ResolveError::NetworkError {
         url: url.to_string(),
         source,
-    })?;
-
-    let response = client
-        .get(url)
-        .send()
-        .map_err(|source| ResolveError::NetworkError {
-            url: url.to_string(),
-            source,
-        })?;
-
+    };
+    let client = http_client().map_err(net_err)?;
+    let response = client.get(url).send().map_err(net_err)?;
     // Check for HTTP errors before parsing
-    let response = response
-        .error_for_status()
-        .map_err(|source| ResolveError::NetworkError {
-            url: url.to_string(),
-            source,
-        })?;
-
-    response
-        .json()
-        .map_err(|source| ResolveError::NetworkError {
-            url: url.to_string(),
-            source,
-        })
+    let response = response.error_for_status().map_err(net_err)?;
+    response.json().map_err(net_err)
 }
 
 /// Check if a string looks like a URL (starts with http:// or https://).
@@ -120,9 +102,7 @@ pub fn navigate_fragment(schema: &Value, fragment: &str) -> Result<Value, Resolv
     schema
         .pointer(fragment.strip_prefix('#').unwrap_or(fragment))
         .cloned()
-        .ok_or_else(|| ResolveError::BundleError {
-            message: format!("fragment not found: {}", fragment),
-        })
+        .ok_or_else(|| bundle_error(format!("fragment not found: {fragment}")))
 }
 
 /// Collect all `.json` files in a path (file or directory), excluding generated
@@ -153,7 +133,6 @@ pub(crate) fn collect_json_files(path: &Path) -> Vec<PathBuf> {
 /// Collect all JSON Schema files in a path (file or directory), excluding
 /// `openapi.json`, `*.openapi.json`, `openrpc.json`, `*.openrpc.json`, and
 /// `*.types.json` files during directory walks.
-#[allow(dead_code)]
 pub(crate) fn collect_schema_files(path: &Path) -> Vec<PathBuf> {
     if path.is_file() {
         return (path.extension().and_then(|e| e.to_str()) == Some("json"))
@@ -450,23 +429,21 @@ fn crawl_external_refs(
             }
             let mut joined = Url::parse(&doc_base)
                 .and_then(|b| b.join(target))
-                .map_err(|e| ResolveError::BundleError {
-                    message: format!("invalid $ref {reference:?} against {doc_base}: {e}"),
+                .map_err(|e| {
+                    bundle_error(format!(
+                        "invalid $ref {reference:?} against {doc_base}: {e}"
+                    ))
                 })?;
             joined.set_fragment(None);
             let uri = joined.to_string();
             if !seen.insert(uri.clone()) {
                 continue;
             }
-            let parsed =
-                jsonschema::Uri::parse(uri.clone()).map_err(|e| ResolveError::BundleError {
-                    message: format!("invalid URI {uri}: {e:?}"),
-                })?;
+            let parsed = jsonschema::Uri::parse(uri.clone())
+                .map_err(|e| bundle_error(format!("invalid URI {uri}: {e:?}")))?;
             let fetched = retriever
                 .retrieve(&parsed)
-                .map_err(|e| ResolveError::BundleError {
-                    message: format!("cannot load referenced schema {uri}: {e}"),
-                })?;
+                .map_err(|e| bundle_error(format!("cannot load referenced schema {uri}: {e}")))?;
             let fetched_base = base(&fetched, &uri);
             queue.push((fetched.clone(), fetched_base.clone()));
             resources.push((uri.clone(), fetched.clone()));
@@ -482,11 +459,9 @@ fn crawl_external_refs(
                         resources.push((fetched_base, fetched.clone()));
                     }
                     Some(first) if *first != uri => {
-                        return Err(ResolveError::BundleError {
-                            message: format!(
-                                "distinct schema documents claim the same canonical $id {fetched_base}: {first} and {uri}"
-                            ),
-                        });
+                        return Err(bundle_error(format!(
+                            "distinct schema documents claim the same canonical $id {fetched_base}: {first} and {uri}"
+                        )));
                     }
                     Some(_) => {}
                 }
@@ -666,20 +641,16 @@ fn flatten_with(
     for (uri, doc) in resources {
         builder = builder
             .add(&uri, jsonschema::Resource::from_contents(doc))
-            .map_err(|e| ResolveError::BundleError {
-                message: format!("invalid schema resource {uri}: {e}"),
-            })?;
+            .map_err(|e| bundle_error(format!("invalid schema resource {uri}: {e}")))?;
     }
-    let registry = builder.prepare().map_err(|e| ResolveError::BundleError {
-        message: format!("building schema registry: {e}"),
-    })?;
+    let registry = builder
+        .prepare()
+        .map_err(|e| bundle_error(format!("building schema registry: {e}")))?;
     let mut flat = jsonschema::options()
         .with_base_uri(base_uri)
         .with_registry(&registry)
         .dereference(&work)
-        .map_err(|e| ResolveError::BundleError {
-            message: format!("failed to bundle schema: {e}"),
-        })?;
+        .map_err(|e| bundle_error(format!("failed to bundle schema: {e}")))?;
 
     let _ = collapse_and_strip(&mut flat, true);
     unmask_instance_refs(&mut flat);
@@ -711,9 +682,9 @@ fn mask_instance_refs(schema: &mut Value) -> Result<(), ResolveError> {
         match value {
             Value::Object(obj) => {
                 if obj.contains_key(INSTANCE_REF_SENTINEL) {
-                    return Err(ResolveError::BundleError {
-                        message: format!("reserved member name: {INSTANCE_REF_SENTINEL}"),
-                    });
+                    return Err(bundle_error(format!(
+                        "reserved member name: {INSTANCE_REF_SENTINEL}"
+                    )));
                 }
                 obj.values().try_for_each(reject_sentinels)
             }
@@ -722,38 +693,11 @@ fn mask_instance_refs(schema: &mut Value) -> Result<(), ResolveError> {
         }
     }
 
-    /// Rebuild objects in place so member order is preserved exactly:
-    /// instance data must round-trip byte-equivalent (JSON object equality
-    /// is unordered, but emitted artifacts and order-sensitive comparators
-    /// must see the original bytes).
-    fn rename(value: &mut Value) {
-        match value {
-            Value::Object(obj) => {
-                if obj.contains_key("$ref") {
-                    let entries: Vec<(String, Value)> = std::mem::take(obj)
-                        .into_iter()
-                        .map(|(k, v)| {
-                            if k == "$ref" {
-                                (INSTANCE_REF_SENTINEL.to_string(), v)
-                            } else {
-                                (k, v)
-                            }
-                        })
-                        .collect();
-                    obj.extend(entries);
-                }
-                obj.values_mut().for_each(rename);
-            }
-            Value::Array(arr) => arr.iter_mut().for_each(rename),
-            _ => {}
-        }
-    }
-
     reject_sentinels(schema)?;
     for_each_schema_object_mut(schema, &mut |obj| {
         for keyword in INSTANCE_DATA_KEYWORDS {
             if let Some(v) = obj.get_mut(*keyword) {
-                rename(v);
+                rename_object_key(v, "$ref", INSTANCE_REF_SENTINEL);
             }
         }
     });
@@ -763,14 +707,22 @@ fn mask_instance_refs(schema: &mut Value) -> Result<(), ResolveError> {
 /// Inverse of [`mask_instance_refs`], applied blindly: sentinels only exist
 /// where the mask put them.
 fn unmask_instance_refs(value: &mut Value) {
+    rename_object_key(value, INSTANCE_REF_SENTINEL, "$ref");
+}
+
+/// Recursively rename object keys matching `from` to `to`, rebuilding objects
+/// in place so member order is preserved exactly: instance data must round-trip
+/// byte-equivalent (JSON object equality is unordered, but emitted artifacts
+/// and order-sensitive comparators must see the original bytes).
+fn rename_object_key(value: &mut Value, from: &str, to: &str) {
     match value {
         Value::Object(obj) => {
-            if obj.contains_key(INSTANCE_REF_SENTINEL) {
+            if obj.contains_key(from) {
                 let entries: Vec<(String, Value)> = std::mem::take(obj)
                     .into_iter()
                     .map(|(k, v)| {
-                        if k == INSTANCE_REF_SENTINEL {
-                            ("$ref".to_string(), v)
+                        if k == from {
+                            (to.to_string(), v)
                         } else {
                             (k, v)
                         }
@@ -778,9 +730,15 @@ fn unmask_instance_refs(value: &mut Value) {
                     .collect();
                 obj.extend(entries);
             }
-            obj.values_mut().for_each(unmask_instance_refs);
+            for v in obj.values_mut() {
+                rename_object_key(v, from, to);
+            }
         }
-        Value::Array(arr) => arr.iter_mut().for_each(unmask_instance_refs),
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                rename_object_key(v, from, to);
+            }
+        }
         _ => {}
     }
 }
@@ -884,28 +842,23 @@ fn hoist_ref_siblings(value: &mut Value) {
         if !has_ref || obj.len() == 1 {
             return;
         }
-        match obj.get_mut("allOf") {
-            None => {
-                let r = obj.remove("$ref").expect("checked above");
-                obj.insert(
-                    "allOf".to_string(),
-                    Value::Array(vec![serde_json::json!({ "$ref": r })]),
-                );
-            }
-            // An authored allOf coexisting with `$ref`: the ref joins the
-            // conjunction as one more branch. Skipping it here would hand
-            // the object to upstream dereference, which replaces it wholesale
-            // and silently drops colliding use-site constraints.
-            Some(Value::Array(_)) => {
-                let r = obj.remove("$ref").expect("checked above");
-                let Some(Value::Array(branches)) = obj.get_mut("allOf") else {
-                    unreachable!("matched above");
-                };
-                branches.push(serde_json::json!({ "$ref": r }));
-            }
-            // Malformed allOf (not an array): leave untouched for the
-            // validator to reject.
-            Some(_) => {}
+        // Malformed allOf (not an array): leave untouched for the validator
+        // to reject.
+        if obj.get("allOf").is_some_and(|v| !v.is_array()) {
+            return;
+        }
+        let Some(r) = obj.remove("$ref") else {
+            return;
+        };
+        let ref_branch = serde_json::json!({ "$ref": r });
+        // An authored allOf coexisting with `$ref`: the ref joins the
+        // conjunction as one more branch. Skipping it here would hand
+        // the object to upstream dereference, which replaces it wholesale
+        // and silently drops colliding use-site constraints.
+        if let Some(Value::Array(branches)) = obj.get_mut("allOf") {
+            branches.push(ref_branch);
+        } else {
+            obj.insert("allOf".to_string(), Value::Array(vec![ref_branch]));
         }
     });
 }
@@ -922,7 +875,7 @@ fn hoist_ref_siblings(value: &mut Value) {
 /// `$ref`, computed bottom-up during the same walk (`$ref`-shaped instance
 /// data does not count).
 fn collapse_and_strip(schema: &mut Value, is_root: bool) -> bool {
-    let Value::Object(_) = schema else {
+    let Value::Object(obj) = schema else {
         return false;
     };
 
@@ -930,16 +883,12 @@ fn collapse_and_strip(schema: &mut Value, is_root: bool) -> bool {
     // Same default-open traversal as the walkers: recurse everywhere except
     // instance-data subtrees, whose values must survive byte-for-byte.
     let mut has_ref = false;
-    {
-        let obj = schema.as_object_mut().expect("checked above");
-        for (key, child) in obj.iter_mut() {
-            if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
-                has_ref |= collapse_children(child);
-            }
+    for (key, child) in obj.iter_mut() {
+        if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+            has_ref |= collapse_children(child);
         }
     }
 
-    let obj = schema.as_object_mut().expect("checked above");
     // Merge {"allOf":[X], ...siblings} flat unless a *constraint* genuinely
     // conflicts. A branch key merges when it is absent from the parent,
     // equal-valued, or annotation-class (title, description, ucp_* …) —
@@ -964,14 +913,12 @@ fn collapse_and_strip(schema: &mut Value, is_root: bool) -> bool {
         _ => false,
     };
     if mergeable {
-        let Some(Value::Array(mut branches)) = obj.remove("allOf") else {
-            unreachable!("checked above");
-        };
-        let Value::Object(branch) = branches.remove(0) else {
-            unreachable!("checked above");
-        };
-        for (k, v) in branch {
-            obj.entry(k).or_insert(v);
+        if let Some(Value::Array(branches)) = obj.remove("allOf") {
+            if let Some(Value::Object(branch)) = branches.into_iter().next() {
+                for (k, v) in branch {
+                    obj.entry(k).or_insert(v);
+                }
+            }
         }
     }
     has_ref |= obj.contains_key("$ref");
@@ -1063,18 +1010,22 @@ pub(crate) fn anchor_to_source(
 
     let mut anchored = false;
     for_each_own_schema_object_mut(subtree, true, &mut |obj| {
-        if let Some(Value::String(r)) = obj.get("$ref") {
-            if qualifies(r) {
-                let fragment = r.strip_prefix('#').expect("qualifying refs are root-local");
-                let target = if fragment.is_empty() {
-                    source_uri.clone()
-                } else {
-                    format!("{source_uri}#{fragment}")
-                };
-                obj.insert("$ref".to_string(), Value::String(target));
-                anchored = true;
-            }
+        let Some(r) = obj.get("$ref").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(fragment) = r.strip_prefix('#') else {
+            return;
+        };
+        if !qualifies(r) {
+            return;
         }
+        let target = if fragment.is_empty() {
+            source_uri.clone()
+        } else {
+            format!("{source_uri}#{fragment}")
+        };
+        obj.insert("$ref".to_string(), Value::String(target));
+        anchored = true;
     });
     if !anchored {
         return Ok(false);
