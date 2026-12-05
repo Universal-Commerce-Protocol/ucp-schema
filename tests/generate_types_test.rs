@@ -2,7 +2,11 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{fixture_schemas_dir, require_ucp_schemas_dir, visit_schema_objects, TempSchemaDir};
+use common::openapi::UcpProfile;
+use common::{
+    assert_has_props, assert_lacks_props, assert_not_required, assert_required,
+    fixture_schemas_dir, require_ucp_schemas_dir, visit_schema_objects, TempSchemaDir,
+};
 use serde_json::Value;
 use ucp_schema::{compile_types, generate_types, CodegenError, GenerateTypesOptions};
 
@@ -50,12 +54,14 @@ fn assert_bundle_invariants(defs: &std::collections::BTreeMap<String, Value>) {
     }
 }
 
+#[track_caller]
 fn assert_has_defs(defs: &std::collections::BTreeMap<String, Value>, names: &[&str]) {
     for &n in names {
         assert!(defs.contains_key(n), "expected def '{n}' in bundle.defs");
     }
 }
 
+#[track_caller]
 fn assert_lacks_defs(defs: &std::collections::BTreeMap<String, Value>, names: &[&str]) {
     for &n in names {
         assert!(
@@ -125,13 +131,22 @@ fn fixture_composes_extensions_and_slices_directionally() {
     );
     assert_lacks_defs(&bundle.defs, &["Cart"]);
 
-    let c_props = &bundle.defs["Checkout"]["properties"];
-    let cr_props = &bundle.defs["CheckoutCreateRequest"]["properties"];
-    let ur_props = &bundle.defs["CheckoutUpdateRequest"]["properties"];
-    assert!(c_props.get("discounts").is_some());
-    assert!(cr_props.get("discounts").is_some());
-    assert!(cr_props.get("id").is_none());
-    assert!(ur_props.get("id").is_some());
+    assert_has_props(&bundle.defs["Checkout"], "Checkout", &["discounts"]);
+    assert_has_props(
+        &bundle.defs["CheckoutCreateRequest"],
+        "CheckoutCreateRequest",
+        &["discounts"],
+    );
+    assert_lacks_props(
+        &bundle.defs["CheckoutCreateRequest"],
+        "CheckoutCreateRequest",
+        &["id"],
+    );
+    assert_has_props(
+        &bundle.defs["CheckoutUpdateRequest"],
+        "CheckoutUpdateRequest",
+        &["id"],
+    );
 }
 
 #[test]
@@ -204,15 +219,21 @@ fn ucp_corpus_checkout_with_discount_scoping_and_slicing() {
         bundle.defs["CheckoutUpdateRequest"]["properties"]["discounts"]["$ref"],
         "#/$defs/DiscountsObjectUpdateRequest"
     );
-    assert!(bundle.defs["CheckoutCompleteRequest"]["properties"]
-        .get("discounts")
-        .is_none());
-    assert!(bundle.defs["DiscountsObjectCreateRequest"]["properties"]
-        .get("applied")
-        .is_none());
-    assert!(bundle.defs["DiscountsObject"]["properties"]
-        .get("applied")
-        .is_some());
+    assert_lacks_props(
+        &bundle.defs["CheckoutCompleteRequest"],
+        "CheckoutCompleteRequest",
+        &["discounts"],
+    );
+    assert_lacks_props(
+        &bundle.defs["DiscountsObjectCreateRequest"],
+        "DiscountsObjectCreateRequest",
+        &["applied"],
+    );
+    assert_has_props(
+        &bundle.defs["DiscountsObject"],
+        "DiscountsObject",
+        &["applied"],
+    );
 }
 
 #[test]
@@ -277,25 +298,34 @@ fn ucp_corpus_multi_extension_and_container_composition() {
             "FulfillmentGetProductResponse",
         ],
     );
-    assert!(bundle.defs["CheckoutCompleteRequest"]["properties"]
-        .get("buyer")
-        .is_some());
+    assert_has_props(
+        &bundle.defs["CheckoutCompleteRequest"],
+        "CheckoutCompleteRequest",
+        &["buyer"],
+    );
 
     assert!(bundle.defs["Checkout"]["properties"]["payment"]
         .get("properties")
         .is_none());
-    let p_props = &bundle.defs["Payment"]["properties"];
-    let p_cr_props = &bundle.defs["PaymentCreateRequest"]["properties"];
-    let p_ur_props = &bundle.defs["PaymentUpdateRequest"]["properties"];
     assert_eq!(
-        p_props["instruments"]["items"]["$ref"],
+        bundle.defs["Payment"]["properties"]["instruments"]["items"]["$ref"],
         "#/$defs/SelectedPaymentInstrument"
     );
-    assert!(p_props.get("terms").is_some());
-    assert!(p_props.get("selected_term_id").is_some());
-    assert!(p_cr_props.get("terms").is_none());
-    assert!(p_cr_props.get("selected_term_id").is_none());
-    assert!(p_ur_props.get("selected_term_id").is_some());
+    assert_has_props(
+        &bundle.defs["Payment"],
+        "Payment",
+        &["terms", "selected_term_id"],
+    );
+    assert_lacks_props(
+        &bundle.defs["PaymentCreateRequest"],
+        "PaymentCreateRequest",
+        &["terms", "selected_term_id"],
+    );
+    assert_has_props(
+        &bundle.defs["PaymentUpdateRequest"],
+        "PaymentUpdateRequest",
+        &["selected_term_id"],
+    );
     assert_eq!(
         bundle.defs["PaymentCompleteRequest"]["required"],
         serde_json::json!(["instruments"])
@@ -327,9 +357,11 @@ fn ucp_corpus_multi_extension_and_container_composition() {
         bundle.defs["CatalogGetProductResponse"]["properties"]["product"]["$ref"],
         "#/$defs/FulfillmentDetailProduct"
     );
-    assert!(bundle.defs["CatalogLookupRequest"]["properties"]
-        .get("loyalty")
-        .is_none());
+    assert_lacks_props(
+        &bundle.defs["CatalogLookupRequest"],
+        "CatalogLookupRequest",
+        &["loyalty"],
+    );
 }
 
 #[test]
@@ -411,12 +443,14 @@ fn ucp_corpus_full_compilation_has_zero_dangling_refs_or_annotations() {
         bundle.defs["Checkout"]["properties"]["actions"]["$ref"],
         "#/$defs/Actions"
     );
-    assert!(bundle.defs["Actions"]["properties"]
-        .get("dev.ucp.common.payment.device_data_collection")
-        .is_some());
-    assert!(bundle.defs["Actions"]["properties"]
-        .get("dev.ucp.common.payment.three_ds_challenge")
-        .is_some());
+    assert_has_props(
+        &bundle.defs["Actions"],
+        "Actions",
+        &[
+            "dev.ucp.common.payment.device_data_collection",
+            "dev.ucp.common.payment.three_ds_challenge",
+        ],
+    );
 
     assert_eq!(
         bundle.defs["Booking"]["properties"]["policies"]["items"],
@@ -473,12 +507,11 @@ fn ucp_corpus_reclassification_and_cart_checkout_overlay() {
     )
     .unwrap();
     assert_bundle_invariants(&checkout_only.defs);
-    assert!(checkout_only.defs["Checkout"]["properties"]
-        .get("discounts")
-        .is_none());
-    assert!(checkout_only.defs["Checkout"]["properties"]
-        .get("fulfillment")
-        .is_none());
+    assert_lacks_props(
+        &checkout_only.defs["Checkout"],
+        "Checkout",
+        &["discounts", "fulfillment"],
+    );
 
     let reclassified = generate_types(
         &GenerateTypesOptions::new()
@@ -491,9 +524,7 @@ fn ucp_corpus_reclassification_and_cart_checkout_overlay() {
         reclassified.defs["Checkout"]["properties"]["fulfillment"]["$ref"],
         "#/$defs/Fulfillment"
     );
-    assert!(reclassified.defs["Checkout"]["properties"]
-        .get("discounts")
-        .is_none());
+    assert_lacks_props(&reclassified.defs["Checkout"], "Checkout", &["discounts"]);
 
     let cart_only = generate_types(
         &GenerateTypesOptions::new()
@@ -512,10 +543,10 @@ fn ucp_corpus_reclassification_and_cart_checkout_overlay() {
     )
     .unwrap();
     assert_bundle_invariants(&cart_and_checkout.defs);
-    assert!(
-        cart_and_checkout.defs["CheckoutCreateRequest"]["anyOf"][1]["properties"]
-            .get("cart_id")
-            .is_some()
+    assert_has_props(
+        &cart_and_checkout.defs["CheckoutCreateRequest"]["anyOf"][1],
+        "CheckoutCreateRequest.anyOf[1]",
+        &["cart_id"],
     );
 
     let err = generate_types(
@@ -562,12 +593,9 @@ fn cli_generate_types_stdout_pretty_and_compact() {
     );
     assert_eq!(doc.title, "UCP Schema Types");
     assert_bundle_invariants(&doc.defs);
-    assert!(doc.defs.contains_key("Checkout"));
-    assert!(doc.defs.contains_key("CheckoutCreateRequest"));
-    assert!(doc.defs["Checkout"]["properties"]
-        .get("discounts")
-        .is_some());
-    assert!(!doc.defs.contains_key("Cart"));
+    assert_has_defs(&doc.defs, &["Checkout", "CheckoutCreateRequest"]);
+    assert_has_props(&doc.defs["Checkout"], "Checkout", &["discounts"]);
+    assert_lacks_defs(&doc.defs, &["Cart"]);
 
     // 2. --pretty=false emits compact single-line JSON, and --capabilities/--extensions aliases work
     let compact_out = std::process::Command::new(bin)
@@ -637,11 +665,8 @@ fn cli_generate_types_output_file_and_repeatable_flags() {
     let file_contents = std::fs::read_to_string(&output_path).unwrap();
     let doc: ucp_schema::TypesBundleDoc = serde_json::from_str(&file_contents).unwrap();
     assert_bundle_invariants(&doc.defs);
-    assert!(doc.defs.contains_key("Checkout"));
-    assert!(doc.defs.contains_key("Cart"));
-    assert!(doc.defs["Checkout"]["properties"]
-        .get("discounts")
-        .is_some());
+    assert_has_defs(&doc.defs, &["Checkout", "Cart"]);
+    assert_has_props(&doc.defs["Checkout"], "Checkout", &["discounts"]);
 }
 
 #[test]
@@ -722,37 +747,29 @@ fn profile_mode_matches_directory_mode_closure_and_prunes_orphaned_extensions() 
 
     let profile_path = tmp.write_json(
         "profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("shopping/checkout.json") }],
-                    "dev.ucp.shopping.discount": [{
-                        "version": "2026-08-25",
-                        "schema": s("shopping/discount.json"),
-                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"]
-                    }],
-                    "dev.ucp.shopping.fulfillment": [{
-                        "version": "2026-08-25",
-                        "schema": s("shopping/fulfillment.json"),
-                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"]
-                    }],
-                    "dev.ucp.lodging.policy.cancellation": [{
-                        "version": "2026-08-25",
-                        "schema": s("lodging/policy_cancellation.json"),
-                        "extends": "dev.ucp.lodging.booking"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://merchant.example.com/ucp",
+                "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+            )
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .extends_list(
+                "dev.ucp.shopping.discount",
+                s("shopping/discount.json"),
+                &["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"],
+            )
+            .extends_list(
+                "dev.ucp.shopping.fulfillment",
+                s("shopping/fulfillment.json"),
+                &["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"],
+            )
+            .extends_str(
+                "dev.ucp.lodging.policy.cancellation",
+                s("lodging/policy_cancellation.json"),
+                "dev.ucp.lodging.booking",
+            )
+            .build(),
     );
 
     let parsed = ucp_schema::parse_profile_source(profile_path.to_str().unwrap()).unwrap();
@@ -973,43 +990,51 @@ fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
     let allbirds_profile_path = tmp.write_json(
         "allbirds_profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "mcp",
-                        "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
-                        "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("shopping/checkout.json") }],
-                    "dev.ucp.shopping.fulfillment": [{
-                        "version": "2026-08-25",
-                        "schema": s("shopping/fulfillment.json"),
-                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"]
-                    }],
-                    "dev.ucp.shopping.discount": [{
-                        "version": "2026-08-25",
-                        "schema": s("shopping/discount.json"),
-                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"]
-                    }],
-                    "dev.ucp.shopping.cart": [{ "version": "2026-08-25", "schema": s("shopping/cart.json") }],
-                    "dev.ucp.shopping.order": [{ "version": "2026-08-25", "schema": s("shopping/order.json") }],
-                    "dev.ucp.shopping.catalog.search": [{ "version": "2026-08-25", "schema": s("shopping/catalog_search.json") }],
-                    "dev.ucp.shopping.catalog.lookup": [{ "version": "2026-08-25", "schema": s("shopping/catalog_lookup.json") }],
-                    "dev.shopify.catalog": [{
-                        "version": "2026-08-25",
-                        "schema": shopify_catalog_path.to_str().unwrap(),
-                        "extends": ["dev.ucp.shopping.catalog.search", "dev.ucp.shopping.catalog.lookup"]
-                    }],
-                    "dev.ucp.common.identity_linking": [{ "version": "2026-08-25", "schema": s("common/identity_linking.json") }],
-                    "dev.ucp.shopping.permalink": [{ "version": "2026-08-25", "schema": s("shopping/permalink.json") }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .service_raw(
+                "dev.ucp.shopping",
+                serde_json::json!({
+                    "version": "2026-08-25",
+                    "transport": "mcp",
+                    "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
+                    "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
+                }),
+            )
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .extends_list(
+                "dev.ucp.shopping.fulfillment",
+                s("shopping/fulfillment.json"),
+                &["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"],
+            )
+            .extends_list(
+                "dev.ucp.shopping.discount",
+                s("shopping/discount.json"),
+                &["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"],
+            )
+            .capability("dev.ucp.shopping.cart", s("shopping/cart.json"))
+            .capability("dev.ucp.shopping.order", s("shopping/order.json"))
+            .capability(
+                "dev.ucp.shopping.catalog.search",
+                s("shopping/catalog_search.json"),
+            )
+            .capability(
+                "dev.ucp.shopping.catalog.lookup",
+                s("shopping/catalog_lookup.json"),
+            )
+            .extends_list(
+                "dev.shopify.catalog",
+                shopify_catalog_path.to_str().unwrap(),
+                &[
+                    "dev.ucp.shopping.catalog.search",
+                    "dev.ucp.shopping.catalog.lookup",
+                ],
+            )
+            .capability(
+                "dev.ucp.common.identity_linking",
+                s("common/identity_linking.json"),
+            )
+            .capability("dev.ucp.shopping.permalink", s("shopping/permalink.json"))
+            .build(),
     );
 
     let bundle = generate_types(
@@ -1069,10 +1094,11 @@ fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
         bundle.defs["CatalogSearchRequest"]["properties"]["filters"]["$ref"],
         "#/$defs/ShopifySearchFilters"
     );
-    assert!(bundle.defs["CatalogSearchRequest"]["required"]
-        .as_array()
-        .unwrap()
-        .contains(&Value::String("query".to_string())));
+    assert_required(
+        &bundle.defs["CatalogSearchRequest"],
+        "CatalogSearchRequest",
+        &["query"],
+    );
     assert_eq!(
         bundle.defs["CatalogSearchResponse"]["properties"]["products"]["items"]["$ref"],
         "#/$defs/StorefrontProduct"
@@ -1096,23 +1122,19 @@ fn cli_generate_types_profile_mode_orphaned_warning_and_flag_conflicts() {
 
     let profile_path = tmp.write_json(
         "profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
-                    "dev.ucp.shopping.discount": [{
-                        "version": "2026-01-11",
-                        "schema": s("shopping/discount.json"),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }],
-                    "dev.ucp.shopping.fulfillment": [{
-                        "version": "2026-01-11",
-                        "schema": s("shopping/fulfillment.json"),
-                        "extends": "dev.ucp.shopping.order"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::without_top_version("2026-01-11")
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .extends_str(
+                "dev.ucp.shopping.discount",
+                s("shopping/discount.json"),
+                "dev.ucp.shopping.checkout",
+            )
+            .extends_str(
+                "dev.ucp.shopping.fulfillment",
+                s("shopping/fulfillment.json"),
+                "dev.ucp.shopping.order",
+            )
+            .build(),
     );
 
     // 1. Valid --profile execution emits orphaned extension warning to stderr and valid bundle to stdout
@@ -1140,12 +1162,8 @@ fn cli_generate_types_profile_mode_orphaned_warning_and_flag_conflicts() {
         &doc.defs,
         &["Checkout", "CheckoutCreateRequest", "CheckoutUpdateRequest"],
     );
-    assert!(doc.defs["Checkout"]["properties"]
-        .get("discounts")
-        .is_some());
-    assert!(doc.defs["Checkout"]["properties"]
-        .get("fulfillment")
-        .is_none());
+    assert_has_props(&doc.defs["Checkout"], "Checkout", &["discounts"]);
+    assert_lacks_props(&doc.defs["Checkout"], "Checkout", &["fulfillment"]);
 
     // 2. --profile conflicts with --schema-dir, --capability, and --extension (exit code 2)
     for extra_args in [
@@ -1179,23 +1197,19 @@ fn profile_mode_fixture_closure_and_declared_extends_scoping() {
     // 1. Self-contained CI parity check: --profile vs --schema-dir with --capability/--extension
     let parity_profile_path = tmp.write_json(
         "parity_profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
-                    "dev.ucp.shopping.discount": [{
-                        "version": "2026-01-11",
-                        "schema": s("shopping/discount.json"),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }],
-                    "dev.ucp.shopping.fulfillment": [{
-                        "version": "2026-01-11",
-                        "schema": s("shopping/fulfillment.json"),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::without_top_version("2026-01-11")
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .extends_str(
+                "dev.ucp.shopping.discount",
+                s("shopping/discount.json"),
+                "dev.ucp.shopping.checkout",
+            )
+            .extends_str(
+                "dev.ucp.shopping.fulfillment",
+                s("shopping/fulfillment.json"),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     let profile_bundle =
@@ -1255,19 +1269,15 @@ fn profile_mode_fixture_closure_and_declared_extends_scoping() {
 
     let scoped_profile_path = tmp.write_json(
         "scoped_profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
-                    "dev.ucp.shopping.cart": [{ "version": "2026-01-11", "schema": s("shopping/cart.json") }],
-                    "dev.ucp.shopping.multi_ext": [{
-                        "version": "2026-01-11",
-                        "schema": multi_ext_path.to_str().unwrap(),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::without_top_version("2026-01-11")
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .capability("dev.ucp.shopping.cart", s("shopping/cart.json"))
+            .extends_str(
+                "dev.ucp.shopping.multi_ext",
+                multi_ext_path.to_str().unwrap(),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     let scoped_bundle =
@@ -1276,14 +1286,15 @@ fn profile_mode_fixture_closure_and_declared_extends_scoping() {
     assert_bundle_invariants(&scoped_bundle.defs);
     assert_has_defs(&scoped_bundle.defs, &["Checkout", "Cart", "CheckoutPerk"]);
     assert_lacks_defs(&scoped_bundle.defs, &["CartPerk"]);
-    assert!(scoped_bundle.defs["Checkout"]["properties"]
-        .get("checkout_perk")
-        .is_some());
-    assert!(
-        scoped_bundle.defs["Cart"]["properties"]
-            .get("cart_perk")
-            .is_none(),
-        "Cart must not receive overlays when profile extends only dev.ucp.shopping.checkout"
+    assert_has_props(
+        &scoped_bundle.defs["Checkout"],
+        "Checkout",
+        &["checkout_perk"],
+    );
+    assert_lacks_props(
+        &scoped_bundle.defs["Cart"],
+        "Cart must not receive overlays when profile extends only dev.ucp.shopping.checkout",
+        &["cart_perk"],
     );
 }
 
@@ -1360,21 +1371,17 @@ fn profile_mode_multi_origin_relocates_only_matching_authority() {
 
     let profile_path = tmp.write_json(
         "profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{
-                        "version": "2026-08-25",
-                        "schema": ucp_checkout_path.to_str().unwrap()
-                    }],
-                    "com.example.vendor.loyalty": [{
-                        "version": "2026-08-25",
-                        "schema": vendor_loyalty_path.to_str().unwrap(),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::without_top_version("2026-08-25")
+            .capability(
+                "dev.ucp.shopping.checkout",
+                ucp_checkout_path.to_str().unwrap(),
+            )
+            .extends_str(
+                "com.example.vendor.loyalty",
+                vendor_loyalty_path.to_str().unwrap(),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     let bundle =
@@ -1382,17 +1389,16 @@ fn profile_mode_multi_origin_relocates_only_matching_authority() {
             .unwrap();
     assert_bundle_invariants(&bundle.defs);
     assert_has_defs(&bundle.defs, &["Checkout", "UcpReward", "VendorReward"]);
-    assert!(bundle.defs["UcpReward"]["properties"]
-        .get("ucp_points")
-        .is_some());
-    assert!(bundle.defs["VendorReward"]["properties"]
-        .get("vendor_tier")
-        .is_some());
-    assert!(
-        bundle.defs["VendorReward"]["properties"]
-            .get("wrong_origin_decoy")
-            .is_none(),
-        "vendor URL must not relocate to ucp.dev local schema root"
+    assert_has_props(&bundle.defs["UcpReward"], "UcpReward", &["ucp_points"]);
+    assert_has_props(
+        &bundle.defs["VendorReward"],
+        "VendorReward",
+        &["vendor_tier"],
+    );
+    assert_lacks_props(
+        &bundle.defs["VendorReward"],
+        "VendorReward (vendor URL must not relocate to ucp.dev local schema root)",
+        &["wrong_origin_decoy"],
     );
 }
 
@@ -1469,21 +1475,17 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
 
     let profile_path = tmp.write_json(
         "profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{
-                        "version": "2026-01-11",
-                        "schema": ucp_checkout_path.to_str().unwrap()
-                    }],
-                    "com.acme.loyalty": [{
-                        "version": "2026-01-11",
-                        "schema": vendor_loyalty_path.to_str().unwrap(),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::without_top_version("2026-01-11")
+            .capability(
+                "dev.ucp.shopping.checkout",
+                ucp_checkout_path.to_str().unwrap(),
+            )
+            .extends_str(
+                "com.acme.loyalty",
+                vendor_loyalty_path.to_str().unwrap(),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     let bundle =
@@ -1492,13 +1494,9 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
     assert_bundle_invariants(&bundle.defs);
     assert_has_defs(&bundle.defs, &["Checkout", "Price", "AcmePrice"]);
 
-    assert!(bundle.defs["Price"]["properties"].get("amount").is_some());
-    assert!(bundle.defs["Price"]["properties"]
-        .get("points_cost")
-        .is_none());
-    assert!(bundle.defs["AcmePrice"]["properties"]
-        .get("points_cost")
-        .is_some());
+    assert_has_props(&bundle.defs["Price"], "Price", &["amount"]);
+    assert_lacks_props(&bundle.defs["Price"], "Price", &["points_cost"]);
+    assert_has_props(&bundle.defs["AcmePrice"], "AcmePrice", &["points_cost"]);
     assert_eq!(
         bundle.defs["Checkout"]["properties"]["total_price"]["$ref"],
         "#/$defs/Price"
@@ -1599,21 +1597,17 @@ fn profile_mode_disambiguates_spoofed_ucp_id_and_prefix_starting_stems() {
 
     let profile_path = tmp.write_json(
         "profile.json",
-        &serde_json::json!({
-            "ucp": {
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{
-                        "version": "2026-01-11",
-                        "schema": ucp_checkout_path.to_str().unwrap()
-                    }],
-                    "com.acme.loyalty": [{
-                        "version": "2026-01-11",
-                        "schema": vendor_loyalty_path.to_str().unwrap(),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::without_top_version("2026-01-11")
+            .capability(
+                "dev.ucp.shopping.checkout",
+                ucp_checkout_path.to_str().unwrap(),
+            )
+            .extends_str(
+                "com.acme.loyalty",
+                vendor_loyalty_path.to_str().unwrap(),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     let bundle =
@@ -1676,19 +1670,20 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
             ["items"]["$ref"],
         "#/$defs/ShippingDestinationCreateRequest"
     );
-    assert!(
-        bundle.defs["PickupFulfillmentMethodCreateRequest"]["properties"]
-            .get("destinations")
-            .is_none(),
-        "PickupFulfillmentMethodCreateRequest must omit response-only destinations"
+    assert_lacks_props(
+        &bundle.defs["PickupFulfillmentMethodCreateRequest"],
+        "PickupFulfillmentMethodCreateRequest (must omit response-only destinations)",
+        &["destinations"],
     );
     assert_eq!(
         bundle.defs["Oauth2Provider"]["properties"]["type"]["const"],
         "oauth2"
     );
-    assert!(bundle.defs["Oauth2Provider"]["properties"]
-        .get("auth_url")
-        .is_some());
+    assert_has_props(
+        &bundle.defs["Oauth2Provider"],
+        "Oauth2Provider",
+        &["auth_url"],
+    );
 
     // 2. Scalar value constraints in Total are NOT hoisted into variant classes, and propertyless request slices are omitted
     assert_lacks_defs(
@@ -1706,17 +1701,15 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
             "OrderUpdateRequest",
         ],
     );
-    assert!(
-        bundle.defs["ShippingFulfillmentMethodUpdateRequest"]["required"]
-            .as_array()
-            .unwrap()
-            .contains(&Value::String("type".to_string()))
+    assert_required(
+        &bundle.defs["ShippingFulfillmentMethodUpdateRequest"],
+        "ShippingFulfillmentMethodUpdateRequest",
+        &["type"],
     );
-    assert!(
-        bundle.defs["PickupFulfillmentMethodUpdateRequest"]["required"]
-            .as_array()
-            .unwrap()
-            .contains(&Value::String("type".to_string()))
+    assert_required(
+        &bundle.defs["PickupFulfillmentMethodUpdateRequest"],
+        "PickupFulfillmentMethodUpdateRequest",
+        &["type"],
     );
     assert_eq!(
         bundle.defs["UcpFulfillmentMethodUpdateRequestBase"]["dependentRequired"],
@@ -1738,12 +1731,11 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
         bundle.defs["Totals"]["items"]["properties"]["lines"]["items"]["title"],
         "TotalsItemLine"
     );
-    assert!(bundle.defs["Totals"]["items"]["properties"]
-        .get("amount")
-        .is_some());
-    assert!(bundle.defs["Totals"]["items"]["properties"]
-        .get("lines")
-        .is_some());
+    assert_has_props(
+        &bundle.defs["Totals"]["items"],
+        "Totals.items",
+        &["amount", "lines"],
+    );
     assert_eq!(
         bundle.defs["Adjustment"]["properties"]["line_items"]["items"]["title"],
         "AdjustmentLineItem"
@@ -1780,9 +1772,11 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
         bundle.defs["ValueConstraint"]["anyOf"][1]["title"],
         "ValueConstraintConst"
     );
-    assert!(bundle.defs["ValueConstraint"]["anyOf"][0]["properties"]
-        .get("enum")
-        .is_some());
+    assert_has_props(
+        &bundle.defs["ValueConstraint"]["anyOf"][0],
+        "ValueConstraint.anyOf[0]",
+        &["enum"],
+    );
     assert!(bundle.defs["StayCreateRequest"].get("properties").is_none());
     assert_eq!(
         bundle.defs["StayCreateRequest"]["anyOf"][0]["title"],
@@ -1850,9 +1844,11 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
         );
         assert_eq!(bundle.defs[def_name]["type"], "object");
     }
-    assert!(bundle.defs["ShippingDestination"]["properties"]
-        .get("street_address")
-        .is_some());
+    assert_has_props(
+        &bundle.defs["ShippingDestination"],
+        "ShippingDestination",
+        &["street_address"],
+    );
     assert_eq!(
         bundle.defs["UcpPlatformSchema"]["properties"]["services"]["type"],
         "object"
@@ -2166,11 +2162,10 @@ fn extended_subtypes_discovery_and_registration() {
 
     // Directional request slice synthesized for LockerDestination (which has no local ucp_request keys)
     assert!(bundle.defs.contains_key("LockerDestinationCreateRequest"));
-    assert!(
-        bundle.defs["LockerDestinationCreateRequest"]["properties"]
-            .get("id")
-            .is_none(),
-        "LockerDestinationCreateRequest must inherit parent slice where id is omitted"
+    assert_lacks_props(
+        &bundle.defs["LockerDestinationCreateRequest"],
+        "LockerDestinationCreateRequest (must inherit parent slice where id is omitted)",
+        &["id"],
     );
     assert_eq!(
         bundle.defs["LockerDestinationCreateRequest"]["properties"]["locker_code"]["type"],
@@ -2428,7 +2423,11 @@ fn request_sliced_subtypes_do_not_pollute_unsliced_parent_union() {
     // omits audit_id, and preserves dependentSchemas in allOf
     let ref_create = &bundle.defs["ReferencedSlicedPolicyCreateRequest"];
     assert_eq!(ref_create["properties"]["summary"]["type"], "string");
-    assert!(ref_create["properties"].get("audit_id").is_none());
+    assert_lacks_props(
+        ref_create,
+        "ReferencedSlicedPolicyCreateRequest",
+        &["audit_id"],
+    );
     assert!(ref_create["allOf"]
         .as_array()
         .unwrap()
@@ -2806,20 +2805,17 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
                 bundle.defs[&pay_name]["properties"]["instruments"]["items"]["$ref"],
                 format!("#/$defs/{inst_name}")
             );
+            let inst_def = &bundle.defs[&inst_name];
             assert_eq!(
-                bundle.defs[&inst_name]["properties"]["credential"]["$ref"],
-                "#/$defs/PaymentCredential",
+                inst_def["properties"]["credential"]["$ref"], "#/$defs/PaymentCredential",
                 "{inst_name} must preserve credential on requests"
             );
-            assert!(bundle.defs[&inst_name]["properties"]
-                .get("selected")
-                .is_some());
-            assert_eq!(
-                bundle.defs[&inst_name]["properties"]
-                    .get("amount")
-                    .is_some(),
-                with_split
-            );
+            assert_has_props(inst_def, &inst_name, &["selected"]);
+            if with_split {
+                assert_has_props(inst_def, &inst_name, &["amount"]);
+            } else {
+                assert_lacks_props(inst_def, &inst_name, &["amount"]);
+            }
         }
 
         assert_eq!(
@@ -2830,11 +2826,10 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             bundle.defs["Payment"]["properties"]["instruments"]["items"]["$ref"],
             "#/$defs/SelectedPaymentInstrument"
         );
-        assert!(
-            bundle.defs["SelectedPaymentInstrument"]["properties"]
-                .get("credential")
-                .is_none(),
-            "SelectedPaymentInstrument response must omit credential"
+        assert_lacks_props(
+            &bundle.defs["SelectedPaymentInstrument"],
+            "SelectedPaymentInstrument response",
+            &["credential"],
         );
         assert_eq!(
             bundle.defs["Order"]["properties"]["payment"]["$ref"],
@@ -2850,12 +2845,12 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             bundle.defs["GroupNodeCreateRequest"]["properties"]["peer"]["$ref"],
             "#/$defs/PeerNodeCreateRequest"
         );
-        assert!(bundle.defs["GroupNodeCreateRequest"]["properties"]
-            .get("secret")
-            .is_some());
-        assert!(bundle.defs["GroupNode"]["properties"]
-            .get("secret")
-            .is_none());
+        assert_has_props(
+            &bundle.defs["GroupNodeCreateRequest"],
+            "GroupNodeCreateRequest",
+            &["secret"],
+        );
+        assert_lacks_props(&bundle.defs["GroupNode"], "GroupNode", &["secret"]);
 
         // Types outside the directional cone and response-only envelopes are never sliced
         assert_lacks_defs(
@@ -2947,9 +2942,8 @@ fn transitive_directional_slicing_emits_request_slices_for_array_and_map_schemas
             bundle.defs[&format!("ThingGroups{op}")]["additionalProperties"]["items"]["$ref"],
             thing_ref
         );
-        assert!(bundle.defs[&format!("Thing{op}")]["properties"]
-            .get("secret")
-            .is_some());
+        let thing_slice = format!("Thing{op}");
+        assert_has_props(&bundle.defs[&thing_slice], &thing_slice, &["secret"]);
     }
 
     assert_eq!(
@@ -2957,7 +2951,7 @@ fn transitive_directional_slicing_emits_request_slices_for_array_and_map_schemas
         "#/$defs/ThingList"
     );
     assert_eq!(bundle.defs["ThingList"]["items"]["$ref"], "#/$defs/Thing");
-    assert!(bundle.defs["Thing"]["properties"].get("secret").is_none());
+    assert_lacks_props(&bundle.defs["Thing"], "Thing", &["secret"]);
 }
 
 #[test]
@@ -3015,9 +3009,11 @@ fn transitive_directional_slicing_keeps_complete_requests_across_capabilities() 
             bundle.defs["BasketCompleteRequest"]["properties"]["thing"]["$ref"],
             "#/$defs/ThingCompleteRequest"
         );
-        assert!(bundle.defs["ThingCompleteRequest"]["properties"]
-            .get("secret")
-            .is_some());
+        assert_has_props(
+            &bundle.defs["ThingCompleteRequest"],
+            "ThingCompleteRequest",
+            &["secret"],
+        );
     }
 
     let basket_only = generate_types(
@@ -3173,27 +3169,15 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
         "ResponseOnlyChoice",
     ] {
         let def = &bundle.defs[resp_variant];
-        assert!(
-            def["properties"].get("audit_trail").is_some(),
-            "{resp_variant} must retain response-only audit_trail"
-        );
-        assert!(
-            def["properties"].get("secret_pin").is_none(),
-            "{resp_variant} must not leak request-only secret_pin"
-        );
-        assert!(
-            def["properties"].get("final_signature").is_none(),
-            "{resp_variant} must not leak request-only final_signature"
-        );
-        let reqs = def["required"].as_array().unwrap();
-        assert!(
-            !reqs.contains(&Value::String("final_signature".to_string())),
-            "{resp_variant} must not inherit complete-only required constraint"
-        );
+        assert_has_props(def, resp_variant, &["audit_trail"]);
+        assert_lacks_props(def, resp_variant, &["secret_pin", "final_signature"]);
+        assert_not_required(def, resp_variant, &["final_signature"]);
     }
-    assert!(bundle.defs["CounterChoice"]["properties"]
-        .get("clerk_badge")
-        .is_some());
+    assert_has_props(
+        &bundle.defs["CounterChoice"],
+        "CounterChoice",
+        &["clerk_badge"],
+    );
 
     for op in ["CreateRequest", "UpdateRequest"] {
         assert_eq!(
@@ -3210,21 +3194,21 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
             ])
         );
         for stem in ["LockerChoice", "CurbsideChoice", "CounterChoice"] {
-            let variant_slice = &bundle.defs[&format!("{stem}{op}")];
-            assert!(variant_slice["properties"].get("secret_pin").is_some());
-            assert!(variant_slice["properties"].get("final_signature").is_some());
-            assert!(
-                variant_slice["properties"].get("audit_trail").is_none(),
-                "{stem}{op} must not leak response-only audit_trail"
+            let slice_name = format!("{stem}{op}");
+            let variant_slice = &bundle.defs[&slice_name];
+            assert_has_props(
+                variant_slice,
+                &slice_name,
+                &["secret_pin", "final_signature"],
             );
-            let reqs = variant_slice["required"].as_array().unwrap();
-            assert!(!reqs.contains(&Value::String("final_signature".to_string())));
+            assert_lacks_props(variant_slice, &slice_name, &["audit_trail"]);
+            assert_not_required(variant_slice, &slice_name, &["final_signature"]);
         }
-        assert!(
-            bundle.defs[&format!("CounterChoice{op}")]["properties"]
-                .get("clerk_badge")
-                .is_none(),
-            "CounterChoice{op} must omit clerk_badge on requests"
+        let counter_slice = format!("CounterChoice{op}");
+        assert_lacks_props(
+            &bundle.defs[&counter_slice],
+            &counter_slice,
+            &["clerk_badge"],
         );
     }
 
@@ -3427,14 +3411,12 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             bundle.defs[&format!("TokenInstrument{op}")]["properties"]["credential"]["$ref"],
             format!("#/$defs/TokenCredential{op}")
         );
+        let cred_slice = format!("TokenCredential{op}");
         assert_eq!(
-            bundle.defs[&format!("TokenCredential{op}")]["properties"]["token"]["type"],
+            bundle.defs[&cred_slice]["properties"]["token"]["type"],
             "string"
         );
-        assert!(bundle.defs[&format!("TokenCredential{op}")]["required"]
-            .as_array()
-            .unwrap()
-            .contains(&Value::String("token".to_string())));
+        assert_required(&bundle.defs[&cred_slice], &cred_slice, &["token"]);
 
         assert_eq!(
             bundle.defs[&format!("Payment{op}")]["properties"]["auth"]["$ref"],
@@ -3452,12 +3434,12 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             bundle.defs[&format!("AuthMethod{op}Base")]["properties"]["type"]["not"]["enum"],
             serde_json::json!(["basic", "bearer"])
         );
-        assert!(bundle.defs[&format!("BearerAuth{op}")]["properties"]
-            .get("secret_bearer")
-            .is_some());
-        assert!(bundle.defs[&format!("BearerAuth{op}")]["properties"]
-            .get("realm")
-            .is_some());
+        let bearer_slice = format!("BearerAuth{op}");
+        assert_has_props(
+            &bundle.defs[&bearer_slice],
+            &bearer_slice,
+            &["secret_bearer", "realm"],
+        );
     }
 
     assert_eq!(
@@ -3476,15 +3458,12 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
         bundle.defs["TokenInstrument"]["properties"]["credential"]["$ref"],
         "#/$defs/TokenCredential"
     );
-    assert!(
-        bundle.defs["TokenCredential"]["properties"]
-            .get("token")
-            .is_none(),
-        "TokenCredential response must omit token"
+    assert_lacks_props(
+        &bundle.defs["TokenCredential"],
+        "TokenCredential response",
+        &["token"],
     );
-    assert!(bundle.defs["BearerAuth"]["properties"]
-        .get("secret_bearer")
-        .is_none());
+    assert_lacks_props(&bundle.defs["BearerAuth"], "BearerAuth", &["secret_bearer"]);
 }
 
 #[test]
@@ -3601,16 +3580,13 @@ fn container_capabilities_seed_crud_and_complete_requests_with_directional_child
                 format!("#/$defs/FlowPayload{op}"),
                 "capability {cap} must retain {active_prefix}{op} and align FlowPayload{op}"
             );
-            let child = &scoped.defs[&format!("FlowPayload{op}")]["properties"];
-            assert!(child.get("secret").is_some());
-            assert!(child.get("audit_id").is_none());
+            let payload_slice = format!("FlowPayload{op}");
+            let child = &scoped.defs[&payload_slice];
+            assert_has_props(child, &payload_slice, &["secret"]);
+            assert_lacks_props(child, &payload_slice, &["audit_id"]);
         }
-        assert!(scoped.defs["FlowPayload"]["properties"]
-            .get("secret")
-            .is_none());
-        assert!(scoped.defs["FlowPayload"]["properties"]
-            .get("audit_id")
-            .is_some());
+        assert_lacks_props(&scoped.defs["FlowPayload"], "FlowPayload", &["secret"]);
+        assert_has_props(&scoped.defs["FlowPayload"], "FlowPayload", &["audit_id"]);
         assert_lacks_defs(
             &scoped.defs,
             &[
@@ -4351,16 +4327,23 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
         defs["Cart"]["properties"]["line_items"]["items"]["$ref"],
         "#/$defs/PurchaseOptionsLineItem"
     );
-    assert!(defs["PurchaseOptionsLineItem"]["properties"]
-        .get("custom_inputs")
-        .is_none());
+    assert_lacks_props(
+        &defs["PurchaseOptionsLineItem"],
+        "PurchaseOptionsLineItem",
+        &["custom_inputs"],
+    );
 
-    let li_resp = &defs[composed_li]["properties"];
-    assert!(li_resp.get("purchase_options").is_some());
-    assert!(li_resp.get("selected_purchase_option_id").is_some());
-    assert!(li_resp.get("custom_inputs").is_some());
-    assert!(li_resp.get("audit_tag").is_some());
-    assert!(li_resp.get("input_proof").is_none());
+    assert_has_props(
+        &defs[composed_li],
+        composed_li,
+        &[
+            "purchase_options",
+            "selected_purchase_option_id",
+            "custom_inputs",
+            "audit_tag",
+        ],
+    );
+    assert_lacks_props(&defs[composed_li], composed_li, &["input_proof"]);
 
     for (suffix, has_id, has_selected_opt) in [
         ("CreateRequest", false, true),
@@ -4373,17 +4356,16 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
             defs[&checkout_slice]["properties"]["line_items"]["items"]["$ref"],
             format!("#/$defs/{li_slice}")
         );
-        let props = &defs[&li_slice]["properties"];
+        let li_def = &defs[&li_slice];
+        let props = &li_def["properties"];
         assert_eq!(props.get("id").is_some(), has_id, "{li_slice}.id");
         assert_eq!(
             props.get("selected_purchase_option_id").is_some(),
             has_selected_opt,
             "{li_slice}.selected_purchase_option_id"
         );
-        assert!(props.get("custom_inputs").is_some());
-        assert!(props.get("input_proof").is_some());
-        assert!(props.get("purchase_options").is_none());
-        assert!(props.get("audit_tag").is_none());
+        assert_has_props(li_def, &li_slice, &["custom_inputs", "input_proof"]);
+        assert_lacks_props(li_def, &li_slice, &["purchase_options", "audit_tag"]);
     }
 
     // 3. Container capabilities compose nested Product + Variant wrappers without overwriting
@@ -4395,12 +4377,11 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
         defs["FulfillmentPurchaseOptionsProduct"]["properties"]["variants"]["items"]["$ref"],
         "#/$defs/FulfillmentPurchaseOptionsVariant"
     );
-    assert!(defs["FulfillmentPurchaseOptionsVariant"]["properties"]
-        .get("fulfillment_mode")
-        .is_some());
-    assert!(defs["FulfillmentPurchaseOptionsVariant"]["properties"]
-        .get("purchase_options")
-        .is_some());
+    assert_has_props(
+        &defs["FulfillmentPurchaseOptionsVariant"],
+        "FulfillmentPurchaseOptionsVariant",
+        &["fulfillment_mode", "purchase_options"],
+    );
 
     assert_eq!(
         defs["CatalogLookupResponse"]["properties"]["products"]["items"]["$ref"],
@@ -4410,20 +4391,10 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
         defs["FulfillmentPurchaseOptionsLookupProduct"]["properties"]["variants"]["items"]["$ref"],
         "#/$defs/FulfillmentPurchaseOptionsLookupVariant"
     );
-    assert!(
-        defs["FulfillmentPurchaseOptionsLookupVariant"]["properties"]
-            .get("inputs")
-            .is_some()
-    );
-    assert!(
-        defs["FulfillmentPurchaseOptionsLookupVariant"]["properties"]
-            .get("fulfillment_mode")
-            .is_some()
-    );
-    assert!(
-        defs["FulfillmentPurchaseOptionsLookupVariant"]["properties"]
-            .get("purchase_options")
-            .is_some()
+    assert_has_props(
+        &defs["FulfillmentPurchaseOptionsLookupVariant"],
+        "FulfillmentPurchaseOptionsLookupVariant",
+        &["inputs", "fulfillment_mode", "purchase_options"],
     );
 
     assert_eq!(
