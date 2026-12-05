@@ -1074,38 +1074,79 @@ fn is_inline_allof_branch_flattenable(branch_obj: &Map<String, Value>) -> bool {
             .is_none_or(|v| v == &Value::Bool(true))
 }
 
-fn apply_merged_object_fields(
-    obj: &mut Map<String, Value>,
-    mut merged_props: Map<String, Value>,
-    mut merged_reqs: Vec<Value>,
-    merged_dep_req: &BTreeMap<String, Vec<String>>,
-    merged_constraints: Map<String, Value>,
-) {
-    if let Some(Value::Object(own_props)) = obj.remove("properties") {
-        for (k, v) in own_props {
-            let Some(existing) = merged_props.get_mut(&k) else {
-                merged_props.insert(k, v);
-                continue;
-            };
-            merge_schema_property(existing, &v);
+#[derive(Default)]
+struct ObjectMergeAcc {
+    props: Map<String, Value>,
+    reqs: Vec<Value>,
+    dep_req: BTreeMap<String, Vec<String>>,
+    constraints: Map<String, Value>,
+}
+
+impl ObjectMergeAcc {
+    fn merge_from(&mut self, source: &Map<String, Value>) {
+        if let Some(Value::Object(props)) = source.get("properties") {
+            for (k, v) in props {
+                if let Some(existing) = self.props.get_mut(k) {
+                    merge_schema_property(existing, v);
+                } else {
+                    self.props.insert(k.clone(), v.clone());
+                }
+            }
         }
-    }
-    if let Some(Value::Array(own_reqs)) = obj.remove("required") {
-        for req in own_reqs {
-            if !merged_reqs.contains(&req) {
-                merged_reqs.push(req);
+        if let Some(Value::Array(reqs)) = source.get("required") {
+            for req in reqs {
+                if !self.reqs.contains(req) {
+                    self.reqs.push(req.clone());
+                }
+            }
+        }
+        if let Some(Value::Object(dep_obj)) = source.get("dependentRequired") {
+            for (trigger, deps_val) in dep_obj {
+                if let Some(deps_arr) = deps_val.as_array() {
+                    let entry = self.dep_req.entry(trigger.clone()).or_default();
+                    for dep in deps_arr.iter().filter_map(Value::as_str) {
+                        let dep_str = dep.to_string();
+                        if !entry.contains(&dep_str) {
+                            entry.push(dep_str);
+                        }
+                    }
+                }
+            }
+        }
+        for key in ["minProperties", "maxProperties", "propertyNames"] {
+            if let Some(val) = source.get(key) {
+                self.constraints.insert(key.to_string(), val.clone());
             }
         }
     }
-    merge_dependent_required_map(obj, merged_dep_req);
-    for (k, v) in merged_constraints {
-        obj.entry(k).or_insert(v);
-    }
-    if !merged_props.is_empty() {
-        obj.insert("properties".to_string(), Value::Object(merged_props));
-    }
-    if !merged_reqs.is_empty() {
-        obj.insert("required".to_string(), Value::Array(merged_reqs));
+
+    fn apply_to(mut self, obj: &mut Map<String, Value>) {
+        if let Some(Value::Object(own_props)) = obj.remove("properties") {
+            for (k, v) in own_props {
+                let Some(existing) = self.props.get_mut(&k) else {
+                    self.props.insert(k, v);
+                    continue;
+                };
+                merge_schema_property(existing, &v);
+            }
+        }
+        if let Some(Value::Array(own_reqs)) = obj.remove("required") {
+            for req in own_reqs {
+                if !self.reqs.contains(&req) {
+                    self.reqs.push(req);
+                }
+            }
+        }
+        merge_dependent_required_map(obj, &self.dep_req);
+        for (k, v) in self.constraints {
+            obj.entry(k).or_insert(v);
+        }
+        if !self.props.is_empty() {
+            obj.insert("properties".to_string(), Value::Object(self.props));
+        }
+        if !self.reqs.is_empty() {
+            obj.insert("required".to_string(), Value::Array(self.reqs));
+        }
     }
 }
 
@@ -1119,10 +1160,7 @@ pub(crate) fn fold_inline_allof_branches(target: &mut Value) {
         return;
     };
 
-    let mut merged_props = Map::new();
-    let mut merged_reqs: Vec<Value> = Vec::new();
-    let mut merged_dep_req: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut merged_constraints = Map::new();
+    let mut acc = ObjectMergeAcc::default();
     let mut kept_all_of: Vec<Value> = Vec::new();
     let mut any_flattened = false;
 
@@ -1134,13 +1172,7 @@ pub(crate) fn fold_inline_allof_branches(target: &mut Value) {
             kept_all_of.push(branch);
             continue;
         };
-        merge_props_and_reqs_from_object(
-            branch_obj,
-            &mut merged_props,
-            &mut merged_reqs,
-            &mut merged_dep_req,
-            &mut merged_constraints,
-        );
+        acc.merge_from(branch_obj);
         any_flattened = true;
     }
 
@@ -1148,13 +1180,7 @@ pub(crate) fn fold_inline_allof_branches(target: &mut Value) {
         return;
     }
 
-    apply_merged_object_fields(
-        obj,
-        merged_props,
-        merged_reqs,
-        &merged_dep_req,
-        merged_constraints,
-    );
+    acc.apply_to(obj);
     if kept_all_of.is_empty() {
         obj.remove("allOf");
     } else {
@@ -1173,10 +1199,7 @@ fn flatten_single_object_allof(
         return false;
     };
 
-    let mut merged_props = Map::new();
-    let mut merged_reqs: Vec<Value> = Vec::new();
-    let mut merged_dep_req: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut merged_constraints = Map::new();
+    let mut acc = ObjectMergeAcc::default();
     let mut kept_all_of: Vec<Value> = Vec::new();
     let mut any_flattened = false;
 
@@ -1191,13 +1214,7 @@ fn flatten_single_object_allof(
                 .and_then(Value::as_object)
                 .filter(|b| is_flattenable_base_object(b))
             {
-                merge_props_and_reqs_from_object(
-                    base_obj,
-                    &mut merged_props,
-                    &mut merged_reqs,
-                    &mut merged_dep_req,
-                    &mut merged_constraints,
-                );
+                acc.merge_from(base_obj);
                 let mut base_cond = Map::new();
                 for cond_key in ["if", "then", "else"] {
                     if let Some(cond_val) = base_obj.get(cond_key) {
@@ -1232,13 +1249,7 @@ fn flatten_single_object_allof(
             .as_object()
             .filter(|b| is_inline_allof_branch_flattenable(b))
         {
-            merge_props_and_reqs_from_object(
-                branch_obj,
-                &mut merged_props,
-                &mut merged_reqs,
-                &mut merged_dep_req,
-                &mut merged_constraints,
-            );
+            acc.merge_from(branch_obj);
             any_flattened = true;
             continue;
         }
@@ -1267,13 +1278,7 @@ fn flatten_single_object_allof(
         obj.entry("additionalProperties".to_string())
             .or_insert(Value::Bool(true));
     }
-    apply_merged_object_fields(
-        obj,
-        merged_props,
-        merged_reqs,
-        &merged_dep_req,
-        merged_constraints,
-    );
+    acc.apply_to(obj);
     if kept_all_of.is_empty() {
         obj.remove("allOf");
     } else {
@@ -1325,49 +1330,6 @@ fn is_flattenable_base_object(base_obj: &Map<String, Value>) -> bool {
                 .and_then(Value::as_object)
                 .is_some_and(|t| t.contains_key("$ref"))
     })
-}
-
-fn merge_props_and_reqs_from_object(
-    source: &Map<String, Value>,
-    merged_props: &mut Map<String, Value>,
-    merged_reqs: &mut Vec<Value>,
-    merged_dep_req: &mut BTreeMap<String, Vec<String>>,
-    merged_constraints: &mut Map<String, Value>,
-) {
-    if let Some(Value::Object(props)) = source.get("properties") {
-        for (k, v) in props {
-            if let Some(existing) = merged_props.get_mut(k) {
-                merge_schema_property(existing, v);
-            } else {
-                merged_props.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    if let Some(Value::Array(reqs)) = source.get("required") {
-        for req in reqs {
-            if !merged_reqs.contains(req) {
-                merged_reqs.push(req.clone());
-            }
-        }
-    }
-    if let Some(Value::Object(dep_obj)) = source.get("dependentRequired") {
-        for (trigger, deps_val) in dep_obj {
-            if let Some(deps_arr) = deps_val.as_array() {
-                let entry = merged_dep_req.entry(trigger.clone()).or_default();
-                for dep in deps_arr.iter().filter_map(Value::as_str) {
-                    let dep_str = dep.to_string();
-                    if !entry.contains(&dep_str) {
-                        entry.push(dep_str);
-                    }
-                }
-            }
-        }
-    }
-    for key in ["minProperties", "maxProperties", "propertyNames"] {
-        if let Some(val) = source.get(key) {
-            merged_constraints.insert(key.to_string(), val.clone());
-        }
-    }
 }
 
 pub(crate) fn merge_schema_property(base_prop: &mut Value, override_prop: &Value) {
@@ -1731,23 +1693,21 @@ mod tests {
 
     #[test]
     fn to_pascal_case_converts_snake_kebab_and_reverse_domain() {
-        assert_eq!(to_pascal_case("checkout"), "Checkout");
-        assert_eq!(to_pascal_case("line_item"), "LineItem");
-        assert_eq!(to_pascal_case("order-line-item"), "OrderLineItem");
-        assert_eq!(to_pascal_case("dev.ucp.shopping.checkout"), "Checkout");
-        assert_eq!(
-            to_pascal_case("dev.ucp.shopping.buyer_consent"),
-            "BuyerConsent"
-        );
-        assert_eq!(
-            to_pascal_case("checkout.complete_request"),
-            "CheckoutCompleteRequest"
-        );
-        assert_eq!(to_pascal_case("PlatformSchema"), "PlatformSchema");
-        assert_eq!(to_pascal_case("a_b"), "AB");
-        assert_eq!(to_pascal_case("AB"), "AB");
-        assert_eq!(to_pascal_case("v1_v2"), "V1V2");
-        assert_eq!(to_pascal_case("V1V2"), "V1V2");
+        for (input, expected) in [
+            ("checkout", "Checkout"),
+            ("line_item", "LineItem"),
+            ("order-line-item", "OrderLineItem"),
+            ("dev.ucp.shopping.checkout", "Checkout"),
+            ("dev.ucp.shopping.buyer_consent", "BuyerConsent"),
+            ("checkout.complete_request", "CheckoutCompleteRequest"),
+            ("PlatformSchema", "PlatformSchema"),
+            ("a_b", "AB"),
+            ("AB", "AB"),
+            ("v1_v2", "V1V2"),
+            ("V1V2", "V1V2"),
+        ] {
+            assert_eq!(to_pascal_case(input), expected, "input={input}");
+        }
     }
 
     #[test]
@@ -1797,135 +1757,97 @@ mod tests {
 
     #[test]
     fn qualify_def_name_qualifies_generic_and_preserves_specific_names() {
-        assert_eq!(
-            qualify_def_name("Capability", "platform_schema"),
-            "CapabilityPlatformSchema"
-        );
-        assert_eq!(
-            qualify_def_name("OrderLineItem", "quantity"),
-            "OrderLineItemQuantity"
-        );
-        assert_eq!(
-            qualify_def_name("Pagination", "request"),
-            "PaginationRequest"
-        );
-        assert_eq!(
-            qualify_def_name("Permalink", "endpoint"),
-            "PermalinkEndpoint"
-        );
-        assert_eq!(qualify_def_name("Permalink", "config"), "PermalinkConfig");
-        assert_eq!(
-            qualify_def_name("CatalogFeed", "record"),
-            "CatalogFeedRecord"
-        );
-        assert_eq!(qualify_def_name("Feed", "file"), "FeedFile");
-        assert_eq!(qualify_def_name("Feed", "manifest"), "FeedManifest");
-        assert_eq!(
-            qualify_def_name("CatalogFeed", "manifest"),
-            "CatalogFeedManifest"
-        );
-        assert_eq!(
-            qualify_def_name("CatalogLookup", "lookup_variant"),
-            "LookupVariant"
-        );
-        assert_eq!(
-            qualify_def_name("Profile", "jwk_public_key"),
-            "JwkPublicKey"
-        );
-        assert_eq!(
-            qualify_def_name("CatalogSearch", "search_request"),
-            "CatalogSearchRequest"
-        );
-        assert_eq!(
-            qualify_def_name("OrderManage", "cancel_request"),
-            "OrderCancelRequest"
-        );
+        for (parent, def_name, expected) in [
+            ("Capability", "platform_schema", "CapabilityPlatformSchema"),
+            ("OrderLineItem", "quantity", "OrderLineItemQuantity"),
+            ("Pagination", "request", "PaginationRequest"),
+            ("Permalink", "endpoint", "PermalinkEndpoint"),
+            ("Permalink", "config", "PermalinkConfig"),
+            ("CatalogFeed", "record", "CatalogFeedRecord"),
+            ("Feed", "file", "FeedFile"),
+            ("Feed", "manifest", "FeedManifest"),
+            ("CatalogFeed", "manifest", "CatalogFeedManifest"),
+            ("CatalogLookup", "lookup_variant", "LookupVariant"),
+            ("Profile", "jwk_public_key", "JwkPublicKey"),
+            ("CatalogSearch", "search_request", "CatalogSearchRequest"),
+            ("OrderManage", "cancel_request", "OrderCancelRequest"),
+        ] {
+            assert_eq!(
+                qualify_def_name(parent, def_name),
+                expected,
+                "({parent}, {def_name})"
+            );
+        }
     }
 
     #[test]
     fn qualify_container_op_name_handles_shared_and_distinct_prefixes() {
-        assert_eq!(
-            qualify_container_op_name("CatalogSearch", "search_request"),
-            "CatalogSearchRequest"
-        );
-        assert_eq!(
-            qualify_container_op_name("CatalogSearch", "search_response"),
-            "CatalogSearchResponse"
-        );
-        assert_eq!(
-            qualify_container_op_name("CatalogLookup", "lookup_request"),
-            "CatalogLookupRequest"
-        );
-        assert_eq!(
-            qualify_container_op_name("CatalogLookup", "get_product_request"),
-            "CatalogGetProductRequest"
-        );
-        assert_eq!(
-            qualify_container_op_name("CatalogLookup", "get_product_response"),
-            "CatalogGetProductResponse"
-        );
-        assert_eq!(
-            qualify_container_op_name("LocationSearch", "location_search_request"),
-            "LocationSearchRequest"
-        );
-        assert_eq!(
-            qualify_container_op_name("LocationSearch", "search_request"),
-            "LocationSearchRequest"
-        );
+        for (parent, op_name, expected) in [
+            ("CatalogSearch", "search_request", "CatalogSearchRequest"),
+            ("CatalogSearch", "search_response", "CatalogSearchResponse"),
+            ("CatalogLookup", "lookup_request", "CatalogLookupRequest"),
+            (
+                "CatalogLookup",
+                "get_product_request",
+                "CatalogGetProductRequest",
+            ),
+            (
+                "CatalogLookup",
+                "get_product_response",
+                "CatalogGetProductResponse",
+            ),
+            (
+                "LocationSearch",
+                "location_search_request",
+                "LocationSearchRequest",
+            ),
+            ("LocationSearch", "search_request", "LocationSearchRequest"),
+        ] {
+            assert_eq!(
+                qualify_container_op_name(parent, op_name),
+                expected,
+                "({parent}, {op_name})"
+            );
+        }
     }
 
     #[test]
     fn ref_to_def_name_resolves_self_internal_and_external_refs() {
-        assert_eq!(
-            ref_to_def_name("#", Some("PaymentInstrument")),
-            "PaymentInstrument"
-        );
-        assert_eq!(
-            ref_to_def_name("#/", Some("PaymentInstrument")),
-            "PaymentInstrument"
-        );
-        assert_eq!(ref_to_def_name("#/", None), "Self");
-        assert_eq!(
-            ref_to_def_name("#/$defs/base", Some("Profile")),
-            "ProfileBase"
-        );
-        assert_eq!(
-            ref_to_def_name("#/$defs/Quantity", Some("Checkout")),
-            "Quantity"
-        );
-        assert_eq!(
-            ref_to_def_name("#/$defs/jwk_public_key", Some("Profile")),
-            "JwkPublicKey"
-        );
-        assert_eq!(
-            ref_to_def_name("../capability.json#/$defs/platform_schema", Some("Order")),
-            "CapabilityPlatformSchema"
-        );
-        assert_eq!(
-            ref_to_def_name(
+        for (ref_str, current_def, expected) in [
+            ("#", Some("PaymentInstrument"), "PaymentInstrument"),
+            ("#/", Some("PaymentInstrument"), "PaymentInstrument"),
+            ("#/", None, "Self"),
+            ("#/$defs/base", Some("Profile"), "ProfileBase"),
+            ("#/$defs/Quantity", Some("Checkout"), "Quantity"),
+            ("#/$defs/jwk_public_key", Some("Profile"), "JwkPublicKey"),
+            (
+                "../capability.json#/$defs/platform_schema",
+                Some("Order"),
+                "CapabilityPlatformSchema",
+            ),
+            (
                 "../common/types/pagination.json#/$defs/request",
-                Some("CatalogSearch")
+                Some("CatalogSearch"),
+                "PaginationRequest",
             ),
-            "PaginationRequest"
-        );
-        assert_eq!(
-            ref_to_def_name(
+            (
                 "catalog_lookup.json#/$defs/get_product_response",
-                Some("Fulfillment")
+                Some("Fulfillment"),
+                "CatalogGetProductResponse",
             ),
-            "CatalogGetProductResponse"
-        );
-        assert_eq!(
-            ref_to_def_name("types/line_item.json", Some("Checkout")),
-            "LineItem"
-        );
-        assert_eq!(
-            ref_to_def_name(
+            ("types/line_item.json", Some("Checkout"), "LineItem"),
+            (
                 "https://ucp.dev/draft/schemas/common/types/error_response.json",
-                None
+                None,
+                "ErrorResponse",
             ),
-            "ErrorResponse"
-        );
+        ] {
+            assert_eq!(
+                ref_to_def_name(ref_str, current_def),
+                expected,
+                "({ref_str}, {current_def:?})"
+            );
+        }
     }
 
     #[test]

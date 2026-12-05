@@ -1122,32 +1122,72 @@ pub(super) fn find_extended_union_parent(
 mod tests {
     use super::*;
 
+    fn schema_map<const N: usize>(entries: [(&str, Value); N]) -> BTreeMap<String, Value> {
+        entries
+            .into_iter()
+            .map(|(name, schema)| (name.to_string(), schema))
+            .collect()
+    }
+
+    fn def_ref(name: &str) -> Value {
+        json!({ "$ref": format!("#/$defs/{name}") })
+    }
+
+    fn union_anyof(title: Option<&str>, variants: &[&str]) -> Value {
+        let mut obj = Map::new();
+        if let Some(title) = title {
+            obj.insert("title".to_string(), json!(title));
+        }
+        obj.insert(
+            "anyOf".to_string(),
+            Value::Array(variants.iter().map(|v| def_ref(v)).collect()),
+        );
+        Value::Object(obj)
+    }
+
+    fn if_const_ref(disc: &str, tag: &str, target: &str) -> Value {
+        json!({
+            "if": { "properties": { disc: { "const": tag } } },
+            "then": def_ref(target)
+        })
+    }
+
+    fn tagged_subtype(title: Option<&str>, parent: &str, disc: &str, tag: &str) -> Value {
+        let mut obj = Map::new();
+        if let Some(title) = title {
+            obj.insert("title".to_string(), json!(title));
+        }
+        obj.insert("allOf".to_string(), json!([def_ref(parent)]));
+        obj.insert("type".to_string(), json!("object"));
+        obj.insert(
+            "properties".to_string(),
+            json!({ disc: { "type": "string", "const": tag } }),
+        );
+        Value::Object(obj)
+    }
+
     #[test]
     fn derive_variant_name_handles_compound_and_single_word_parents() {
-        assert_eq!(
-            derive_variant_name("FulfillmentMethod", "shipping"),
-            "ShippingMethod"
-        );
-        assert_eq!(
-            derive_variant_name("FulfillmentMethod", "pickup"),
-            "PickupMethod"
-        );
-        assert_eq!(derive_variant_name("Provider", "oauth2"), "Oauth2Provider");
-        assert_eq!(
-            derive_variant_name("FulfillmentMethod", "shipping_method"),
-            "ShippingMethod"
-        );
-        assert_eq!(
-            derive_variant_name("Provider", "oauth2_provider"),
-            "Oauth2Provider"
-        );
+        for (parent, tag, expected) in [
+            ("FulfillmentMethod", "shipping", "ShippingMethod"),
+            ("FulfillmentMethod", "pickup", "PickupMethod"),
+            ("Provider", "oauth2", "Oauth2Provider"),
+            ("FulfillmentMethod", "shipping_method", "ShippingMethod"),
+            ("Provider", "oauth2_provider", "Oauth2Provider"),
+        ] {
+            assert_eq!(
+                derive_variant_name(parent, tag),
+                expected,
+                "({parent}, {tag})"
+            );
+        }
     }
 
     #[test]
     fn hoist_inline_conditional_variants_reifies_shape_variants_and_skips_scalar_constraints() {
-        let mut root_raw = BTreeMap::from([
+        let mut root_raw = schema_map([
             (
-                "FulfillmentMethod".to_string(),
+                "FulfillmentMethod",
                 json!({
                     "type": "object",
                     "required": ["id", "type"],
@@ -1187,7 +1227,7 @@ mod tests {
                 }),
             ),
             (
-                "Total".to_string(),
+                "Total",
                 json!({
                     "type": "object",
                     "required": ["type", "amount"],
@@ -1205,8 +1245,8 @@ mod tests {
             ),
         ]);
 
-        let mut defs = BTreeMap::from([(
-            "Provider".to_string(),
+        let mut defs = schema_map([(
+            "Provider",
             json!({
                 "title": "Provider",
                 "type": "object",
@@ -1279,9 +1319,9 @@ mod tests {
 
     #[test]
     fn lower_conditional_unions_enforces_open_and_closed_union_invariants() {
-        let mut defs = BTreeMap::from([
+        let mut defs = schema_map([
             (
-                "FulfillmentDestination".to_string(),
+                "FulfillmentDestination",
                 json!({
                     "title": "FulfillmentDestination",
                     "description": "A destination for fulfillment.",
@@ -1292,20 +1332,14 @@ mod tests {
                         "id": { "type": "string" }
                     },
                     "allOf": [
-                        {
-                            "if": { "properties": { "type": { "const": "shipping_address" } } },
-                            "then": { "$ref": "#/$defs/ShippingDestination" }
-                        },
-                        {
-                            "if": { "properties": { "type": { "const": "business_location" } } },
-                            "then": { "$ref": "#/$defs/LocationDestination" }
-                        }
+                        if_const_ref("type", "shipping_address", "ShippingDestination"),
+                        if_const_ref("type", "business_location", "LocationDestination"),
                     ],
                     "additionalProperties": true
                 }),
             ),
             (
-                "ShippingDestination".to_string(),
+                "ShippingDestination",
                 json!({
                     "title": "ShippingDestination",
                     "type": "object",
@@ -1323,7 +1357,7 @@ mod tests {
                 }),
             ),
             (
-                "LocationDestination".to_string(),
+                "LocationDestination",
                 json!({
                     "title": "LocationDestination",
                     "type": "object",
@@ -1341,7 +1375,7 @@ mod tests {
                 }),
             ),
             (
-                "ClosedUnion".to_string(),
+                "ClosedUnion",
                 json!({
                     "title": "ClosedUnion",
                     "type": "object",
@@ -1350,19 +1384,13 @@ mod tests {
                         "kind": { "type": "string", "enum": ["a", "b"] }
                     },
                     "allOf": [
-                        {
-                            "if": { "properties": { "kind": { "const": "a" } } },
-                            "then": { "$ref": "#/$defs/VariantA" }
-                        },
-                        {
-                            "if": { "properties": { "kind": { "const": "b" } } },
-                            "then": { "$ref": "#/$defs/VariantB" }
-                        }
+                        if_const_ref("kind", "a", "VariantA"),
+                        if_const_ref("kind", "b", "VariantB"),
                     ]
                 }),
             ),
             (
-                "VariantA".to_string(),
+                "VariantA",
                 json!({
                     "title": "VariantA",
                     "type": "object",
@@ -1372,7 +1400,7 @@ mod tests {
                 }),
             ),
             (
-                "VariantB".to_string(),
+                "VariantB",
                 json!({
                     "title": "VariantB",
                     "allOf": [{ "$ref": "#/$defs/ClosedUnion" }],
@@ -1436,9 +1464,9 @@ mod tests {
             "if": { "properties": { "amount": { "type": "number" } } },
             "then": { "properties": { "amount": { "minimum": 0 } } }
         });
-        let mut defs = BTreeMap::from([
+        let mut defs = schema_map([
             (
-                "PartialEnumUnion".to_string(),
+                "PartialEnumUnion",
                 json!({
                     "title": "PartialEnumUnion",
                     "type": "object",
@@ -1455,16 +1483,13 @@ mod tests {
                         "amount": { "type": "number" }
                     },
                     "allOf": [
-                        {
-                            "if": { "properties": { "kind": { "const": "alpha" } } },
-                            "then": { "$ref": "#/$defs/AlphaVariant" }
-                        },
+                        if_const_ref("kind", "alpha", "AlphaVariant"),
                         scalar_constraint.clone()
                     ]
                 }),
             ),
             (
-                "AlphaVariant".to_string(),
+                "AlphaVariant",
                 json!({
                     "title": "AlphaVariant",
                     "type": "object",
@@ -1517,20 +1542,20 @@ mod tests {
 
     #[test]
     fn register_extended_subtypes_discovers_and_registers_decentralized_variants() {
-        let mut defs = BTreeMap::from([
+        let mut defs = schema_map([
             (
-                "FulfillmentDestination".to_string(),
-                json!({
-                    "title": "FulfillmentDestination",
-                    "anyOf": [
-                        { "$ref": "#/$defs/LocationDestination" },
-                        { "$ref": "#/$defs/ShippingDestination" },
-                        { "$ref": "#/$defs/FulfillmentDestinationBase" }
-                    ]
-                }),
+                "FulfillmentDestination",
+                union_anyof(
+                    Some("FulfillmentDestination"),
+                    &[
+                        "LocationDestination",
+                        "ShippingDestination",
+                        "FulfillmentDestinationBase",
+                    ],
+                ),
             ),
             (
-                "FulfillmentDestinationBase".to_string(),
+                "FulfillmentDestinationBase",
                 json!({
                     "title": "FulfillmentDestinationBase",
                     "type": "object",
@@ -1547,18 +1572,18 @@ mod tests {
                 }),
             ),
             (
-                "FulfillmentDestinationCreateRequest".to_string(),
-                json!({
-                    "title": "FulfillmentDestinationCreateRequest",
-                    "anyOf": [
-                        { "$ref": "#/$defs/LocationDestinationCreateRequest" },
-                        { "$ref": "#/$defs/ShippingDestinationCreateRequest" },
-                        { "$ref": "#/$defs/FulfillmentDestinationCreateRequestBase" }
-                    ]
-                }),
+                "FulfillmentDestinationCreateRequest",
+                union_anyof(
+                    Some("FulfillmentDestinationCreateRequest"),
+                    &[
+                        "LocationDestinationCreateRequest",
+                        "ShippingDestinationCreateRequest",
+                        "FulfillmentDestinationCreateRequestBase",
+                    ],
+                ),
             ),
             (
-                "FulfillmentDestinationCreateRequestBase".to_string(),
+                "FulfillmentDestinationCreateRequestBase",
                 json!({
                     "title": "FulfillmentDestinationCreateRequestBase",
                     "type": "object",
@@ -1573,7 +1598,7 @@ mod tests {
                 }),
             ),
             (
-                "ShippingDestination".to_string(),
+                "ShippingDestination",
                 json!({
                     "title": "ShippingDestination",
                     "type": "object",
@@ -1586,7 +1611,7 @@ mod tests {
                 }),
             ),
             (
-                "ShippingDestinationCreateRequest".to_string(),
+                "ShippingDestinationCreateRequest",
                 json!({
                     "title": "ShippingDestinationCreateRequest",
                     "type": "object",
@@ -1598,7 +1623,7 @@ mod tests {
                 }),
             ),
             (
-                "LocationDestination".to_string(),
+                "LocationDestination",
                 json!({
                     "title": "LocationDestination",
                     "type": "object",
@@ -1612,7 +1637,7 @@ mod tests {
                 }),
             ),
             (
-                "LocationDestinationCreateRequest".to_string(),
+                "LocationDestinationCreateRequest",
                 json!({
                     "title": "LocationDestinationCreateRequest",
                     "type": "object",
@@ -1625,7 +1650,7 @@ mod tests {
                 }),
             ),
             (
-                "LockerDestination".to_string(),
+                "LockerDestination",
                 json!({
                     "title": "LockerDestination",
                     "description": "Locker pickup destination.",
@@ -1655,17 +1680,11 @@ mod tests {
                 }),
             ),
             (
-                "ClosedUnion".to_string(),
-                json!({
-                    "title": "ClosedUnion",
-                    "anyOf": [
-                        { "$ref": "#/$defs/ClosedA" },
-                        { "$ref": "#/$defs/ClosedB" }
-                    ]
-                }),
+                "ClosedUnion",
+                union_anyof(Some("ClosedUnion"), &["ClosedA", "ClosedB"]),
             ),
             (
-                "ClosedA".to_string(),
+                "ClosedA",
                 json!({
                     "title": "ClosedA",
                     "type": "object",
@@ -1676,7 +1695,7 @@ mod tests {
                 }),
             ),
             (
-                "ClosedB".to_string(),
+                "ClosedB",
                 json!({
                     "title": "ClosedB",
                     "type": "object",
@@ -1686,28 +1705,18 @@ mod tests {
                 }),
             ),
             (
-                "ClosedC".to_string(),
-                json!({
-                    "title": "ClosedC",
-                    "allOf": [{ "$ref": "#/$defs/ClosedUnion" }],
-                    "type": "object",
-                    "properties": {
-                        "kind": { "type": "string", "const": "c" }
-                    }
-                }),
+                "ClosedC",
+                tagged_subtype(Some("ClosedC"), "ClosedUnion", "kind", "c"),
             ),
             (
-                "PartialEnumUnion".to_string(),
-                json!({
-                    "title": "PartialEnumUnion",
-                    "anyOf": [
-                        { "$ref": "#/$defs/PartialA" },
-                        { "$ref": "#/$defs/PartialEnumUnionBase" }
-                    ]
-                }),
+                "PartialEnumUnion",
+                union_anyof(
+                    Some("PartialEnumUnion"),
+                    &["PartialA", "PartialEnumUnionBase"],
+                ),
             ),
             (
-                "PartialEnumUnionBase".to_string(),
+                "PartialEnumUnionBase",
                 json!({
                     "title": "PartialEnumUnionBase",
                     "type": "object",
@@ -1720,7 +1729,7 @@ mod tests {
                 }),
             ),
             (
-                "PartialA".to_string(),
+                "PartialA",
                 json!({
                     "title": "PartialA",
                     "type": "object",
@@ -1730,18 +1739,11 @@ mod tests {
                 }),
             ),
             (
-                "PartialB".to_string(),
-                json!({
-                    "title": "PartialB",
-                    "allOf": [{ "$ref": "#/$defs/PartialEnumUnion" }],
-                    "type": "object",
-                    "properties": {
-                        "kind": { "type": "string", "const": "b" }
-                    }
-                }),
+                "PartialB",
+                tagged_subtype(Some("PartialB"), "PartialEnumUnion", "kind", "b"),
             ),
             (
-                "PaymentInstrument".to_string(),
+                "PaymentInstrument",
                 json!({
                     "title": "PaymentInstrument",
                     "type": "object",
@@ -1753,15 +1755,13 @@ mod tests {
                 }),
             ),
             (
-                "CardPaymentInstrument".to_string(),
-                json!({
-                    "title": "CardPaymentInstrument",
-                    "allOf": [{ "$ref": "#/$defs/PaymentInstrument" }],
-                    "type": "object",
-                    "properties": {
-                        "type": { "type": "string", "const": "card" }
-                    }
-                }),
+                "CardPaymentInstrument",
+                tagged_subtype(
+                    Some("CardPaymentInstrument"),
+                    "PaymentInstrument",
+                    "type",
+                    "card",
+                ),
             ),
         ]);
 
@@ -1879,18 +1879,13 @@ mod tests {
 
     #[test]
     fn collect_lowered_union_discriminators_prioritizes_not_enum_over_alphabetical_enums() {
-        let defs = BTreeMap::from([
+        let defs = schema_map([
             (
-                "PaymentMethod".to_string(),
-                json!({
-                    "anyOf": [
-                        { "$ref": "#/$defs/CardPayment" },
-                        { "$ref": "#/$defs/PaymentMethodBase" }
-                    ]
-                }),
+                "PaymentMethod",
+                union_anyof(None, &["CardPayment", "PaymentMethodBase"]),
             ),
             (
-                "PaymentMethodBase".to_string(),
+                "PaymentMethodBase",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1904,7 +1899,7 @@ mod tests {
                 }),
             ),
             (
-                "CardPayment".to_string(),
+                "CardPayment",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1926,57 +1921,36 @@ mod tests {
 
     #[test]
     fn synthesize_directional_subtype_slices_respects_sliced_base_names() {
-        let mut defs = BTreeMap::from([
+        let open_base = || {
+            json!({
+                "type": "object",
+                "properties": { "type": { "type": "string", "not": { "enum": ["a"] } } }
+            })
+        };
+        let mut defs = schema_map([
             (
-                "ParentUnion".to_string(),
-                json!({
-                    "anyOf": [
-                        { "$ref": "#/$defs/VariantA" },
-                        { "$ref": "#/$defs/ParentUnionBase" }
-                    ]
-                }),
+                "ParentUnion",
+                union_anyof(None, &["VariantA", "ParentUnionBase"]),
             ),
             (
-                "ParentUnionCreateRequest".to_string(),
-                json!({
-                    "anyOf": [
-                        { "$ref": "#/$defs/VariantACreateRequest" },
-                        { "$ref": "#/$defs/ParentUnionCreateRequestBase" }
-                    ]
-                }),
+                "ParentUnionCreateRequest",
+                union_anyof(
+                    None,
+                    &["VariantACreateRequest", "ParentUnionCreateRequestBase"],
+                ),
             ),
             (
-                "ParentUnionCompleteRequest".to_string(),
-                json!({
-                    "anyOf": [
-                        { "$ref": "#/$defs/VariantACompleteRequest" },
-                        { "$ref": "#/$defs/ParentUnionCompleteRequestBase" }
-                    ]
-                }),
+                "ParentUnionCompleteRequest",
+                union_anyof(
+                    None,
+                    &["VariantACompleteRequest", "ParentUnionCompleteRequestBase"],
+                ),
             ),
+            ("ParentUnionBase", open_base()),
+            ("ParentUnionCreateRequestBase", open_base()),
+            ("ParentUnionCompleteRequestBase", open_base()),
             (
-                "ParentUnionBase".to_string(),
-                json!({
-                    "type": "object",
-                    "properties": { "type": { "type": "string", "not": { "enum": ["a"] } } }
-                }),
-            ),
-            (
-                "ParentUnionCreateRequestBase".to_string(),
-                json!({
-                    "type": "object",
-                    "properties": { "type": { "type": "string", "not": { "enum": ["a"] } } }
-                }),
-            ),
-            (
-                "ParentUnionCompleteRequestBase".to_string(),
-                json!({
-                    "type": "object",
-                    "properties": { "type": { "type": "string", "not": { "enum": ["a"] } } }
-                }),
-            ),
-            (
-                "AnnotatedSubtype".to_string(),
+                "AnnotatedSubtype",
                 json!({
                     "allOf": [{ "$ref": "#/$defs/ParentUnion" }],
                     "type": "object",
@@ -1987,14 +1961,8 @@ mod tests {
                 }),
             ),
             (
-                "AnnotatedSubtypeCreateRequest".to_string(),
-                json!({
-                    "allOf": [{ "$ref": "#/$defs/ParentUnionCreateRequest" }],
-                    "type": "object",
-                    "properties": {
-                        "type": { "type": "string", "const": "annotated" }
-                    }
-                }),
+                "AnnotatedSubtypeCreateRequest",
+                tagged_subtype(None, "ParentUnionCreateRequest", "type", "annotated"),
             ),
         ]);
 
@@ -2011,18 +1979,13 @@ mod tests {
     #[test]
     fn register_extended_subtypes_skips_mismatched_directional_slices_and_preserves_applicator_allof(
     ) {
-        let mut defs = BTreeMap::from([
+        let mut defs = schema_map([
             (
-                "Policy".to_string(),
-                json!({
-                    "anyOf": [
-                        { "$ref": "#/$defs/CancellationPolicy" },
-                        { "$ref": "#/$defs/PolicyBase" }
-                    ]
-                }),
+                "Policy",
+                union_anyof(None, &["CancellationPolicy", "PolicyBase"]),
             ),
             (
-                "PolicyBase".to_string(),
+                "PolicyBase",
                 json!({
                     "type": "object",
                     "required": ["type"],
@@ -2034,7 +1997,7 @@ mod tests {
                 }),
             ),
             (
-                "CancellationPolicy".to_string(),
+                "CancellationPolicy",
                 json!({
                     "type": "object",
                     "required": ["type"],
@@ -2046,7 +2009,7 @@ mod tests {
                 }),
             ),
             (
-                "CustomPolicy".to_string(),
+                "CustomPolicy",
                 json!({
                     "allOf": [
                         { "$ref": "#/$defs/Policy" },
@@ -2069,7 +2032,7 @@ mod tests {
                 }),
             ),
             (
-                "CustomPolicyCreateRequest".to_string(),
+                "CustomPolicyCreateRequest",
                 json!({
                     "allOf": [
                         { "$ref": "#/$defs/Policy" },
