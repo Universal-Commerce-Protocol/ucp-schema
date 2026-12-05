@@ -3,7 +3,11 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use common::{fixture_compose_dir, require_ucp_source_dir, visit_schema_objects, TempSchemaDir};
+use common::openapi::{op_req_schema, op_resp_schema, req_schema, resp_schema, UcpProfile};
+use common::{
+    assert_has_props, assert_lacks_props, fixture_compose_dir, require_ucp_source_dir,
+    visit_schema_objects, TempSchemaDir,
+};
 use serde_json::{json, Value};
 use ucp_schema::{
     generate_openapi, generate_types, CodegenError, GenerateOpenApiOptions, GenerateTypesOptions,
@@ -338,30 +342,19 @@ fn generate_openapi_fixture_closure_and_template_merge() {
     let tmp = TempSchemaDir::new();
     let profile_path = tmp.write_json(
         "profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-01-11",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-01-11",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": template_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{
-                        "version": "2026-01-11",
-                        "schema": s("shopping/checkout.json")
-                    }],
-                    "dev.ucp.shopping.discount": [{
-                        "version": "2026-01-11",
-                        "schema": s("shopping/discount.json"),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-01-11")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://merchant.example.com/ucp",
+                template_path.to_str().unwrap(),
+            )
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .extends_str(
+                "dev.ucp.shopping.discount",
+                s("shopping/discount.json"),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     let opts = GenerateOpenApiOptions::new(profile_path.to_str().unwrap());
@@ -384,13 +377,11 @@ fn generate_openapi_fixture_closure_and_template_merge() {
 
     // 4. Directional schema bindings: CreateRequest and UpdateRequest
     assert_eq!(
-        paths["/checkout-sessions"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&spec, "/checkout-sessions", "post")["$ref"],
         "#/components/schemas/CheckoutCreateRequest"
     );
     assert_eq!(
-        paths["/checkout-sessions/{id}"]["put"]["requestBody"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        req_schema(&spec, "/checkout-sessions/{id}", "put")["$ref"],
         "#/components/schemas/CheckoutUpdateRequest"
     );
 
@@ -414,40 +405,24 @@ fn shopping_checkout_discount_fulfillment_prunes_routes_and_binds_directional_sc
     let tmp = TempSchemaDir::new();
     let profile_path = tmp.write_json(
         "shopping_checkout_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [
-                        {
-                            "version": "2026-08-25",
-                            "transport": "rest",
-                            "endpoint": "https://merchant.example.com/ucp",
-                            "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                        }
-                    ]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [
-                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                    ],
-                    "dev.ucp.shopping.discount": [
-                        {
-                            "version": "2026-08-25",
-                            "schema": s("shopping/discount.json"),
-                            "extends": "dev.ucp.shopping.checkout"
-                        }
-                    ],
-                    "dev.ucp.shopping.fulfillment": [
-                        {
-                            "version": "2026-08-25",
-                            "schema": s("shopping/fulfillment.json"),
-                            "extends": "dev.ucp.shopping.checkout"
-                        }
-                    ]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://merchant.example.com/ucp",
+                "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+            )
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .extends_str(
+                "dev.ucp.shopping.discount",
+                s("shopping/discount.json"),
+                "dev.ucp.shopping.checkout",
+            )
+            .extends_str(
+                "dev.ucp.shopping.fulfillment",
+                s("shopping/fulfillment.json"),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     let opts = GenerateOpenApiOptions::new(profile_path.to_str().unwrap());
@@ -478,18 +453,15 @@ fn shopping_checkout_discount_fulfillment_prunes_routes_and_binds_directional_sc
 
     // Verify directional request bindings
     assert_eq!(
-        paths["/checkout-sessions"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&spec, "/checkout-sessions", "post")["$ref"],
         "#/components/schemas/CheckoutCreateRequest"
     );
     assert_eq!(
-        paths["/checkout-sessions/{id}"]["put"]["requestBody"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        req_schema(&spec, "/checkout-sessions/{id}", "put")["$ref"],
         "#/components/schemas/CheckoutUpdateRequest"
     );
     assert_eq!(
-        paths["/checkout-sessions/{id}/complete"]["post"]["requestBody"]["content"]
-            ["application/json"]["schema"]["$ref"],
+        req_schema(&spec, "/checkout-sessions/{id}/complete", "post")["$ref"],
         "#/components/schemas/CheckoutCompleteRequest"
     );
 
@@ -501,19 +473,16 @@ fn shopping_checkout_discount_fulfillment_prunes_routes_and_binds_directional_sc
         ]
     });
     assert_eq!(
-        paths["/checkout-sessions"]["post"]["responses"]["201"]["content"]["application/json"]
-            ["schema"],
-        expected_checkout_oneof
+        resp_schema(&spec, "/checkout-sessions", "post", "201"),
+        &expected_checkout_oneof
     );
     assert_eq!(
-        paths["/checkout-sessions/{id}"]["get"]["responses"]["200"]["content"]["application/json"]
-            ["schema"],
-        expected_checkout_oneof
+        resp_schema(&spec, "/checkout-sessions/{id}", "get", "200"),
+        &expected_checkout_oneof
     );
     assert_eq!(
-        paths["/checkout-sessions/{id}/cancel"]["post"]["responses"]["200"]["content"]
-            ["application/json"]["schema"],
-        expected_checkout_oneof
+        resp_schema(&spec, "/checkout-sessions/{id}/cancel", "post", "200"),
+        &expected_checkout_oneof
     );
 
     let schemas = spec["components"]["schemas"].as_object().unwrap();
@@ -597,24 +566,17 @@ fn shopping_order_retains_orders_route_and_order_event_webhook() {
     let tmp = TempSchemaDir::new();
     let profile_path = tmp.write_json(
         "shopping_order_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://orders.example.com/ucp",
-                        "schema": source_dir.join("services/shopping/rest.openapi.json").to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.order": [
-                        { "version": "2026-08-25", "schema": s("shopping/order.json") }
-                    ]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://orders.example.com/ucp",
+                source_dir
+                    .join("services/shopping/rest.openapi.json")
+                    .to_str()
+                    .unwrap(),
+            )
+            .capability("dev.ucp.shopping.order", s("shopping/order.json"))
+            .build(),
     );
 
     let spec =
@@ -625,8 +587,8 @@ fn shopping_order_retains_orders_route_and_order_event_webhook() {
     let retained_paths: Vec<&str> = paths.keys().map(String::as_str).collect();
     assert_eq!(retained_paths, vec!["/orders/{id}"]);
     assert_eq!(
-        paths["/orders/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
-        json!({
+        resp_schema(&spec, "/orders/{id}", "get", "200"),
+        &json!({
             "oneOf": [
                 { "$ref": "#/components/schemas/Order" },
                 { "$ref": "#/components/schemas/ErrorResponse" }
@@ -640,12 +602,11 @@ fn shopping_order_retains_orders_route_and_order_event_webhook() {
     assert!(webhooks.contains_key("orderEvent"));
     let webhook_op = &webhooks["orderEvent"]["post"];
     assert_eq!(
-        webhook_op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        op_req_schema(webhook_op, "orderEvent")["$ref"],
         "#/components/schemas/Order"
     );
     assert_eq!(
-        webhook_op["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
-            ["ucp"]["$ref"],
+        op_resp_schema(webhook_op, "200", "orderEvent")["properties"]["ucp"]["$ref"],
         "#/components/schemas/UcpBase"
     );
 
@@ -677,51 +638,41 @@ fn container_capabilities_and_lodging_booking_bind_canonical_schemas() {
     let tmp = TempSchemaDir::new();
     let profile_path = tmp.write_json(
         "containers_and_lodging_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://commerce.example.com/shopping",
-                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                    }],
-                    "dev.ucp.common": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://commerce.example.com/common",
-                        "schema": "https://ucp.dev/2026-08-25/services/common/rest.openapi.json"
-                    }],
-                    "dev.ucp.lodging": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://commerce.example.com/lodging",
-                        "schema": "https://ucp.dev/2026-08-25/services/lodging/rest.openapi.json"
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.catalog.search": [
-                        { "version": "2026-08-25", "schema": s("shopping/catalog_search.json") }
-                    ],
-                    "dev.ucp.shopping.catalog.lookup": [
-                        { "version": "2026-08-25", "schema": s("shopping/catalog_lookup.json") }
-                    ],
-                    "dev.ucp.common.location.search": [
-                        { "version": "2026-08-25", "schema": s("common/location_search.json") }
-                    ],
-                    "dev.ucp.common.location.lookup": [
-                        { "version": "2026-08-25", "schema": s("common/location_lookup.json") }
-                    ],
-                    "dev.ucp.common.ask": [
-                        { "version": "2026-08-25", "schema": s("common/ask.json") }
-                    ],
-                    "dev.ucp.lodging.booking": [
-                        { "version": "2026-08-25", "schema": s("lodging/booking.json") }
-                    ]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://commerce.example.com/shopping",
+                "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+            )
+            .rest_service(
+                "dev.ucp.common",
+                "https://commerce.example.com/common",
+                "https://ucp.dev/2026-08-25/services/common/rest.openapi.json",
+            )
+            .rest_service(
+                "dev.ucp.lodging",
+                "https://commerce.example.com/lodging",
+                "https://ucp.dev/2026-08-25/services/lodging/rest.openapi.json",
+            )
+            .capability(
+                "dev.ucp.shopping.catalog.search",
+                s("shopping/catalog_search.json"),
+            )
+            .capability(
+                "dev.ucp.shopping.catalog.lookup",
+                s("shopping/catalog_lookup.json"),
+            )
+            .capability(
+                "dev.ucp.common.location.search",
+                s("common/location_search.json"),
+            )
+            .capability(
+                "dev.ucp.common.location.lookup",
+                s("common/location_lookup.json"),
+            )
+            .capability("dev.ucp.common.ask", s("common/ask.json"))
+            .capability("dev.ucp.lodging.booking", s("lodging/booking.json"))
+            .build(),
     );
 
     // 1. Default multi-service merge includes shopping catalog, common location/ask, and lodging booking
@@ -759,34 +710,28 @@ fn container_capabilities_and_lodging_booking_bind_canonical_schemas() {
         );
     }
     assert_eq!(
-        paths["/catalog/search"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&merged_spec, "/catalog/search", "post")["$ref"],
         "#/components/schemas/CatalogSearchRequest"
     );
     assert_eq!(
-        paths["/catalog/search"]["post"]["responses"]["200"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        resp_schema(&merged_spec, "/catalog/search", "post", "200")["$ref"],
         "#/components/schemas/CatalogSearchResponse"
     );
     assert_eq!(
-        paths["/catalog/lookup"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&merged_spec, "/catalog/lookup", "post")["$ref"],
         "#/components/schemas/CatalogLookupRequest"
     );
     assert_eq!(
-        paths["/catalog/lookup"]["post"]["responses"]["200"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        resp_schema(&merged_spec, "/catalog/lookup", "post", "200")["$ref"],
         "#/components/schemas/CatalogLookupResponse"
     );
     assert_eq!(
-        paths["/catalog/product"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&merged_spec, "/catalog/product", "post")["$ref"],
         "#/components/schemas/CatalogGetProductRequest"
     );
     assert_eq!(
-        paths["/catalog/product"]["post"]["responses"]["200"]["content"]["application/json"]
-            ["schema"],
-        json!({
+        resp_schema(&merged_spec, "/catalog/product", "post", "200"),
+        &json!({
             "oneOf": [
                 { "$ref": "#/components/schemas/CatalogGetProductResponse" },
                 { "$ref": "#/components/schemas/ErrorResponse" }
@@ -795,54 +740,46 @@ fn container_capabilities_and_lodging_booking_bind_canonical_schemas() {
     );
 
     assert_eq!(
-        paths["/locations/search"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&merged_spec, "/locations/search", "post")["$ref"],
         "#/components/schemas/LocationSearchRequest"
     );
     assert_eq!(
-        paths["/locations/search"]["post"]["responses"]["200"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        resp_schema(&merged_spec, "/locations/search", "post", "200")["$ref"],
         "#/components/schemas/LocationSearchResponse"
     );
     assert_eq!(
-        paths["/locations/lookup"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&merged_spec, "/locations/lookup", "post")["$ref"],
         "#/components/schemas/LocationLookupRequest"
     );
     assert_eq!(
-        paths["/locations/lookup"]["post"]["responses"]["200"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        resp_schema(&merged_spec, "/locations/lookup", "post", "200")["$ref"],
         "#/components/schemas/LocationLookupResponse"
     );
     assert_eq!(
-        paths["/ask"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        req_schema(&merged_spec, "/ask", "post")["$ref"],
         "#/components/schemas/AskRequest"
     );
     assert_eq!(
-        paths["/ask"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        resp_schema(&merged_spec, "/ask", "post", "200")["$ref"],
         "#/components/schemas/AskResponse"
     );
 
     // Lodging booking directional request and response bindings
     assert_eq!(
-        paths["/booking-sessions"]["post"]["requestBody"]["content"]["application/json"]["schema"]
-            ["$ref"],
+        req_schema(&merged_spec, "/booking-sessions", "post")["$ref"],
         "#/components/schemas/BookingCreateRequest"
     );
     assert_eq!(
-        paths["/booking-sessions/{id}"]["put"]["requestBody"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        req_schema(&merged_spec, "/booking-sessions/{id}", "put")["$ref"],
         "#/components/schemas/BookingUpdateRequest"
     );
     assert_eq!(
-        paths["/booking-sessions/{id}/complete"]["post"]["requestBody"]["content"]
-            ["application/json"]["schema"]["$ref"],
+        req_schema(&merged_spec, "/booking-sessions/{id}/complete", "post")["$ref"],
         "#/components/schemas/BookingCompleteRequest"
     );
     assert_eq!(
-        paths["/booking-sessions"]["post"]["responses"]["201"]["content"]["application/json"]
-            ["schema"],
-        json!({
+        resp_schema(&merged_spec, "/booking-sessions", "post", "201"),
+        &json!({
             "oneOf": [
                 { "$ref": "#/components/schemas/Booking" },
                 { "$ref": "#/components/schemas/ErrorResponse" }
@@ -894,24 +831,18 @@ fn error_handling_and_cli_exit_codes_for_missing_rest_binding_and_schema() {
     // 1. MCP-only profile (like Allbirds) -> NoRestServiceBinding (exit code 2)
     let mcp_profile_path = tmp.write_json(
         "mcp_only_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "mcp",
-                        "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
-                        "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [
-                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                    ]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .service_raw(
+                "dev.ucp.shopping",
+                json!({
+                    "version": "2026-08-25",
+                    "transport": "mcp",
+                    "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
+                    "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
+                }),
+            )
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .build(),
     );
 
     let err = generate_openapi(&GenerateOpenApiOptions::new(
@@ -924,23 +855,17 @@ fn error_handling_and_cli_exit_codes_for_missing_rest_binding_and_schema() {
     // 2. REST binding missing "schema" URL -> MissingServiceSchema (exit code 2)
     let missing_schema_path = tmp.write_json(
         "missing_service_schema_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp"
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [
-                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                    ]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .service_raw(
+                "dev.ucp.shopping",
+                json!({
+                    "version": "2026-08-25",
+                    "transport": "rest",
+                    "endpoint": "https://merchant.example.com/ucp"
+                }),
+            )
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .build(),
     );
 
     let err = generate_openapi(&GenerateOpenApiOptions::new(
@@ -953,24 +878,14 @@ fn error_handling_and_cli_exit_codes_for_missing_rest_binding_and_schema() {
     // 3. --service filter matching no REST service -> NoRestServiceBinding
     let valid_profile_path = tmp.write_json(
         "valid_rest_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [
-                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                    ]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://merchant.example.com/ucp",
+                "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+            )
+            .capability("dev.ucp.shopping.checkout", s("shopping/checkout.json"))
+            .build(),
     );
 
     let err = generate_openapi(
@@ -1049,24 +964,14 @@ fn shopping_cart_retains_cart_routes_and_binds_directional_cart_schemas() {
     let tmp = TempSchemaDir::new();
     let profile_path = tmp.write_json(
         "shopping_cart_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://carts.example.com/ucp",
-                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.cart": [
-                        { "version": "2026-08-25", "schema": s("shopping/cart.json") }
-                    ]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://carts.example.com/ucp",
+                "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+            )
+            .capability("dev.ucp.shopping.cart", s("shopping/cart.json"))
+            .build(),
     );
 
     let spec = generate_openapi(&GenerateOpenApiOptions::from_profile(
@@ -1084,11 +989,11 @@ fn shopping_cart_retains_cart_routes_and_binds_directional_cart_schemas() {
     assert!(spec.get("webhooks").is_none());
 
     assert_eq!(
-        paths["/carts"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        req_schema(&spec, "/carts", "post")["$ref"],
         "#/components/schemas/CartCreateRequest"
     );
     assert_eq!(
-        paths["/carts/{id}"]["put"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        req_schema(&spec, "/carts/{id}", "put")["$ref"],
         "#/components/schemas/CartUpdateRequest"
     );
     let expected_cart_oneof = json!({
@@ -1098,17 +1003,16 @@ fn shopping_cart_retains_cart_routes_and_binds_directional_cart_schemas() {
         ]
     });
     assert_eq!(
-        paths["/carts"]["post"]["responses"]["201"]["content"]["application/json"]["schema"],
-        expected_cart_oneof
+        resp_schema(&spec, "/carts", "post", "201"),
+        &expected_cart_oneof
     );
     assert_eq!(
-        paths["/carts/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
-        expected_cart_oneof
+        resp_schema(&spec, "/carts/{id}", "get", "200"),
+        &expected_cart_oneof
     );
     assert_eq!(
-        paths["/carts/{id}/cancel"]["post"]["responses"]["200"]["content"]["application/json"]
-            ["schema"],
-        expected_cart_oneof
+        resp_schema(&spec, "/carts/{id}/cancel", "post", "200"),
+        &expected_cart_oneof
     );
 
     let params = spec["components"]["parameters"].as_object().unwrap();
@@ -1195,32 +1099,26 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
         }),
     );
 
+    let checkout_tpl = checkout_tpl_path.to_str().unwrap();
+    let cart_tpl = cart_tpl_path.to_str().unwrap();
+
     // 1. Heterogeneous endpoints -> per-path servers + omitted root servers
     let hetero_profile_path = tmp.write_json(
         "hetero_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com/shopping",
-                        "schema": checkout_tpl_path.to_str().unwrap()
-                    }],
-                    "dev.ucp.cart_svc": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com/carts",
-                        "schema": cart_tpl_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": checkout_schema }],
-                    "dev.ucp.shopping.cart": [{ "version": "2026-08-25", "schema": cart_schema }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://api.example.com/shopping",
+                checkout_tpl,
+            )
+            .rest_service(
+                "dev.ucp.cart_svc",
+                "https://api.example.com/carts",
+                cart_tpl,
+            )
+            .capability("dev.ucp.shopping.checkout", &checkout_schema)
+            .capability("dev.ucp.shopping.cart", &cart_schema)
+            .build(),
     );
 
     let hetero_spec = generate_openapi(&GenerateOpenApiOptions::new(
@@ -1241,29 +1139,16 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
     // 2. Shared gateway endpoint across services -> single root servers, no per-path servers
     let shared_profile_path = tmp.write_json(
         "shared_gateway_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com/ucp",
-                        "schema": checkout_tpl_path.to_str().unwrap()
-                    }],
-                    "dev.ucp.cart_svc": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com/ucp",
-                        "schema": cart_tpl_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": checkout_schema }],
-                    "dev.ucp.shopping.cart": [{ "version": "2026-08-25", "schema": cart_schema }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://api.example.com/ucp",
+                checkout_tpl,
+            )
+            .rest_service("dev.ucp.cart_svc", "https://api.example.com/ucp", cart_tpl)
+            .capability("dev.ucp.shopping.checkout", &checkout_schema)
+            .capability("dev.ucp.shopping.cart", &cart_schema)
+            .build(),
     );
 
     let shared_spec = generate_openapi(&GenerateOpenApiOptions::new(
@@ -1283,28 +1168,19 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
     // 3. Inactive leading service does not leak its endpoint, info, or parameters
     let inactive_first_path = tmp.write_json(
         "inactive_first_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.cart_svc": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://unused.example.com/carts",
-                        "schema": cart_tpl_path.to_str().unwrap()
-                    }],
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com/shopping",
-                        "schema": checkout_tpl_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": checkout_schema }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.cart_svc",
+                "https://unused.example.com/carts",
+                cart_tpl,
+            )
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://api.example.com/shopping",
+                checkout_tpl,
+            )
+            .capability("dev.ucp.shopping.checkout", &checkout_schema)
+            .build(),
     );
 
     let pruned_spec = generate_openapi(&GenerateOpenApiOptions::new(
@@ -1322,28 +1198,19 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
     // 4. Conflicting active path across distinct services -> ConflictingServicePath (exit code 2)
     let collision_profile_path = tmp.write_json(
         "collision_profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com/shopping",
-                        "schema": checkout_tpl_path.to_str().unwrap()
-                    }],
-                    "dev.vendor.alt_shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com/alt-shopping",
-                        "schema": checkout_tpl_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": checkout_schema }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://api.example.com/shopping",
+                checkout_tpl,
+            )
+            .rest_service(
+                "dev.vendor.alt_shopping",
+                "https://api.example.com/alt-shopping",
+                checkout_tpl,
+            )
+            .capability("dev.ucp.shopping.checkout", &checkout_schema)
+            .build(),
     );
 
     let err = generate_openapi(&GenerateOpenApiOptions::new(
@@ -1379,25 +1246,17 @@ fn generate_openapi_template_info_with_non_string_title_or_version_falls_back() 
 
         let profile_path = tmp.write_json(
             format!("profile_{i}.json"),
-            &json!({
-                "ucp": {
-                    "version": "2026-01-11",
-                    "services": {
-                        "dev.ucp.shopping": [{
-                            "version": "2026-01-11",
-                            "transport": "rest",
-                            "endpoint": "https://merchant.example.com/ucp",
-                            "schema": template_path.to_str().unwrap()
-                        }]
-                    },
-                    "capabilities": {
-                        "dev.ucp.shopping.checkout": [{
-                            "version": "2026-01-11",
-                            "schema": checkout_schema.to_str().unwrap()
-                        }]
-                    }
-                }
-            }),
+            &UcpProfile::new("2026-01-11")
+                .rest_service(
+                    "dev.ucp.shopping",
+                    "https://merchant.example.com/ucp",
+                    template_path.to_str().unwrap(),
+                )
+                .capability(
+                    "dev.ucp.shopping.checkout",
+                    checkout_schema.to_str().unwrap(),
+                )
+                .build(),
         );
 
         let spec =
@@ -1598,22 +1457,10 @@ fn schema_op(op_id: &str, schema_key: &str, security: Option<Value>) -> Value {
 }
 
 fn single_svc_profile(tpl: &str, cap_name: &str, cap_schema: &str) -> Value {
-    json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.example.alpha": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://api.example.com",
-                    "schema": tpl
-                }]
-            },
-            "capabilities": {
-                cap_name: [{ "version": "2026-08-25", "schema": cap_schema }]
-            }
-        }
-    })
+    UcpProfile::new("2026-08-25")
+        .rest_service("dev.example.alpha", "https://api.example.com", tpl)
+        .capability(cap_name, cap_schema)
+        .build()
 }
 
 #[test]
@@ -1704,23 +1551,19 @@ fn profile_mode_merges_and_prunes_security_schemes() {
         }),
     );
 
-    let svc = |ep: &str, s: &str| json!([{ "version": "2026-08-25", "transport": "rest", "endpoint": ep, "schema": s }]);
     let profile_path = write(
         "profile.json",
-        json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.example.beta": svc("https://beta.example.com", &inactive_tpl),
-                    "dev.example.alpha": svc("https://api.example.com", &alpha_tpl),
-                    "dev.example.common": svc("https://api.example.com", &common_tpl)
-                },
-                "capabilities": {
-                    "dev.example.alpha.item": [{ "version": "2026-08-25", "schema": item_schema }],
-                    "dev.example.common.ping": [{ "version": "2026-08-25", "schema": ping_schema }]
-                }
-            }
-        }),
+        UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.example.beta",
+                "https://beta.example.com",
+                &inactive_tpl,
+            )
+            .rest_service("dev.example.alpha", "https://api.example.com", &alpha_tpl)
+            .rest_service("dev.example.common", "https://api.example.com", &common_tpl)
+            .capability("dev.example.alpha.item", &item_schema)
+            .capability("dev.example.common.ping", &ping_schema)
+            .build(),
     );
 
     let spec = generate_openapi(&GenerateOpenApiOptions::new(&profile_path)).unwrap();
@@ -2044,29 +1887,12 @@ fn multi_template_root_security_isolates_defaults_across_paths_and_webhooks() {
         let path_b = write(&format!("{label}/beta.openapi.json"), tpl_b);
         let profile_path = write(
             &format!("{label}/profile.json"),
-            json!({
-                "ucp": {
-                    "version": "2026-08-25",
-                    "services": {
-                        "dev.example.alpha": [{
-                            "version": "2026-08-25",
-                            "transport": "rest",
-                            "endpoint": "https://api.example.com",
-                            "schema": path_a
-                        }],
-                        "dev.example.beta": [{
-                            "version": "2026-08-25",
-                            "transport": "rest",
-                            "endpoint": "https://api.example.com",
-                            "schema": path_b
-                        }]
-                    },
-                    "capabilities": {
-                        "dev.example.alpha.item": [{ "version": "2026-08-25", "schema": &alpha_schema }],
-                        "dev.example.beta.task": [{ "version": "2026-08-25", "schema": &beta_schema }]
-                    }
-                }
-            }),
+            UcpProfile::new("2026-08-25")
+                .rest_service("dev.example.alpha", "https://api.example.com", &path_a)
+                .rest_service("dev.example.beta", "https://api.example.com", &path_b)
+                .capability("dev.example.alpha.item", &alpha_schema)
+                .capability("dev.example.beta.task", &beta_schema)
+                .build(),
         );
 
         let spec = generate_openapi(&GenerateOpenApiOptions::new(&profile_path)).unwrap();
@@ -2254,29 +2080,16 @@ fn callback_operations_retain_schemes_preserve_inherited_root_and_pin_template_d
     );
     let pin_profile = write(
         "cb_pin/profile.json",
-        json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.example.alpha": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com",
-                        "schema": primary_tpl
-                    }],
-                    "dev.example.beta": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://api.example.com",
-                        "schema": secondary_tpl
-                    }]
-                },
-                "capabilities": {
-                    "dev.example.alpha.item": [{ "version": "2026-08-25", "schema": &item_schema }],
-                    "dev.example.beta.job": [{ "version": "2026-08-25", "schema": &job_schema }]
-                }
-            }
-        }),
+        UcpProfile::new("2026-08-25")
+            .rest_service("dev.example.alpha", "https://api.example.com", &primary_tpl)
+            .rest_service(
+                "dev.example.beta",
+                "https://api.example.com",
+                &secondary_tpl,
+            )
+            .capability("dev.example.alpha.item", &item_schema)
+            .capability("dev.example.beta.job", &job_schema)
+            .build(),
     );
     let pin_spec = generate_openapi(&GenerateOpenApiOptions::new(&pin_profile)).unwrap();
     assert_openapi_invariants(&pin_spec);
@@ -2463,25 +2276,14 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
 
     let profile_path = tmp.write_json(
         "profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": tpl_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{
-                        "version": "2026-08-25",
-                        "schema": checkout_path.to_str().unwrap()
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://merchant.example.com/ucp",
+                tpl_path.to_str().unwrap(),
+            )
+            .capability("dev.ucp.shopping.checkout", checkout_path.to_str().unwrap())
+            .build(),
     );
 
     for spec in [
@@ -2507,8 +2309,7 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
             let pay_name = format!("Payment{suffix}");
             let inst_name = format!("SelectedPaymentInstrument{suffix}");
             assert_eq!(
-                spec["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
-                    ["$ref"],
+                req_schema(&spec, path, method)["$ref"],
                 format!("#/components/schemas/{checkout_name}")
             );
             assert_eq!(
@@ -2525,9 +2326,11 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
             );
         }
 
-        assert!(comp["SelectedPaymentInstrument"]["properties"]
-            .get("credential")
-            .is_none());
+        assert_lacks_props(
+            &comp["SelectedPaymentInstrument"],
+            "SelectedPaymentInstrument",
+            &["credential"],
+        );
         assert!(comp.get("PaymentCredentialCreateRequest").is_none());
     }
 }
@@ -2703,25 +2506,14 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
 
     let profile_path = tmp.write_json(
         "profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": tpl_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{
-                        "version": "2026-08-25",
-                        "schema": checkout_path.to_str().unwrap()
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://merchant.example.com/ucp",
+                tpl_path.to_str().unwrap(),
+            )
+            .capability("dev.ucp.shopping.checkout", checkout_path.to_str().unwrap())
+            .build(),
     );
 
     for spec in [
@@ -2747,18 +2539,16 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
                     { "$ref": format!("#/components/schemas/{union_name}Base") }
                 ])
             );
-            assert!(comp[&card_name]["properties"].get("issuer_ref").is_none());
+            assert_lacks_props(&comp[&card_name], &card_name, &["issuer_ref"]);
             assert_eq!(
                 comp[&token_name]["properties"]["credential"]["$ref"],
                 format!("#/components/schemas/{cred_name}")
             );
-            assert!(comp[&cred_name]["properties"].get("token").is_some());
+            assert_has_props(&comp[&cred_name], &cred_name, &["token"]);
         }
 
-        assert!(comp["CardInstrument"]["properties"]
-            .get("issuer_ref")
-            .is_some());
-        assert!(comp["TokenCredential"]["properties"].get("token").is_none());
+        assert_has_props(&comp["CardInstrument"], "CardInstrument", &["issuer_ref"]);
+        assert_lacks_props(&comp["TokenCredential"], "TokenCredential", &["token"]);
         assert!(comp.get("PaymentInstrumentCompleteRequest").is_none());
     }
 }
@@ -3069,38 +2859,36 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
     let s = |rel: &str| shopping.join(rel).to_string_lossy().into_owned();
     let profile_path = tmp.write_json(
         "profile.json",
-        &json!({
-            "ucp": {
-                "version": "2026-08-25",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": tpl_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("checkout.json") }],
-                    "dev.ucp.shopping.catalog.search": [{ "version": "2026-08-25", "schema": s("catalog_search.json") }],
-                    "dev.ucp.shopping.policy.return": [{
-                        "version": "2026-08-25",
-                        "schema": s("policy_return.json"),
-                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.catalog.search"]
-                    }],
-                    "dev.ucp.shopping.purchase_options": [{
-                        "version": "2026-08-25",
-                        "schema": s("purchase_options.json"),
-                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.catalog.search"]
-                    }],
-                    "dev.ucp.shopping.item_inputs": [{
-                        "version": "2026-08-25",
-                        "schema": s("item_inputs.json"),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }]
-                }
-            }
-        }),
+        &UcpProfile::new("2026-08-25")
+            .rest_service(
+                "dev.ucp.shopping",
+                "https://merchant.example.com/ucp",
+                tpl_path.to_str().unwrap(),
+            )
+            .capability("dev.ucp.shopping.checkout", s("checkout.json"))
+            .capability("dev.ucp.shopping.catalog.search", s("catalog_search.json"))
+            .extends_list(
+                "dev.ucp.shopping.policy.return",
+                s("policy_return.json"),
+                &[
+                    "dev.ucp.shopping.checkout",
+                    "dev.ucp.shopping.catalog.search",
+                ],
+            )
+            .extends_list(
+                "dev.ucp.shopping.purchase_options",
+                s("purchase_options.json"),
+                &[
+                    "dev.ucp.shopping.checkout",
+                    "dev.ucp.shopping.catalog.search",
+                ],
+            )
+            .extends_str(
+                "dev.ucp.shopping.item_inputs",
+                s("item_inputs.json"),
+                "dev.ucp.shopping.checkout",
+            )
+            .build(),
     );
 
     for spec in [
@@ -3133,13 +2921,12 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             comp["Checkout"]["properties"]["line_items"]["items"]["$ref"],
             format!("#/components/schemas/{composed_li}")
         );
-        assert!(comp[composed_li]["properties"]
-            .get("purchase_options")
-            .is_some());
-        assert!(comp[composed_li]["properties"]
-            .get("custom_inputs")
-            .is_some());
-        assert!(comp[composed_li]["properties"].get("input_token").is_none());
+        assert_has_props(
+            &comp[composed_li],
+            composed_li,
+            &["purchase_options", "custom_inputs"],
+        );
+        assert_lacks_props(&comp[composed_li], composed_li, &["input_token"]);
 
         for suffix in ["CreateRequest", "UpdateRequest"] {
             let checkout_req = format!("Checkout{suffix}");
@@ -3148,13 +2935,12 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
                 comp[&checkout_req]["properties"]["line_items"]["items"]["$ref"],
                 format!("#/components/schemas/{li_req}")
             );
-            assert!(comp[&li_req]["properties"].get("input_token").is_some());
-            assert!(comp[&li_req]["properties"]
-                .get("selected_purchase_option_id")
-                .is_some());
-            assert!(comp[&li_req]["properties"]
-                .get("purchase_options")
-                .is_none());
+            assert_has_props(
+                &comp[&li_req],
+                &li_req,
+                &["input_token", "selected_purchase_option_id"],
+            );
+            assert_lacks_props(&comp[&li_req], &li_req, &["purchase_options"]);
         }
     }
 }
