@@ -2,8 +2,10 @@
 //!
 //! Handles loading schemas from files, strings, and HTTP URLs.
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use jsonschema::{Draft, Registry, Resource, Retrieve, Uri};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -195,43 +197,33 @@ fn collect_files_recursive(
 }
 
 // ---------------------------------------------------------------------------
-// Bundling (flatten) — built on the upstream `jsonschema` resolution engine.
+// Bundling (Draft 2020-12 Compound Schema Document) built on `jsonschema`'s
+// `Registry` / `Resolver` engine.
 //
-// UCP resolution (annotations, monotonicity, strict-closing) must see through
-// external `$ref`s, so bundling materializes them. Reference *semantics* —
-// base URIs, lexical scope, fragments, cycle identity — are delegated to
-// `jsonschema::dereference`, which is tested against the official JSON Schema
-// suite. Around it run four local passes covering what upstream cannot do:
-//
-//   1. mask_instance_refs — hide `$ref`-shaped payload inside instance data
-//      (`const`/`enum`/`default`/`examples`) from upstream, which walks those
-//      positions as if they were schemas; restored byte-identically at the
-//      end. Removable if upstream stops traversing instance data;
-//   2. hoist_ref_siblings — Draft 2020-12 evaluates `$ref` siblings
-//      conjunctively, upstream dereference drops them; hoisting makes the
-//      conjunction structural. Removable if upstream preserves siblings;
-//   3. crawl_external_refs — upstream resolves lazily-discovered refs only
-//      at registry-build time; pre-crawl the transitive document closure so
-//      every resource is present up front. Removable if upstream retrieves
-//      transitively;
-//   4. collapse_and_strip — re-merge the hoisted one-branch conjunctions
-//      unless a constraint genuinely conflicts, and shed `$id`/`$schema`
-//      from materialized copies no retained ref needs (Draft 2020-12 §8.1.1
-//      forbids `$schema` outside a resource root).
-//
-// Cycles need no local handling: dereference retains them as `$ref`s inside
-// an embedded resource copy that keeps its `$id`, so `#` keeps denoting the
-// resource it was written in.
+// UCP resolution (annotations, monotonicity, strict-closing) must inspect
+// acyclic referenced schemas inline, so acyclic targets are materialized flat
+// with their resource identity (`$id`/`$schema`) and unused `$defs` stripped.
+// Cyclic (self-recursive or mutually recursive) external resources cannot be
+// inlined without unrolling or duplicating `$id`; each is hoisted once into
+// root `$defs` as an embedded Draft 2020-12 resource keeping its `$id` (or a
+// deterministic synthetic URN when anonymous) and `$schema`, while every use
+// site retains a `$ref` to that resource URI alongside any Draft 2020-12
+// sibling keywords.
 // ---------------------------------------------------------------------------
-
-/// Sentinel used to hide `$ref` keys inside instance data from upstream
-/// dereference. Reserved everywhere in input documents: the final unmask is
-/// a blind whole-tree rename, so any pre-existing key with this name would
-/// silently become `$ref` in the output.
-const INSTANCE_REF_SENTINEL: &str = "__ucp_instance_ref__";
 
 /// Keywords whose values are instance data, not subschemas.
 pub(crate) const INSTANCE_DATA_KEYWORDS: &[&str] = &["const", "enum", "default", "examples"];
+
+/// Keywords whose object values map arbitrary user names (property names,
+/// regexes, definition names) to child subschemas. Keys inside these maps are
+/// user identifiers, not JSON Schema keywords.
+const SCHEMA_MAP_KEYWORDS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "$defs",
+    "definitions",
+];
 
 /// Turns resolved reference URIs back into fetchable locations.
 ///
@@ -288,8 +280,7 @@ impl UcpRetriever {
     /// refs *it* declares (resolved against its `$id`) map back to its
     /// directory.
     fn load_and_learn(&self, path: &Path) -> Result<Value, ResolveError> {
-        let mut doc = load_schema(path)?;
-        prepare_document(&mut doc)?;
+        let doc = load_schema(path)?;
         if let (Some(id), Some(dir)) = (doc.get("$id").and_then(Value::as_str), path.parent()) {
             if let Some((id_dir, _)) = id.rsplit_once('/') {
                 let mut prefixes = self.prefixes.lock().expect("retriever mutex poisoned");
@@ -361,9 +352,7 @@ impl jsonschema::Retrieve for UcpRetriever {
         // 4. Remote fetch, when built with the `remote` feature.
         #[cfg(feature = "remote")]
         if is_url(uri) {
-            let mut doc = fetch_remote(uri, self.remote_docs.as_ref())?;
-            prepare_document(&mut doc)?;
-            return Ok(doc);
+            return Ok(fetch_remote(uri, self.remote_docs.as_ref())?);
         }
         Err(format!("cannot retrieve schema resource: {uri}").into())
     }
@@ -406,110 +395,174 @@ fn split_origin(uri: &str) -> Option<(&str, &str)> {
     Some((&uri[..path_start], &uri[path_start..]))
 }
 
-/// Depth-first crawl of every externally referenced schema document,
-/// resolving each `$ref` against its containing document's base URI
-/// (`$id` when declared, retrieval URI otherwise), fetching through the
-/// UCP retriever. Returns each document keyed by the URI it resolves under.
+struct CrawledResources {
+    registry_entries: Vec<(String, Value)>,
+    alias_to_canonical: HashMap<String, String>,
+    embedded_in_root: HashSet<String>,
+}
+
+/// Resolve a document's declared `$id` against `fallback`, stripping any
+/// fragment. Returns `fallback` (fragment-stripped) when no `$id` is declared.
+fn resolve_doc_uri(doc: &Value, fallback: &str) -> Result<String, ResolveError> {
+    let base = fallback.split('#').next().unwrap_or(fallback);
+    let Some(id) = doc.get("$id").and_then(Value::as_str) else {
+        return Ok(base.to_string());
+    };
+    let mut joined = Url::parse(base)
+        .and_then(|u| u.join(id))
+        .or_else(|_| Url::parse(id))
+        .map_err(|e| bundle_error(format!("invalid $id {id:?} against {base}: {e}")))?;
+    joined.set_fragment(None);
+    Ok(joined.to_string())
+}
+
+/// Walk schema positions in `value` (skipping instance-data keywords),
+/// tracking nested `$id` scopes. Collects external `$ref` strings paired with
+/// their lexical base URI, plus any embedded non-root `$id` URIs.
+fn collect_refs_and_ids(
+    value: &Value,
+    current_base: &str,
+    is_root: bool,
+    refs_out: &mut Vec<(String, String)>,
+    ids_out: &mut HashSet<String>,
+) -> Result<(), ResolveError> {
+    match value {
+        Value::Object(obj) => {
+            let next_base = if !is_root && matches!(obj.get("$id"), Some(Value::String(_))) {
+                let resolved = resolve_doc_uri(value, current_base)?;
+                ids_out.insert(resolved.clone());
+                resolved
+            } else {
+                current_base.to_string()
+            };
+            if let Some(Value::String(r)) = obj.get("$ref") {
+                if !r.starts_with('#') {
+                    refs_out.push((r.clone(), next_base.clone()));
+                }
+            }
+            for (key, child) in obj {
+                if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(map) = child {
+                        for entry in map.values() {
+                            collect_refs_and_ids(entry, &next_base, false, refs_out, ids_out)?;
+                        }
+                        continue;
+                    }
+                }
+                collect_refs_and_ids(child, &next_base, false, refs_out, ids_out)?;
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_refs_and_ids(child, current_base, false, refs_out, ids_out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Crawl every externally referenced schema document, resolving each `$ref`
+/// against its lexical base URI (`$id` when declared, retrieval URI otherwise)
+/// and fetching through the UCP retriever.
 fn crawl_external_refs(
     root: &Value,
     root_base: &str,
     retriever: &UcpRetriever,
-) -> Result<Vec<(String, Value)>, ResolveError> {
-    use jsonschema::Retrieve;
+) -> Result<CrawledResources, ResolveError> {
+    let mut registry_entries = Vec::new();
+    let mut alias_to_canonical = HashMap::new();
+    let mut embedded_in_root = HashSet::new();
+    let mut root_refs = Vec::new();
+    collect_refs_and_ids(root, root_base, true, &mut root_refs, &mut embedded_in_root)?;
 
-    fn refs(value: &Value, out: &mut Vec<String>) {
-        // Guided walk: `$ref`-shaped instance data inside `const`/`enum`/
-        // unknown keywords is payload, not a reference — chasing it would
-        // fetch phantom documents or fail bundling on legal schemas.
-        for_each_schema_object(value, &mut |obj| {
-            if let Some(Value::String(r)) = obj.get("$ref") {
-                if !r.starts_with('#') {
-                    out.push(r.clone());
-                }
-            }
-        });
+    let mut seen: HashSet<String> = embedded_in_root.clone();
+    seen.insert(root_base.to_string());
+
+    let mut claimed: HashMap<String, String> = HashMap::new();
+    if root.get("$id").and_then(Value::as_str).is_some() {
+        claimed.insert(root_base.to_string(), root_base.to_string());
     }
 
-    let base = |doc: &Value, fallback: &str| -> String {
-        doc.get("$id")
-            .and_then(Value::as_str)
-            .map_or_else(|| fallback.to_string(), ToString::to_string)
-    };
+    let mut queue: VecDeque<Vec<(String, String)>> = VecDeque::new();
+    queue.push_back(root_refs);
 
-    let mut resources = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut claimed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut queue = vec![(root.clone(), base(root, root_base))];
-    while let Some((doc, doc_base)) = queue.pop() {
-        let mut found = Vec::new();
-        refs(&doc, &mut found);
-        for reference in found {
+    while let Some(found) = queue.pop_front() {
+        for (reference, ref_base) in found {
             let target = reference.split('#').next().unwrap_or("");
             if target.is_empty() {
                 continue;
             }
-            let mut joined = Url::parse(&doc_base)
+            let mut joined = Url::parse(&ref_base)
                 .and_then(|b| b.join(target))
-                .map_err(|e| ResolveError::BundleError {
-                    message: format!("invalid $ref {reference:?} against {doc_base}: {e}"),
+                .map_err(|e| {
+                    bundle_error(format!(
+                        "invalid $ref {reference:?} against {ref_base}: {e}"
+                    ))
                 })?;
             joined.set_fragment(None);
             let uri = joined.to_string();
             if !seen.insert(uri.clone()) {
                 continue;
             }
-            let parsed =
-                jsonschema::Uri::parse(uri.clone()).map_err(|e| ResolveError::BundleError {
-                    message: format!("invalid URI {uri}: {e:?}"),
-                })?;
+            let parsed = Uri::parse(uri.clone())
+                .map_err(|e| bundle_error(format!("invalid URI {uri}: {e:?}")))?;
             let fetched = retriever
                 .retrieve(&parsed)
-                .map_err(|e| ResolveError::BundleError {
-                    message: format!("cannot load referenced schema {uri}: {e}"),
-                })?;
-            let fetched_base = base(&fetched, &uri);
-            queue.push((fetched.clone(), fetched_base.clone()));
-            resources.push((uri.clone(), fetched.clone()));
-            // Register under the declared `$id` too when it differs — and
-            // refuse two *different* documents claiming the same canonical
-            // `$id`: silent first-wins would bind `$id`-relative refs to
-            // whichever file the crawl happened to reach first.
+                .map_err(|e| bundle_error(format!("cannot load referenced schema {uri}: {e}")))?;
+            let fetched_base = resolve_doc_uri(&fetched, &uri)?;
+            alias_to_canonical.insert(uri.clone(), fetched_base.clone());
+
+            let mut doc_refs = Vec::new();
+            let mut doc_embedded = HashSet::new();
+            collect_refs_and_ids(
+                &fetched,
+                &fetched_base,
+                true,
+                &mut doc_refs,
+                &mut doc_embedded,
+            )?;
+            seen.extend(doc_embedded);
+            queue.push_back(doc_refs);
+            registry_entries.push((uri.clone(), fetched.clone()));
+
+            // Register under the declared `$id` too when it differs, and refuse
+            // two distinct documents claiming the same canonical `$id`.
             if fetched_base != uri {
                 match claimed.get(&fetched_base) {
                     None => {
                         claimed.insert(fetched_base.clone(), uri.clone());
                         seen.insert(fetched_base.clone());
-                        resources.push((fetched_base, fetched.clone()));
+                        registry_entries.push((fetched_base.clone(), fetched.clone()));
                     }
                     Some(first) if *first != uri => {
-                        return Err(ResolveError::BundleError {
-                            message: format!(
+                        if !(fetched_base == root_base && fetched == *root) {
+                            return Err(bundle_error(format!(
                                 "distinct schema documents claim the same canonical $id {fetched_base}: {first} and {uri}"
-                            ),
-                        });
+                            )));
+                        }
                     }
                     Some(_) => {}
                 }
-                // `uri` is a retrieval URI that does not match this
-                // document's own `$id` — it was only reachable because a
-                // relative `$ref` in the *referrer* was written against a
-                // directory layout that does not match the referrer's
-                // declared `$id` (e.g. a sibling-on-disk directory nested
-                // one level deeper in the `$id` namespace). Upstream
-                // dereference resolves this document's *own* relative
-                // `$ref`s against the URI it retrieved the document under,
-                // not against the document's declared `$id`, so every
-                // resource this document points to must also be reachable
-                // (and registered) relative to `uri`, or upstream dereference
-                // fails with "not present in a registry" the moment it
-                // re-derives the same join independently. Crawl this
-                // document's own refs a second time under `uri` so both
-                // bases are covered.
-                queue.push((fetched, uri));
+                // Also crawl relative refs under the retrieval URI when a
+                // referrer reached this document via a path-mismatched base
+                // (e.g. sibling disk directory nested deeper in `$id` terms).
+                let mut alias_refs = Vec::new();
+                let mut alias_embedded = HashSet::new();
+                collect_refs_and_ids(&fetched, &uri, true, &mut alias_refs, &mut alias_embedded)?;
+                queue.push_back(alias_refs);
             }
         }
     }
-    Ok(resources)
+
+    Ok(CrawledResources {
+        registry_entries,
+        alias_to_canonical,
+        embedded_in_root,
+    })
 }
 
 /// Bundle references using a local physical base directory.
@@ -639,12 +692,15 @@ fn flatten_with(
     mapping: Option<(PathBuf, String)>,
     #[cfg(feature = "remote")] remote_docs: Option<RemoteDocs>,
 ) -> Result<(), ResolveError> {
-    // Work on a copy: the input must stay untouched on any error path.
-    let mut work = schema.clone();
-    prepare_document(&mut work)?;
+    if !schema.is_object() && !schema.is_array() {
+        return Ok(());
+    }
+
+    let root_canonical = resolve_doc_uri(schema, &base_uri)?;
+    let root_has_id = schema.get("$id").and_then(Value::as_str).is_some();
 
     let mut prefixes = Vec::new();
-    if let (Some(id), Some(dir)) = (work.get("$id").and_then(Value::as_str), &base_dir) {
+    if let (Some(id), Some(dir)) = (schema.get("$id").and_then(Value::as_str), &base_dir) {
         if let Some((id_dir, _)) = id.rsplit_once('/') {
             prefixes.push((format!("{id_dir}/"), dir.clone()));
         }
@@ -657,132 +713,858 @@ fn flatten_with(
         remote_docs,
     };
 
-    // Upstream dereference resolves lazily-discovered external refs only at
-    // registry-build time; refs found *inside fetched documents* would hit a
-    // closed registry. Pre-crawl the transitive closure so every resource is
-    // present up front.
-    let resources = crawl_external_refs(&work, &base_uri, &retriever)?;
-    let mut builder = jsonschema::Registry::new();
-    for (uri, doc) in resources {
+    let mut crawled = crawl_external_refs(schema, &root_canonical, &retriever)?;
+    if base_uri != root_canonical {
+        crawled
+            .alias_to_canonical
+            .insert(base_uri.clone(), root_canonical.clone());
+    }
+
+    let mut builder = Registry::new()
+        .add(&root_canonical, Resource::from_contents(schema.clone()))
+        .map_err(|e| bundle_error(format!("invalid root schema {root_canonical}: {e}")))?;
+    if base_uri != root_canonical {
         builder = builder
-            .add(&uri, jsonschema::Resource::from_contents(doc))
-            .map_err(|e| ResolveError::BundleError {
-                message: format!("invalid schema resource {uri}: {e}"),
-            })?;
+            .add(&base_uri, Resource::from_contents(schema.clone()))
+            .map_err(|e| bundle_error(format!("invalid root schema {base_uri}: {e}")))?;
     }
-    let registry = builder.prepare().map_err(|e| ResolveError::BundleError {
-        message: format!("building schema registry: {e}"),
-    })?;
-    let mut flat = jsonschema::options()
-        .with_base_uri(base_uri)
-        .with_registry(&registry)
-        .dereference(&work)
-        .map_err(|e| ResolveError::BundleError {
-            message: format!("failed to bundle schema: {e}"),
-        })?;
+    for (uri, doc) in crawled.registry_entries {
+        builder = builder
+            .add(&uri, Resource::from_contents(doc))
+            .map_err(|e| bundle_error(format!("invalid schema resource {uri}: {e}")))?;
+    }
+    let registry = builder
+        .prepare()
+        .map_err(|e| bundle_error(format!("building schema registry: {e}")))?;
 
-    let _ = collapse_and_strip(&mut flat, true);
-    unmask_instance_refs(&mut flat);
-    *schema = flat;
+    let root_uri = Uri::parse(root_canonical.clone())
+        .map_err(|e| bundle_error(format!("invalid root URI {root_canonical}: {e:?}")))?;
+    let root_draft = Draft::Draft202012.detect(schema);
+
+    let mut bundler = Bundler {
+        registry: &registry,
+        alias_to_canonical: &crawled.alias_to_canonical,
+        embedded_in_root: &crawled.embedded_in_root,
+        root_canonical,
+        root_has_id,
+        cyclic_targets: HashSet::new(),
+        hoisted_emit_uri: HashMap::new(),
+        used_ids: HashSet::new(),
+        synthetic_root_id: None,
+    };
+    let bundled = bundler.bundle(schema, root_draft, &root_uri)?;
+    *schema = bundled;
     Ok(())
 }
 
-/// Prepare a document for the pipeline. Every document — the root and every
-/// fetched reference — passes through here exactly once, so the two
-/// protections upstream dereference lacks are structural, not per-call-site:
-/// instance-data `$ref`s are masked and `$ref` siblings are hoisted. A
-/// future document source that skips this function cannot exist without
-/// also skipping retrieval.
-fn prepare_document(doc: &mut Value) -> Result<(), ResolveError> {
-    mask_instance_refs(doc)?;
-    hoist_ref_siblings(doc);
-    Ok(())
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct TargetKey {
+    resource: String,
+    fragment: String,
 }
 
-/// Rename `$ref` keys inside instance-data subtrees so no resolver touches
-/// them. Restored verbatim by [`unmask_instance_refs`] on the final output
-/// (fetched documents inline into it, so their masks unwind there too).
-///
-/// Rejects the sentinel name anywhere in the document first — schema or
-/// instance position, root or fetched — because the final unmask is a blind
-/// whole-tree rename.
-fn mask_instance_refs(schema: &mut Value) -> Result<(), ResolveError> {
-    fn reject_sentinels(value: &Value) -> Result<(), ResolveError> {
-        match value {
-            Value::Object(obj) => {
-                if obj.contains_key(INSTANCE_REF_SENTINEL) {
-                    return Err(ResolveError::BundleError {
-                        message: format!("reserved member name: {INSTANCE_REF_SENTINEL}"),
-                    });
-                }
-                obj.values().try_for_each(reject_sentinels)
-            }
-            Value::Array(arr) => arr.iter().try_for_each(reject_sentinels),
-            _ => Ok(()),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RewriteMode {
+    Root,
+    Hoisted,
+    Materialized,
+}
+
+struct Bundler<'r> {
+    registry: &'r Registry<'r>,
+    alias_to_canonical: &'r HashMap<String, String>,
+    embedded_in_root: &'r HashSet<String>,
+    root_canonical: String,
+    root_has_id: bool,
+    cyclic_targets: HashSet<TargetKey>,
+    hoisted_emit_uri: HashMap<String, String>,
+    used_ids: HashSet<String>,
+    synthetic_root_id: Option<String>,
+}
+
+struct CycleGraph<'r> {
+    edges: BTreeMap<TargetKey, Vec<TargetKey>>,
+    expanded: HashMap<TargetKey, bool>,
+    targets: HashMap<TargetKey, (&'r Value, Uri<String>, Draft)>,
+    encounter_order: Vec<TargetKey>,
+    encountered: HashSet<TargetKey>,
+    queue: VecDeque<(TargetKey, bool)>,
+}
+
+impl<'r> Bundler<'r> {
+    fn canonical_uri(&self, uri: &str) -> String {
+        self.alias_to_canonical
+            .get(uri)
+            .cloned()
+            .unwrap_or_else(|| uri.to_string())
+    }
+
+    fn subresource_base(
+        &self,
+        value: &Value,
+        draft: Draft,
+        base_uri: &Uri<String>,
+    ) -> Result<Uri<String>, ResolveError> {
+        let Some(obj) = value.as_object() else {
+            return Ok(base_uri.clone());
+        };
+        if !obj.contains_key("$id") && !obj.contains_key("id") {
+            return Ok(base_uri.clone());
         }
+        let resolved = self
+            .registry
+            .resolver(base_uri.clone())
+            .in_subresource(draft.create_resource_ref(value))
+            .map_err(|e| bundle_error(format!("invalid subresource: {e}")))?;
+        Ok((*resolved.base_uri()).clone())
     }
 
-    /// Rebuild objects in place so member order is preserved exactly:
-    /// instance data must round-trip byte-equivalent (JSON object equality
-    /// is unordered, but emitted artifacts and order-sensitive comparators
-    /// must see the original bytes).
-    fn rename(value: &mut Value) {
+    fn lookup_resource_root(
+        &self,
+        uri_str: &str,
+    ) -> Result<(&'r Value, Uri<String>, Draft), ResolveError> {
+        let uri = Uri::parse(uri_str.to_string())
+            .map_err(|e| bundle_error(format!("invalid URI {uri_str}: {e:?}")))?;
+        let resolved = self
+            .registry
+            .resolver(uri)
+            .lookup("#")
+            .map_err(|e| bundle_error(format!("missing schema resource {uri_str}: {e}")))?;
+        let (doc, resolver, draft) = resolved.into_inner();
+        let base = self.subresource_base(doc, draft, &resolver.base_uri())?;
+        Ok((doc, base, draft))
+    }
+
+    fn resolve_target(
+        &self,
+        ref_str: &str,
+        base_uri: &Uri<String>,
+    ) -> Result<(TargetKey, &'r Value, Uri<String>, Draft), ResolveError> {
+        let (doc_part, raw_frag) = ref_str.split_once('#').unwrap_or((ref_str, ""));
+        let resolved = self
+            .registry
+            .resolver(base_uri.clone())
+            .lookup(ref_str)
+            .map_err(|e| bundle_error(format!("cannot resolve $ref {ref_str:?}: {e}")))?;
+        let (target_val, target_resolver, target_draft) = resolved.into_inner();
+        let after_ptr_base = (*target_resolver.base_uri()).clone();
+        let target_base = self.subresource_base(target_val, target_draft, &after_ptr_base)?;
+
+        let fragment = if raw_frag.is_empty() || target_base != after_ptr_base {
+            String::new()
+        } else if raw_frag.starts_with('/') {
+            let pre_ptr_uri = if doc_part.is_empty() {
+                base_uri.clone()
+            } else {
+                (*self
+                    .registry
+                    .resolve_uri(&base_uri.borrow(), doc_part)
+                    .map_err(|e| bundle_error(format!("cannot resolve $ref {ref_str:?}: {e}")))?)
+                .clone()
+            };
+            if after_ptr_base != pre_ptr_uri {
+                self.subresource_pointer(&pre_ptr_uri, raw_frag)
+                    .unwrap_or_else(|| raw_frag.to_string())
+            } else {
+                raw_frag.to_string()
+            }
+        } else {
+            raw_frag.to_string()
+        };
+
+        let resource = self.canonical_uri(target_base.as_str());
+        Ok((
+            TargetKey { resource, fragment },
+            target_val,
+            target_base,
+            target_draft,
+        ))
+    }
+
+    /// When a JSON Pointer crosses an intermediate embedded `$id`, compute the
+    /// suffix pointer relative to that crossed resource root.
+    fn subresource_pointer(&self, doc_uri: &Uri<String>, pointer: &str) -> Option<String> {
+        let (mut cur, _, _) = self.lookup_resource_root(doc_uri.as_str()).ok()?;
+        let mut suffix = String::new();
+        for raw_seg in pointer.strip_prefix('/')?.split('/') {
+            let decoded = raw_seg.replace("~1", "/").replace("~0", "~");
+            cur = match cur {
+                Value::Object(obj) => obj.get(&decoded)?,
+                Value::Array(arr) => arr.get(decoded.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+            if cur
+                .as_object()
+                .is_some_and(|o| matches!(o.get("$id"), Some(Value::String(_))))
+            {
+                suffix.clear();
+            } else {
+                suffix.push('/');
+                suffix.push_str(raw_seg);
+            }
+        }
+        Some(suffix)
+    }
+
+    fn bundle(
+        &mut self,
+        root: &'r Value,
+        root_draft: Draft,
+        root_uri: &Uri<String>,
+    ) -> Result<Value, ResolveError> {
+        let hoisted_order = self.analyze_cycles(root, root_draft, root_uri)?;
+        self.assign_emit_uris(&hoisted_order)?;
+
+        let root_canonical = self.root_canonical.clone();
+        let mut bundled = self.rewrite_value(
+            root,
+            root_draft,
+            root_uri,
+            &root_canonical,
+            RewriteMode::Root,
+        )?;
+
+        if let Some(root_id) = self.synthetic_root_id.take() {
+            if let Value::Object(obj) = &mut bundled {
+                obj.entry("$id").or_insert(Value::String(root_id));
+            }
+        }
+
+        if hoisted_order.is_empty() {
+            return Ok(bundled);
+        }
+
+        let mut hoisted_entries = Vec::with_capacity(hoisted_order.len());
+        for canonical_uri in &hoisted_order {
+            let emit_uri = self.hoisted_emit_uri[canonical_uri].clone();
+            let (res_doc, res_base, res_draft) = self.lookup_resource_root(canonical_uri)?;
+            let mut embedded = self.rewrite_value(
+                res_doc,
+                res_draft,
+                &res_base,
+                canonical_uri,
+                RewriteMode::Hoisted,
+            )?;
+            if let Value::Object(obj) = &mut embedded {
+                obj.insert("$id".to_string(), Value::String(emit_uri.clone()));
+            }
+            hoisted_entries.push((emit_uri, embedded));
+        }
+
+        let Value::Object(root_obj) = &mut bundled else {
+            return Err(bundle_error(
+                "cannot hoist embedded resources into a non-object root schema",
+            ));
+        };
+        let defs = root_obj
+            .entry("$defs")
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(defs) = defs else {
+            return Err(bundle_error(
+                "$defs must be an object to embed referenced schema resources",
+            ));
+        };
+        for (preferred_key, embedded) in hoisted_entries {
+            let key = unique_def_key(defs, &preferred_key);
+            defs.insert(key, embedded);
+        }
+
+        Ok(bundled)
+    }
+
+    fn analyze_cycles(
+        &mut self,
+        root: &'r Value,
+        root_draft: Draft,
+        root_uri: &Uri<String>,
+    ) -> Result<Vec<String>, ResolveError> {
+        let root_key = TargetKey {
+            resource: self.root_canonical.clone(),
+            fragment: String::new(),
+        };
+        let mut graph = CycleGraph {
+            edges: BTreeMap::new(),
+            expanded: HashMap::new(),
+            targets: HashMap::from([(root_key.clone(), (root, root_uri.clone(), root_draft))]),
+            encounter_order: vec![root_key.clone()],
+            encountered: HashSet::from([root_key.clone()]),
+            queue: VecDeque::from([(root_key, true)]),
+        };
+        let mut hoisted_set: HashSet<String> = HashSet::new();
+        let mut hoisted_order: Vec<String> = Vec::new();
+
+        let cyclic = loop {
+            while let Some((key, include_defs)) = graph.queue.pop_front() {
+                if let Some(&prev) = graph.expanded.get(&key) {
+                    if prev || !include_defs {
+                        continue;
+                    }
+                }
+                graph.expanded.insert(key.clone(), include_defs);
+                let (val, base, draft) = graph.targets[&key].clone();
+                let mut neighbors = Vec::new();
+                self.collect_direct_refs(
+                    val,
+                    draft,
+                    &base,
+                    include_defs,
+                    &mut neighbors,
+                    &mut graph,
+                )?;
+                let entry = graph.edges.entry(key).or_default();
+                for n in neighbors {
+                    if !entry.contains(&n) {
+                        entry.push(n);
+                    }
+                }
+            }
+
+            let cyclic = cyclic_nodes(&graph.edges);
+            let new_hoisted: Vec<String> = graph
+                .encounter_order
+                .iter()
+                .filter(|target| cyclic.contains(*target))
+                .map(|target| target.resource.clone())
+                .filter(|res| {
+                    *res != self.root_canonical
+                        && !self.embedded_in_root.contains(res)
+                        && hoisted_set.insert(res.clone())
+                })
+                .collect();
+            if new_hoisted.is_empty() {
+                break cyclic;
+            }
+            for res in new_hoisted {
+                hoisted_order.push(res.clone());
+                let (res_doc, res_base, res_draft) = self.lookup_resource_root(&res)?;
+                let res_key = TargetKey {
+                    resource: res,
+                    fragment: String::new(),
+                };
+                graph
+                    .targets
+                    .insert(res_key.clone(), (res_doc, res_base, res_draft));
+                if graph.encountered.insert(res_key.clone()) {
+                    graph.encounter_order.push(res_key.clone());
+                }
+                graph.queue.push_back((res_key, true));
+            }
+        };
+
+        // Exclude any resource already nested as an embedded subresource inside
+        // another hoisted resource so its `$id` is emitted only once.
+        let mut nested_in_hoisted = HashSet::new();
+        for res in &hoisted_order {
+            let (res_doc, res_base, _) = self.lookup_resource_root(res)?;
+            let mut _refs = Vec::new();
+            collect_refs_and_ids(
+                res_doc,
+                res_base.as_str(),
+                true,
+                &mut _refs,
+                &mut nested_in_hoisted,
+            )?;
+        }
+        hoisted_order.retain(|res| !nested_in_hoisted.contains(res));
+        self.cyclic_targets = cyclic;
+        self.used_ids.extend(nested_in_hoisted);
+
+        Ok(hoisted_order)
+    }
+
+    fn collect_direct_refs(
+        &self,
+        value: &'r Value,
+        draft: Draft,
+        base_uri: &Uri<String>,
+        include_defs: bool,
+        neighbors: &mut Vec<TargetKey>,
+        graph: &mut CycleGraph<'r>,
+    ) -> Result<(), ResolveError> {
         match value {
             Value::Object(obj) => {
-                if obj.contains_key("$ref") {
-                    let entries: Vec<(String, Value)> = std::mem::take(obj)
-                        .into_iter()
-                        .map(|(k, v)| {
-                            if k == "$ref" {
-                                (INSTANCE_REF_SENTINEL.to_string(), v)
-                            } else {
-                                (k, v)
-                            }
-                        })
-                        .collect();
-                    obj.extend(entries);
+                let next_base = self.subresource_base(value, draft, base_uri)?;
+                if let Some(Value::String(ref_str)) = obj.get("$ref") {
+                    let (target_key, target_val, target_base, target_draft) =
+                        self.resolve_target(ref_str, &next_base)?;
+                    neighbors.push(target_key.clone());
+                    graph.targets.entry(target_key.clone()).or_insert((
+                        target_val,
+                        target_base,
+                        target_draft,
+                    ));
+                    if graph.encountered.insert(target_key.clone()) {
+                        graph.encounter_order.push(target_key.clone());
+                        graph.queue.push_back((target_key, false));
+                    }
                 }
-                obj.values_mut().for_each(rename);
+                for (key, child) in obj {
+                    if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                        continue;
+                    }
+                    if !include_defs && matches!(key.as_str(), "$defs" | "definitions") {
+                        continue;
+                    }
+                    if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                        if let Value::Object(map) = child {
+                            for entry in map.values() {
+                                self.collect_direct_refs(
+                                    entry,
+                                    draft,
+                                    &next_base,
+                                    include_defs,
+                                    neighbors,
+                                    graph,
+                                )?;
+                            }
+                            continue;
+                        }
+                    }
+                    self.collect_direct_refs(
+                        child,
+                        draft,
+                        &next_base,
+                        include_defs,
+                        neighbors,
+                        graph,
+                    )?;
+                }
             }
-            Value::Array(arr) => arr.iter_mut().for_each(rename),
+            Value::Array(arr) => {
+                for child in arr {
+                    self.collect_direct_refs(
+                        child,
+                        draft,
+                        base_uri,
+                        include_defs,
+                        neighbors,
+                        graph,
+                    )?;
+                }
+            }
             _ => {}
         }
+        Ok(())
     }
 
-    reject_sentinels(schema)?;
-    for_each_schema_object_mut(schema, &mut |obj| {
-        for keyword in INSTANCE_DATA_KEYWORDS {
-            if let Some(v) = obj.get_mut(*keyword) {
-                rename(v);
-            }
+    fn assign_emit_uris(&mut self, hoisted_order: &[String]) -> Result<(), ResolveError> {
+        if self.root_has_id {
+            self.used_ids.insert(self.root_canonical.clone());
         }
-    });
-    Ok(())
+        self.used_ids.extend(self.embedded_in_root.iter().cloned());
+
+        let mut declared_flags = Vec::with_capacity(hoisted_order.len());
+        for canonical_uri in hoisted_order {
+            let (doc, _, _) = self.lookup_resource_root(canonical_uri)?;
+            let has_id = doc.get("$id").and_then(Value::as_str).is_some()
+                && !canonical_uri.starts_with("file://");
+            if has_id {
+                self.used_ids.insert(canonical_uri.clone());
+            }
+            declared_flags.push(has_id);
+        }
+
+        for (canonical_uri, has_id) in hoisted_order.iter().zip(declared_flags) {
+            let emit_uri = if has_id {
+                canonical_uri.clone()
+            } else {
+                self.allocate_urn(&urn_stem(canonical_uri))
+            };
+            self.hoisted_emit_uri
+                .insert(canonical_uri.clone(), emit_uri);
+        }
+        Ok(())
+    }
+
+    fn allocate_urn(&mut self, stem: &str) -> String {
+        let mut candidate = format!("urn:ucp-schema:bundle:{stem}");
+        let mut n = 2usize;
+        while !self.used_ids.insert(candidate.clone()) {
+            candidate = format!("urn:ucp-schema:bundle:{stem}-{n}");
+            n += 1;
+        }
+        candidate
+    }
+
+    fn ensure_root_emit_uri(&mut self) -> String {
+        if self.root_has_id {
+            return self.root_canonical.clone();
+        }
+        if let Some(id) = &self.synthetic_root_id {
+            return id.clone();
+        }
+        let id = self.allocate_urn("root");
+        self.synthetic_root_id = Some(id.clone());
+        id
+    }
+
+    fn format_kept_ref(&mut self, target: &TargetKey, output_res: &str) -> String {
+        if target.resource == output_res {
+            return if target.fragment.is_empty() {
+                "#".to_string()
+            } else {
+                format!("#{}", target.fragment)
+            };
+        }
+
+        let target_base = if target.resource == self.root_canonical {
+            self.ensure_root_emit_uri()
+        } else if let Some(uri) = self.hoisted_emit_uri.get(&target.resource) {
+            uri.clone()
+        } else {
+            target.resource.clone()
+        };
+
+        if target.fragment.is_empty() {
+            target_base
+        } else {
+            format!("{target_base}#{}", target.fragment)
+        }
+    }
+
+    fn rewrite_object_entries(
+        &mut self,
+        obj: &'r Map<String, Value>,
+        ref_rewrite: RefRewrite<'_>,
+        draft: Draft,
+        base_uri: &Uri<String>,
+        output_res: &str,
+        mode: RewriteMode,
+    ) -> Result<Map<String, Value>, ResolveError> {
+        let mut out = Map::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "$ref" {
+                match ref_rewrite {
+                    RefRewrite::None => {}
+                    RefRewrite::Omit => continue,
+                    RefRewrite::Replace(uri) => {
+                        out.insert(k.clone(), Value::String(uri.to_string()));
+                        continue;
+                    }
+                }
+            }
+            if mode == RewriteMode::Materialized
+                && matches!(k.as_str(), "$id" | "$schema" | "$defs" | "definitions")
+            {
+                continue;
+            }
+            if k == "$id" && mode == RewriteMode::Hoisted && v.as_str().is_some() {
+                let emit = self
+                    .hoisted_emit_uri
+                    .get(output_res)
+                    .map(String::as_str)
+                    .unwrap_or(output_res);
+                out.insert(k.clone(), Value::String(emit.to_string()));
+                continue;
+            }
+            if INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
+                out.insert(k.clone(), v.clone());
+                continue;
+            }
+            if SCHEMA_MAP_KEYWORDS.contains(&k.as_str()) {
+                if let Value::Object(map) = v {
+                    let mut rewritten_map = Map::with_capacity(map.len());
+                    for (entry_key, entry_val) in map {
+                        rewritten_map.insert(
+                            entry_key.clone(),
+                            self.rewrite_value(entry_val, draft, base_uri, output_res, mode)?,
+                        );
+                    }
+                    out.insert(k.clone(), Value::Object(rewritten_map));
+                    continue;
+                }
+            }
+            out.insert(
+                k.clone(),
+                self.rewrite_value(v, draft, base_uri, output_res, mode)?,
+            );
+        }
+        Ok(out)
+    }
+
+    fn rewrite_value(
+        &mut self,
+        value: &'r Value,
+        draft: Draft,
+        base_uri: &Uri<String>,
+        output_res: &str,
+        mode: RewriteMode,
+    ) -> Result<Value, ResolveError> {
+        match value {
+            Value::Object(obj) => {
+                let next_base = self.subresource_base(value, draft, base_uri)?;
+                let next_output_res = if mode == RewriteMode::Materialized {
+                    output_res.to_string()
+                } else {
+                    self.canonical_uri(next_base.as_str())
+                };
+
+                if let Some(Value::String(ref_str)) = obj.get("$ref") {
+                    let (target_key, target_val, target_base, target_draft) =
+                        self.resolve_target(ref_str, &next_base)?;
+                    let keep_ref = self.cyclic_targets.contains(&target_key)
+                        || (mode == RewriteMode::Hoisted && target_key.resource == next_output_res);
+
+                    if keep_ref {
+                        let rewritten = self.format_kept_ref(&target_key, &next_output_res);
+                        let mut out = self.rewrite_object_entries(
+                            obj,
+                            RefRewrite::Replace(&rewritten),
+                            draft,
+                            &next_base,
+                            &next_output_res,
+                            mode,
+                        )?;
+                        collapse_single_allof(&mut out);
+                        return Ok(Value::Object(out));
+                    }
+
+                    let materialized = self.rewrite_value(
+                        target_val,
+                        target_draft,
+                        &target_base,
+                        &next_output_res,
+                        RewriteMode::Materialized,
+                    )?;
+                    let siblings = self.rewrite_object_entries(
+                        obj,
+                        RefRewrite::Omit,
+                        draft,
+                        &next_base,
+                        &next_output_res,
+                        mode,
+                    )?;
+                    return Ok(merge_materialized_with_siblings(materialized, siblings));
+                }
+
+                let mut out = self.rewrite_object_entries(
+                    obj,
+                    RefRewrite::None,
+                    draft,
+                    &next_base,
+                    &next_output_res,
+                    mode,
+                )?;
+                collapse_single_allof(&mut out);
+                Ok(Value::Object(out))
+            }
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(self.rewrite_value(item, draft, base_uri, output_res, mode)?);
+                }
+                Ok(Value::Array(out))
+            }
+            _ => Ok(value.clone()),
+        }
+    }
 }
 
-/// Inverse of [`mask_instance_refs`], applied blindly: sentinels only exist
-/// where the mask put them.
-fn unmask_instance_refs(value: &mut Value) {
-    match value {
-        Value::Object(obj) => {
-            if obj.contains_key(INSTANCE_REF_SENTINEL) {
-                let entries: Vec<(String, Value)> = std::mem::take(obj)
-                    .into_iter()
-                    .map(|(k, v)| {
-                        if k == INSTANCE_REF_SENTINEL {
-                            ("$ref".to_string(), v)
-                        } else {
-                            (k, v)
-                        }
-                    })
-                    .collect();
-                obj.extend(entries);
+enum RefRewrite<'a> {
+    None,
+    Omit,
+    Replace(&'a str),
+}
+
+/// Return every node in `edges` that lies on at least one directed cycle
+/// (can reach itself in one or more hops).
+fn cyclic_nodes(edges: &BTreeMap<TargetKey, Vec<TargetKey>>) -> HashSet<TargetKey> {
+    edges
+        .keys()
+        .filter(|start| {
+            let mut visited = HashSet::new();
+            let mut stack: Vec<&TargetKey> = edges
+                .get(*start)
+                .map(|ns| ns.iter().collect())
+                .unwrap_or_default();
+            while let Some(node) = stack.pop() {
+                if node == *start {
+                    return true;
+                }
+                if visited.insert(node) {
+                    if let Some(next) = edges.get(node) {
+                        stack.extend(next.iter());
+                    }
+                }
             }
-            obj.values_mut().for_each(unmask_instance_refs);
-        }
-        Value::Array(arr) => arr.iter_mut().for_each(unmask_instance_refs),
-        _ => {}
+            false
+        })
+        .cloned()
+        .collect()
+}
+
+fn urn_stem(uri: &str) -> String {
+    let segment = uri
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("resource");
+    let stem = segment.strip_suffix(".json").unwrap_or(segment);
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "resource".to_string()
+    } else {
+        clean
     }
+}
+
+pub(crate) fn unique_def_key(defs: &Map<String, Value>, preferred: &str) -> String {
+    if !defs.contains_key(preferred) {
+        return preferred.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{preferred}_{n}");
+        if !defs.contains_key(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Merge a materialized `$ref` target with its use-site siblings. Flat-merges
+/// when no constraint keyword conflicts (use-site annotations win); falls back
+/// to `allOf` conjunction when constraints genuinely collide or the target is
+/// a boolean schema.
+fn merge_materialized_with_siblings(
+    materialized: Value,
+    mut siblings: Map<String, Value>,
+) -> Value {
+    if siblings.is_empty() {
+        return materialized;
+    }
+    if let Value::Object(mat_obj) = materialized {
+        let can_merge = mat_obj.iter().all(|(k, v)| {
+            !siblings.contains_key(k) || siblings.get(k) == Some(v) || is_annotation_keyword(k)
+        });
+        if can_merge {
+            for (k, v) in mat_obj {
+                siblings.entry(k).or_insert(v);
+            }
+            collapse_single_allof(&mut siblings);
+            return Value::Object(siblings);
+        }
+        push_allof_branch(&mut siblings, Value::Object(mat_obj));
+    } else {
+        push_allof_branch(&mut siblings, materialized);
+    }
+    Value::Object(siblings)
+}
+
+fn push_allof_branch(obj: &mut Map<String, Value>, branch: Value) {
+    match obj.get_mut("allOf") {
+        Some(Value::Array(branches)) => branches.push(branch),
+        None => {
+            obj.insert("allOf".to_string(), Value::Array(vec![branch]));
+        }
+        Some(_) => {}
+    }
+}
+
+/// Collapse a single-branch `allOf` flat into `obj` when the branch is a
+/// non-empty plain subschema (no `$id`/`$schema`) with no conflicting
+/// constraints.
+fn collapse_single_allof(obj: &mut Map<String, Value>) {
+    let mergeable = match obj.get("allOf") {
+        Some(Value::Array(branches)) if branches.len() == 1 => match &branches[0] {
+            Value::Object(branch) => {
+                !branch.is_empty()
+                    && !branch.contains_key("$id")
+                    && !branch.contains_key("$schema")
+                    && branch.iter().all(|(k, v)| {
+                        k == "allOf"
+                            || !obj.contains_key(k)
+                            || obj.get(k) == Some(v)
+                            || is_annotation_keyword(k)
+                    })
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !mergeable {
+        return;
+    }
+    let Some(Value::Array(mut branches)) = obj.remove("allOf") else {
+        unreachable!("checked above");
+    };
+    let Value::Object(branch) = branches.remove(0) else {
+        unreachable!("checked above");
+    };
+    for (k, v) in branch {
+        obj.entry(k).or_insert(v);
+    }
+}
+
+/// Collect embedded resources (entries in `source_doc["$defs"]` declaring
+/// `$id`) transitively referenced by `subtree` into `into`, deduplicated by
+/// `$id` via `seen_ids`.
+pub(crate) fn collect_referenced_embedded_resources(
+    subtree: &Value,
+    source_doc: &Value,
+    into: &mut Map<String, Value>,
+    seen_ids: &mut HashSet<String>,
+) {
+    let Some(defs) = source_doc.get("$defs").and_then(Value::as_object) else {
+        return;
+    };
+    let by_id: HashMap<&str, &Value> = defs
+        .values()
+        .filter_map(|v| Some((v.get("$id")?.as_str()?, v)))
+        .collect();
+    if by_id.is_empty() {
+        return;
+    }
+
+    let mut queue: VecDeque<&Value> = VecDeque::new();
+    queue.push_back(subtree);
+    while let Some(node) = queue.pop_front() {
+        for_each_schema_object(node, &mut |obj| {
+            let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) else {
+                return;
+            };
+            let target_id = ref_str.split('#').next().unwrap_or("");
+            if target_id.is_empty() {
+                return;
+            }
+            let Some(&res) = by_id.get(target_id) else {
+                return;
+            };
+            if seen_ids.insert(target_id.to_string()) {
+                let key = unique_def_key(into, target_id);
+                into.insert(key, res.clone());
+                queue.push_back(res);
+            }
+        });
+    }
+}
+
+/// Return a clone of `doc` with `$id`-bearing embedded resources removed from
+/// top-level `$defs`, or `None` when none exist. Used before anchoring an
+/// extracted extension so shared embedded resources live once at the composed
+/// root instead of being duplicated inside the anchored source copy.
+pub(crate) fn without_embedded_defs(doc: &Value) -> Option<Value> {
+    let defs = doc.get("$defs")?.as_object()?;
+    let has_embedded = defs
+        .values()
+        .any(|v| v.get("$id").and_then(Value::as_str).is_some());
+    if !has_embedded {
+        return None;
+    }
+    let mut copy = doc.clone();
+    if let Some(copy_defs) = copy.get_mut("$defs").and_then(Value::as_object_mut) {
+        copy_defs.retain(|_, v| v.get("$id").and_then(Value::as_str).is_none());
+    }
+    Some(copy)
 }
 
 /// Visit `schema` and every object reachable from it, *except* subtrees under
@@ -870,132 +1652,8 @@ pub(crate) fn for_each_schema_object(schema: &Value, f: &mut impl FnMut(&Map<Str
     }
 }
 
-/// `{"$ref": R, ...siblings}` → `{"allOf": [{"$ref": R}], ...siblings}`.
-///
-/// Draft 2020-12 evaluates `$ref` siblings conjunctively; upstream
-/// `dereference` replaces the carrying object with the target, dropping
-/// siblings (43 `ucp_*` annotations ride as `$ref` siblings in the UCP
-/// corpus alone). Hoisting makes the conjunction structural before
-/// dereference; `collapse_and_strip` re-merges afterwards. Only schema
-/// positions are visited: `$ref`-shaped instance data stays untouched.
-fn hoist_ref_siblings(value: &mut Value) {
-    for_each_schema_object_mut(value, &mut |obj| {
-        let has_ref = matches!(obj.get("$ref"), Some(Value::String(_)));
-        if !has_ref || obj.len() == 1 {
-            return;
-        }
-        match obj.get_mut("allOf") {
-            None => {
-                let r = obj.remove("$ref").expect("checked above");
-                obj.insert(
-                    "allOf".to_string(),
-                    Value::Array(vec![serde_json::json!({ "$ref": r })]),
-                );
-            }
-            // An authored allOf coexisting with `$ref`: the ref joins the
-            // conjunction as one more branch. Skipping it here would hand
-            // the object to upstream dereference, which replaces it wholesale
-            // and silently drops colliding use-site constraints.
-            Some(Value::Array(_)) => {
-                let r = obj.remove("$ref").expect("checked above");
-                let Some(Value::Array(branches)) = obj.get_mut("allOf") else {
-                    unreachable!("matched above");
-                };
-                branches.push(serde_json::json!({ "$ref": r }));
-            }
-            // Malformed allOf (not an array): leave untouched for the
-            // validator to reject.
-            Some(_) => {}
-        }
-    });
-}
-
-/// Post-dereference cleanup, one guided walk over schema positions:
-/// - merge single-branch `allOf` conjunctions flat when no keyword conflicts
-///   (a one-branch `allOf` is semantically identical to inlining it);
-/// - drop non-root `$id`/`$schema` from subtrees with no retained `$ref`
-///   (nothing needs their base once materialized; §8.1.1 forbids stray
-///   `$schema`); keep them where a retained cyclic `$ref` still resolves
-///   against that base.
-///
-/// Returns whether any schema position at or below this node still carries a
-/// `$ref`, computed bottom-up during the same walk (`$ref`-shaped instance
-/// data does not count).
-fn collapse_and_strip(schema: &mut Value, is_root: bool) -> bool {
-    let Value::Object(_) = schema else {
-        return false;
-    };
-
-    // Children first so nested one-branch allOfs collapse before parents.
-    // Same default-open traversal as the walkers: recurse everywhere except
-    // instance-data subtrees, whose values must survive byte-for-byte.
-    let mut has_ref = false;
-    {
-        let obj = schema.as_object_mut().expect("checked above");
-        for (key, child) in obj.iter_mut() {
-            if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
-                has_ref |= collapse_children(child);
-            }
-        }
-    }
-
-    let obj = schema.as_object_mut().expect("checked above");
-    // Merge {"allOf":[X], ...siblings} flat unless a *constraint* genuinely
-    // conflicts. A branch key merges when it is absent from the parent,
-    // equal-valued, or annotation-class (title, description, ucp_* …) —
-    // where the use site wins, matching how authors annotate `$ref`
-    // occurrences. Only conflicting constraints (e.g. two different
-    // `maximum`s) keep the `allOf` conjunction, which is the Draft 2020-12
-    // sibling semantics. The wrapper's own `allOf` key is being consumed,
-    // so a branch-level `allOf` takes its place rather than colliding.
-    let mergeable = match obj.get("allOf") {
-        Some(Value::Array(branches)) if branches.len() == 1 => match &branches[0] {
-            Value::Object(branch) => {
-                !branch.is_empty()
-                    && branch.iter().all(|(k, v)| {
-                        k == "allOf"
-                            || !obj.contains_key(k)
-                            || obj.get(k) == Some(v)
-                            || is_annotation_keyword(k)
-                    })
-            }
-            _ => false,
-        },
-        _ => false,
-    };
-    if mergeable {
-        let Some(Value::Array(mut branches)) = obj.remove("allOf") else {
-            unreachable!("checked above");
-        };
-        let Value::Object(branch) = branches.remove(0) else {
-            unreachable!("checked above");
-        };
-        for (k, v) in branch {
-            obj.entry(k).or_insert(v);
-        }
-    }
-    has_ref |= obj.contains_key("$ref");
-    if !is_root && !has_ref {
-        obj.remove("$id");
-        obj.remove("$schema");
-    }
-    has_ref
-}
-
-/// Recurse [`collapse_and_strip`] through arrays and objects uniformly,
-/// propagating the retained-`$ref` flag upward.
-fn collapse_children(value: &mut Value) -> bool {
-    match value {
-        Value::Object(_) => collapse_and_strip(value, false),
-        Value::Array(arr) => arr
-            .iter_mut()
-            .fold(false, |acc, v| acc | collapse_children(v)),
-        _ => false,
-    }
-}
-
 /// Keywords that annotate rather than constrain. When a `$ref` use site and
-/// its target both carry one, the use site's copy wins on merge — authors
+/// its target both carry one, the use site's copy wins on merge: authors
 /// annotate the occurrence, and validation outcomes cannot change.
 fn is_annotation_keyword(keyword: &str) -> bool {
     matches!(
@@ -1080,10 +1738,28 @@ pub(crate) fn anchor_to_source(
         return Ok(false);
     }
 
+    let mut existing_ids = HashSet::new();
+    for_each_schema_object(subtree, &mut |obj| {
+        if let Some(id) = obj.get("$id").and_then(Value::as_str) {
+            if id != source_uri {
+                existing_ids.insert(id.to_string());
+            }
+        }
+    });
+
     let mut embedded = source_doc.clone();
     if let Value::Object(doc) = &mut embedded {
         doc.entry("$id")
             .or_insert_with(|| Value::String(source_uri.clone()));
+        if !existing_ids.is_empty() {
+            if let Some(embedded_defs) = doc.get_mut("$defs").and_then(Value::as_object_mut) {
+                embedded_defs.retain(|_, v| {
+                    v.get("$id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| !existing_ids.contains(id))
+                });
+            }
+        }
     }
     let Value::Object(subtree_obj) = subtree else {
         return Ok(false);
