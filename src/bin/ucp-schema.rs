@@ -10,9 +10,9 @@ use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
     detect_direction, extract_capabilities, extract_capabilities_from_profile,
     extract_jsonrpc_payload, generate_openapi, generate_types, lint, load_schema, load_schema_auto,
-    load_schema_str, resolve, select_operation_schema, validate, Capability, CodegenError,
-    ComposeError, DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions,
-    GenerateTypesOptions, ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
+    load_schema_str, resolve, select_operation_schema, validate, CodegenError, ComposeError,
+    DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions, GenerateTypesOptions,
+    ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
 };
 
 #[cfg(feature = "remote")]
@@ -507,21 +507,6 @@ fn run_compose(args: ComposeArgs) -> Result<(), u8> {
     write_json_output(&schema, args.output, args.pretty)
 }
 
-fn compose_profile_capabilities(
-    capabilities: &[Capability],
-    config: &SchemaBaseConfig,
-    verbose: bool,
-    json_output: bool,
-) -> Result<serde_json::Value, u8> {
-    if verbose {
-        eprintln!(
-            "[compose] composing {} capability schemas from profile",
-            capabilities.len()
-        );
-    }
-    compose_schema(capabilities, config).map_err(cli_err(json_output))
-}
-
 fn bundle_explicit_schema_refs(
     schema: &mut serde_json::Value,
     source: &str,
@@ -581,8 +566,14 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
 
         let capabilities =
             extract_capabilities_from_profile(profile, &config).map_err(cli_err(json_output))?;
-        let schema =
-            compose_profile_capabilities(&capabilities, &config, args.verbose, json_output)?;
+
+        if args.verbose {
+            eprintln!(
+                "[compose] composing {} capability schemas from profile",
+                capabilities.len()
+            );
+        }
+        let schema = compose_schema(&capabilities, &config).map_err(cli_err(json_output))?;
 
         (schema, payload_file, direction)
     } else if let Some(ref source) = args.schema {
@@ -650,12 +641,14 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
                 let (nested_payload, _key) = extract_jsonrpc_payload(&payload_file, &capabilities)
                     .map_err(cli_err(json_output))?;
 
-                let schema = compose_profile_capabilities(
-                    &capabilities,
-                    &config,
-                    args.verbose,
-                    json_output,
-                )?;
+                if args.verbose {
+                    eprintln!(
+                        "[compose] composing {} capability schemas from profile",
+                        capabilities.len()
+                    );
+                }
+                let schema =
+                    compose_schema(&capabilities, &config).map_err(cli_err(json_output))?;
 
                 (schema, nested_payload.clone(), direction)
             }
