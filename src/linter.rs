@@ -847,6 +847,29 @@ mod tests {
         assert!(hits.iter().all(|d| d.severity == Severity::Warning));
     }
 
+    // Instance data is the exception, and not because of where it sits: a
+    // `ucp_*` key inside `const`/`enum`/`default`/`examples` is a value the
+    // schema matches against, not a key in the schema at all. Reported as
+    // E005 before this traversal skipped it.
+    #[test]
+    fn ucp_keys_inside_instance_data_are_payload() {
+        let result = lint_json(
+            r#"{
+                "$id": "https://example.test/payload.json",
+                "type": "object",
+                "properties": {
+                    "template": { "const": { "ucp_request": 12345 } },
+                    "choice": { "enum": [{ "ucp_whatever": true }] }
+                }
+            }"#,
+        );
+        assert!(
+            result.diagnostics.is_empty(),
+            "instance data is not schema keys: {:?}",
+            result.diagnostics
+        );
+    }
+
     #[test]
     fn schema_map_w007_emits_before_descending_and_on_non_objects() {
         let result = lint_json(
@@ -885,29 +908,6 @@ mod tests {
         );
         assert_eq!(result.status, FileStatus::Ok);
         assert!(result.diagnostics.is_empty());
-    }
-
-    // Instance data is the exception, and not because of where it sits: a
-    // `ucp_*` key inside `const`/`enum`/`default`/`examples` is a value the
-    // schema matches against, not a key in the schema at all. Reported as
-    // E005 before this traversal skipped it.
-    #[test]
-    fn ucp_keys_inside_instance_data_are_payload() {
-        let result = lint_json(
-            r#"{
-                "$id": "https://example.test/payload.json",
-                "type": "object",
-                "properties": {
-                    "template": { "const": { "ucp_request": 12345 } },
-                    "choice": { "enum": [{ "ucp_whatever": true }] }
-                }
-            }"#,
-        );
-        assert!(
-            result.diagnostics.is_empty(),
-            "instance data is not schema keys: {:?}",
-            result.diagnostics
-        );
     }
 
     #[test]
