@@ -162,12 +162,16 @@ def main() -> int:
 
     def handle_tools_call(params: dict[str, Any]) -> dict[str, Any]:
         tname = params.get("name")
-        targs = params.get("arguments") or {}
+        targs = params.get("arguments")
+        if not isinstance(targs, dict):
+            targs = {}
         if tname == GRADER_TOOL_NAME:
             payload = grade_observed(fixtures, targs)
-            text = json.dumps(payload, indent=2)
-        else:
-            text = json.dumps({"tool": tname, "received_arguments": targs})
+            res: dict[str, Any] = {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}]}
+            if "error" in payload:
+                res["isError"] = True
+            return res
+        text = json.dumps({"tool": tname, "received_arguments": targs})
         return {"content": [{"type": "text", "text": text}]}
 
     for line in sys.stdin:
@@ -178,11 +182,14 @@ def main() -> int:
             req = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(req, dict):
+            continue
         req_id = req.get("id")
         if req_id is None:
             continue
         method = req.get("method")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        params = raw_params if isinstance(raw_params, dict) else {}
 
         if method == "initialize":
             _send({"jsonrpc": "2.0", "id": req_id, "result": handle_initialize(params)})

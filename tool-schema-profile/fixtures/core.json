@@ -5,7 +5,7 @@
     {
       "id": "C01-flat-primitives",
       "corpus": "core",
-      "description": "Flat root object with all Core v1 primitives, required vs optional.",
+      "description": "Flat root object with all ucp-tool-core primitives, required vs optional.",
       "tool": {
         "name": "create_task",
         "description": "Create a generic task.",
@@ -237,7 +237,7 @@
     {
       "id": "C04-single-value-enum",
       "corpus": "core",
-      "description": "Canonical Core v1 single-value literal using enum:[v] rather than const.",
+      "description": "Canonical ucp-tool-core single-value literal using enum:[v] rather than const.",
       "tool": {
         "name": "ping_protocol",
         "description": "Ping with protocol version literal.",
@@ -274,7 +274,7 @@
     {
       "id": "C05-nullable-anyof",
       "corpus": "core",
-      "description": "Canonical Core v1 nullability via anyOf:[T, null] isolated from scalar bounds.",
+      "description": "Canonical ucp-tool-core nullability via anyOf:[T, null] isolated from scalar bounds.",
       "tool": {
         "name": "update_note",
         "description": "Update an optional/nullable note.",
@@ -924,7 +924,7 @@
       }
     },
     {
-      "id": "R05-defs-escaped-pointer",
+      "id": "R04-defs-escaped-pointer",
       "corpus": "core",
       "capability_tag": "local-defs",
       "description": "RFC 6901 escaped JSON Pointer #/$defs/ns~1Item.",
@@ -971,7 +971,7 @@
       }
     },
     {
-      "id": "R06-defs-shared-dag-expansion",
+      "id": "R05-defs-shared-dag-expansion",
       "corpus": "core",
       "capability_tag": "local-defs",
       "description": "Acyclic 2-level DAG (Node -> Leaf referenced 4 times) testing bounded expansion.",

@@ -9,6 +9,7 @@ categories = ["development-tools", "web-programming"]
 rust-version = "1.85"
 readme = "README.md"
 repository = "https://github.com/Universal-Commerce-Protocol/ucp-schema"
+exclude = ["tool-schema-profile/*.py"]
 
 [lib]
 name = "ucp_schema"

@@ -88,6 +88,14 @@ fn unescape_pointer_token(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
 
+fn escape_pointer_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+fn pointer_path(path: &str, token: &str) -> String {
+    format!("{}/{}", path, escape_pointer_token(token))
+}
+
 /// Lint one JSON Schema against the `ucp-tool-core` baseline profile (including bounded
 /// acyclic local `#/$defs/<escaped-name>` references). Returns a list of diagnostic strings;
 /// empty means conformant.
@@ -273,36 +281,55 @@ fn lint_node(
         }
     }
 
+    if let Some(desc) = obj.get("description") {
+        if !desc.is_string() {
+            errors.push(format!("{loc}: `description` must be a string"));
+        }
+    }
+
+    if let Some(schema_uri) = obj.get("$schema") {
+        if !schema_uri.is_string() {
+            errors.push(format!("{loc}: `$schema` must be a string"));
+        }
+    }
+
     if let Some(ap) = obj.get("additionalProperties") {
         if !ap.is_boolean() {
             errors.push(format!("{loc}: `additionalProperties` must be boolean"));
         }
     }
 
-    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
-        for (pk, pv) in props {
-            if !is_portable_property_key(pk) {
-                errors.push(format!(
-                    "{path}/properties/{pk}: key violates portable identifier rule"
-                ));
+    if let Some(props_val) = obj.get("properties") {
+        match props_val.as_object() {
+            None => errors.push(format!("{loc}: `properties` must be a JSON object")),
+            Some(props) => {
+                let props_path = pointer_path(path, "properties");
+                for (pk, pv) in props {
+                    let prop_path = pointer_path(&props_path, pk);
+                    if !is_portable_property_key(pk) {
+                        errors.push(format!(
+                            "{prop_path}: key violates portable identifier rule"
+                        ));
+                    }
+                    lint_node(
+                        pv,
+                        &prop_path,
+                        false,
+                        root_defs,
+                        total_ref_count,
+                        enclosing_def,
+                        def_edges,
+                        errors,
+                    );
+                }
             }
-            lint_node(
-                pv,
-                &format!("{path}/properties/{pk}"),
-                false,
-                root_defs,
-                total_ref_count,
-                enclosing_def,
-                def_edges,
-                errors,
-            );
         }
     }
 
     if let Some(items) = obj.get("items") {
         lint_node(
             items,
-            &format!("{path}/items"),
+            &pointer_path(path, "items"),
             false,
             root_defs,
             total_ref_count,
@@ -313,10 +340,11 @@ fn lint_node(
     }
 
     if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
+        let anyof_path = pointer_path(path, "anyOf");
         for (i, br) in branches.iter().enumerate() {
             lint_node(
                 br,
-                &format!("{path}/anyOf/{i}"),
+                &format!("{anyof_path}/{i}"),
                 false,
                 root_defs,
                 total_ref_count,
@@ -332,7 +360,7 @@ fn lint_node(
             for (dk, dv) in defs {
                 lint_node(
                     dv,
-                    &format!("/$defs/{dk}"),
+                    &pointer_path("/$defs", dk),
                     false,
                     root_defs,
                     total_ref_count,
@@ -515,6 +543,38 @@ fn host_profile_linter_mutation_checks() {
             "non_scalar_enum",
             json!({ "type": "object", "properties": { "obj": { "enum": [{ "a": 1 }] } } }),
         ),
+        (
+            "nested_non_object_properties",
+            json!({ "type": "object", "properties": { "nested": { "type": "object", "properties": [] } } }),
+        ),
+        (
+            "non_string_description",
+            json!({ "type": "object", "properties": { "a": { "type": "string", "description": 42 } } }),
+        ),
+        (
+            "non_string_schema_uri",
+            json!({ "$schema": 123, "type": "object", "properties": {} }),
+        ),
+        (
+            "ref_count_over_16",
+            json!({
+                "type": "object",
+                "properties": (0..17).map(|i| (format!("p{i}"), json!({ "$ref": "#/$defs/Leaf" }))).collect::<Map<String, Value>>(),
+                "$defs": { "Leaf": { "type": "string" } }
+            }),
+        ),
+        (
+            "ref_chain_depth_over_2",
+            json!({
+                "type": "object",
+                "properties": { "a": { "$ref": "#/$defs/A" } },
+                "$defs": {
+                    "A": { "type": "object", "properties": { "b": { "$ref": "#/$defs/B" } } },
+                    "B": { "type": "object", "properties": { "c": { "$ref": "#/$defs/C" } } },
+                    "C": { "type": "string" }
+                }
+            }),
+        ),
     ];
 
     for (label, schema) in invalid_cases {
@@ -524,4 +584,18 @@ fn host_profile_linter_mutation_checks() {
             "mutation `{label}` must be rejected by core linter"
         );
     }
+
+    // Verify RFC 6901 escaping in diagnostic paths for `$defs` keys containing `/` or `~`.
+    let escaped_err_schema = json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/ns~1Bad~0Def" } },
+        "$defs": { "ns/Bad~Def": { "type": "string", "const": "bad" } }
+    });
+    let escaped_errs = lint_ucp_tool_core(&escaped_err_schema);
+    assert!(
+        escaped_errs
+            .iter()
+            .any(|e| e.starts_with("/$defs/ns~1Bad~0Def:")),
+        "expected RFC 6901 escaped def path in diagnostics: {escaped_errs:?}"
+    );
 }

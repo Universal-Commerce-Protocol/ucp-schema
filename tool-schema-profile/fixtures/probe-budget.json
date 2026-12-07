@@ -5,7 +5,7 @@
     {
       "id": "P14-budget-deep-under-5kb",
       "corpus": "probe-budget",
-      "description": "Budget probe: valid 6-level nested Core v1 schema ~4,750 B (below Codex 5,000 B cliff).",
+      "description": "Budget probe: valid 6-level nested ucp-tool-core schema ~4,750 B (below Codex 5,000 B cliff).",
       "tool": {
         "name": "deep_under_5kb",
         "description": "Deep nested schema under 5 KB.",
@@ -244,7 +244,7 @@
     {
       "id": "P15-budget-deep-over-5kb",
       "corpus": "probe-budget",
-      "description": "Budget probe: valid 6-level nested Core v1 schema ~6,400 B (triggers Codex 5 KB lossy cliff).",
+      "description": "Budget probe: valid 6-level nested ucp-tool-core schema ~6,400 B (triggers Codex 5 KB lossy cliff).",
       "tool": {
         "name": "deep_over_5kb",
         "description": "Deep nested schema over 5 KB.",
@@ -539,7 +539,7 @@
     {
       "id": "P17-budget-deep-linear-ts",
       "corpus": "probe-budget",
-      "description": "Budget probe: 10-level deeply nested Core v1 schema (~7-8 KB rendered TS, well under 16 KB cap) testing O(output_size) vs O(depth*size) TS collapse.",
+      "description": "Budget probe: 10-level deeply nested ucp-tool-core schema (~7-8 KB rendered TS, well under 16 KB cap) testing O(output_size) vs O(depth*size) TS collapse.",
       "tool": {
         "name": "deep_linear_ts",
         "description": "Deep 10-level nested schema under 16 KB TS budget.",

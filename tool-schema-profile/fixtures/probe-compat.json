@@ -3,51 +3,6 @@
   "corpus": "probe-compat",
   "fixtures": [
     {
-      "id": "P16-defs-with-default-sibling",
-      "corpus": "probe-compat",
-      "description": "Diagnostic: $ref with sibling default (out of strict local-defs-v1; Hermes strips default, Moonshot strips all siblings).",
-      "tool": {
-        "name": "query_window",
-        "description": "Query a time window.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {
-            "unit": {
-              "$ref": "#/$defs/TimeUnit",
-              "description": "Window granularity.",
-              "default": "day"
-            }
-          },
-          "$defs": {
-            "TimeUnit": {
-              "type": "string",
-              "enum": ["hour", "day", "week"]
-            }
-          }
-        }
-      },
-      "assertions": {
-        "expected_keys_anywhere": ["unit"],
-        "expected_literals_anywhere": ["hour", "day", "week"],
-        "descriptions": {
-          "/properties/unit": "Window granularity."
-        }
-      },
-      "witnesses": {
-        "valid": [
-          {},
-          {
-            "unit": "day"
-          }
-        ],
-        "invalid": [
-          {
-            "unit": "year"
-          }
-        ]
-      }
-    },
-    {
       "id": "P01-const-literal",
       "corpus": "probe-compat",
       "description": "Draft 2020-12 const literal (Google parametersJsonSchema undocumented; Pi/Codex rewrite to enum).",
@@ -523,6 +478,51 @@
               "id": "1",
               "url": "https://example.com"
             }
+          }
+        ]
+      }
+    },
+    {
+      "id": "P16-defs-with-default-sibling",
+      "corpus": "probe-compat",
+      "description": "Diagnostic: $ref with sibling default (out of strict ucp-tool-core; Hermes strips default, Moonshot strips all siblings).",
+      "tool": {
+        "name": "query_window",
+        "description": "Query a time window.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "unit": {
+              "$ref": "#/$defs/TimeUnit",
+              "description": "Window granularity.",
+              "default": "day"
+            }
+          },
+          "$defs": {
+            "TimeUnit": {
+              "type": "string",
+              "enum": ["hour", "day", "week"]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["unit"],
+        "expected_literals_anywhere": ["hour", "day", "week"],
+        "descriptions": {
+          "/properties/unit": "Window granularity."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {},
+          {
+            "unit": "day"
+          }
+        ],
+        "invalid": [
+          {
+            "unit": "year"
           }
         ]
       }

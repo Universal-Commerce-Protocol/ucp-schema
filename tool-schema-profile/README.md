@@ -299,9 +299,10 @@ Every `fixture × route` run reports one of five verdicts: `ACCEPT_EXACT`, `ACCE
 ## Maintainer Self-Checks
 
 ```bash
-# Verify Draft 2020-12 compilation, all valid/invalid witnesses, core linter, and 10 linter mutation checks
+# Verify Draft 2020-12 compilation, all valid/invalid witnesses, core linter, and linter mutation tests
 cargo test --test tool_schema_profile_test
 
-# Run offline grader self-demo
-python3 tool-schema-profile/verify.py --demo
+# Run Python grader/MCP-server unit tests and offline self-demo
+python3 -B -m unittest discover -s tool-schema-profile -p 'test_*.py' -v
+python3 -B tool-schema-profile/verify.py --demo
 ```

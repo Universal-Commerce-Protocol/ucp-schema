@@ -970,6 +970,13 @@ fn check_authoring_hygiene(
     is_root: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if let Value::Array(arr) = node {
+        for (i, item) in arr.iter().enumerate() {
+            let child_path = format!("{path}/{i}");
+            check_authoring_hygiene(item, file, &child_path, false, diagnostics);
+        }
+        return;
+    }
     let Some(obj) = node.as_object() else {
         return;
     };
@@ -1069,78 +1076,44 @@ fn check_authoring_hygiene(
         }
     }
 
-    // Recurse strictly through JSON Schema schema-valued positions (never instance-data maps)
-    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
-        let props_path = pointer_path(path, "properties");
-        for (pk, pv) in props {
-            let prop_path = pointer_path(&props_path, pk);
-            if !is_portable_property_key(pk) {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Warning,
-                    code: "W010".to_string(),
-                    file: file.to_path_buf(),
-                    path: prop_path.clone(),
-                    message: format!(
-                        "property key \"{}\" violates portable identifier rule ^[a-zA-Z_][a-zA-Z0-9_.-]{{0,63}}$",
-                        pk
-                    ),
-                });
-            }
-            check_authoring_hygiene(pv, file, &prop_path, false, diagnostics);
+    // Default-open traversal matching `check_refs` / `src/loader.rs::for_each_schema_object_mut`
+    // so capability container schemas (`$defs/<cap>/{platform_schema,business_schema,...}`)
+    // and embedded-transport method schemas are covered without treating schema-map entry
+    // names or instance data as schema keywords.
+    for (key, val) in obj {
+        if INSTANCE_DATA_KEYWORDS.contains(&key.as_str())
+            || matches!(
+                key.as_str(),
+                "requires" | "ucp_request" | "ucp_response" | "dependentRequired"
+            )
+        {
+            continue;
         }
-    }
-
-    for map_key in [
-        "$defs",
-        "definitions",
-        "patternProperties",
-        "dependentSchemas",
-    ] {
-        if let Some(map) = obj.get(map_key).and_then(Value::as_object) {
-            let map_path = pointer_path(path, map_key);
-            for (k, v) in map {
-                check_authoring_hygiene(v, file, &pointer_path(&map_path, k), false, diagnostics);
+        let child_path = pointer_path(path, key);
+        if matches!(
+            key.as_str(),
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+        ) {
+            if let Value::Object(schemas) = val {
+                for (name, schema) in schemas {
+                    let schema_path = pointer_path(&child_path, name);
+                    if key == "properties" && !is_portable_property_key(name) {
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Warning,
+                            code: "W010".to_string(),
+                            file: file.to_path_buf(),
+                            path: schema_path.clone(),
+                            message: format!(
+                                "property key \"{}\" violates portable identifier rule ^[a-zA-Z_][a-zA-Z0-9_.-]{{0,63}}$",
+                                name
+                            ),
+                        });
+                    }
+                    check_authoring_hygiene(schema, file, &schema_path, false, diagnostics);
+                }
             }
-        }
-    }
-
-    for list_key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-        if let Some(arr) = obj.get(list_key).and_then(Value::as_array) {
-            let list_path = pointer_path(path, list_key);
-            for (i, item) in arr.iter().enumerate() {
-                check_authoring_hygiene(
-                    item,
-                    file,
-                    &pointer_path(&list_path, &i.to_string()),
-                    false,
-                    diagnostics,
-                );
-            }
-        }
-    }
-
-    for single_key in [
-        "items",
-        "additionalProperties",
-        "unevaluatedProperties",
-        "unevaluatedItems",
-        "contains",
-        "not",
-        "if",
-        "then",
-        "else",
-        "propertyNames",
-    ] {
-        if let Some(sub) = obj.get(single_key) {
-            if sub.is_object() {
-                check_authoring_hygiene(
-                    sub,
-                    file,
-                    &pointer_path(path, single_key),
-                    false,
-                    diagnostics,
-                );
-            }
+        } else {
+            check_authoring_hygiene(val, file, &child_path, false, diagnostics);
         }
     }
 }
@@ -2386,6 +2359,49 @@ mod tests {
             FileStatus::Ok,
             "unexpected alias diagnostics: {:?}",
             alias_res.diagnostics
+        );
+    }
+
+    #[test]
+    fn lint_authoring_hygiene_descends_into_capability_containers() {
+        let mut container = NamedTempFile::new().unwrap();
+        writeln!(
+            container,
+            r##"{{
+            "$id": "https://example.com/container.json",
+            "$defs": {{
+                "dev.example.cap": {{
+                    "business_schema": {{
+                        "type": "object",
+                        "properties": {{ "a": {{ "type": "string" }} }},
+                        "anyOf": [{{ "required": ["a"] }}]
+                    }},
+                    "platform_schema": {{
+                        "allOf": [{{
+                            "if": {{ "properties": {{ "mode": {{ "const": "x" }} }} }},
+                            "then": {{ "properties": {{ "v": {{ "type": "string" }} }} }}
+                        }}]
+                    }}
+                }}
+            }}
+        }}"##
+        )
+        .unwrap();
+
+        let res = lint_file(container.path(), container.path().parent().unwrap());
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "W013" && d.path.contains("business_schema")),
+            "expected W013 inside business_schema container: {:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "W008" && d.path.contains("platform_schema")),
+            "expected W008 inside platform_schema container: {:?}",
+            res.diagnostics
         );
     }
 }

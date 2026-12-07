@@ -32,12 +32,14 @@ if str(HERE) not in sys.path:
 from _schema import (  # noqa: E402
     CORPUS_ORDER,
     DEFAULT_FIXTURES_DIR,
+    collect_literal_values,
     collect_property_keys,
     deref_node,
     find_dangling_refs,
     find_keywords,
+    iter_property_keys,
     load_fixtures,
-    resolve_ptr,
+    resolve_schema_ptr,
 )
 
 try:
@@ -55,11 +57,36 @@ class GradeResult(NamedTuple):
 
 
 def _ts_has_key(ts: str, key: str) -> bool:
-    return any(p in ts for p in (f"{key}?:", f"{key}:", f'"{key}"?:', f'"{key}":', f"'{key}'?:", f"'{key}':"))
+    """Boundary-aware TypeScript property lookup (prevents suffix collisions like `id` in `handler_id`)."""
+    escaped = re.escape(key)
+    pattern = rf"(?<![A-Za-z0-9_$])(?:\"{escaped}\"|'{escaped}'|{escaped})\s*\??\s*:"
+    return re.search(pattern, ts) is not None
+
+
+def _ts_single_quoted(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
+    return f"'{escaped}'"
+
+
+def _ts_has_literal(ts: str, val: Any) -> bool:
+    """Match JSON/TS scalar literals, accepting both double- and single-quoted TypeScript strings."""
+    if isinstance(val, str):
+        return json.dumps(val) in ts or _ts_single_quoted(val) in ts
+    lit = json.dumps(val)
+    return re.search(rf"(?<![A-Za-z0-9_$]){re.escape(lit)}(?![A-Za-z0-9_$])", ts) is not None
 
 
 def _exact_json_eq(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
+
+
+def _scalar_multiset(values: list[Any]) -> Counter[tuple[type, Any]] | None:
+    counts: Counter[tuple[type, Any]] = Counter()
+    for val in values:
+        if isinstance(val, (dict, list)):
+            return None
+        counts[(type(val), val)] += 1
+    return counts
 
 
 def _expected_keys(fix: dict[str, Any]) -> set[str]:
@@ -81,11 +108,9 @@ def _check_provider_rules(provider: str, schema: dict[str, Any]) -> tuple[list[s
                 omissions.append(f"ANTHROPIC_400: root `{bad}` rejected by Messages API")
         if find_keywords(schema, {"nullable"}):
             mutations.append("ANTHROPIC_MUTATION: leaked OpenAPI `nullable:true` into Anthropic payload")
-        props = schema.get("properties")
-        if isinstance(props, dict):
-            for key in props:
-                if not _ANTHROPIC_KEY_RE.match(key):
-                    omissions.append(f"ANTHROPIC_400: invalid top-level key `{key[:32]}`")
+        for prop_path, key in iter_property_keys(schema):
+            if not _ANTHROPIC_KEY_RE.match(key):
+                omissions.append(f"ANTHROPIC_400: invalid key `{key[:32]}` at `{prop_path}`")
     elif provider == "gemini":
         undoc = find_keywords(schema, _GEMINI_UNDOCUMENTED)
         if undoc:
@@ -110,10 +135,10 @@ def _grade_typescript(fix: dict[str, Any], rec: dict[str, Any]) -> GradeResult:
             omissions.append(f"TS dropped property `{key}`")
     for ptr, vals in assertions.get("enums", {}).items():
         for val in vals:
-            if json.dumps(val) not in ts:
+            if not _ts_has_literal(ts, val):
                 mutations.append(f"TS lost enum literal {json.dumps(val)} at `{ptr}`")
     for lit in assertions.get("expected_literals_anywhere", []):
-        if json.dumps(lit) not in ts:
+        if not _ts_has_literal(ts, lit):
             mutations.append(f"TS lost literal {json.dumps(lit)}")
     if rec.get("signature") is not None:
         for ptr, desc in assertions.get("descriptions", {}).items():
@@ -167,6 +192,10 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
     if rec.get("lossy"):
         omissions.append("host triggered lossy schema compaction")
 
+    if assertions.get("root_object"):
+        if schema.get("type") != "object" or not isinstance(schema.get("properties"), dict):
+            mutations.append("root must preserve `type: \"object\"` and `properties` object")
+
     dangling = find_dangling_refs(schema)
     if dangling:
         omissions.append(f"dangling $ref: {dangling}")
@@ -177,33 +206,51 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
     if dropped:
         omissions.append(f"dropped properties: {dropped}")
 
+    expected_lits = assertions.get("expected_literals_anywhere", [])
+    if expected_lits:
+        found_lits: list[Any] = []
+        collect_literal_values(schema, found_lits)
+        for lit in expected_lits:
+            if not any(_exact_json_eq(lit, got) for got in found_lits):
+                omissions.append(f"dropped literal {json.dumps(lit)}")
+
     for ptr in assertions.get("required_paths", []):
-        if not resolve_ptr(schema, ptr)[0]:
+        if not resolve_schema_ptr(schema, ptr)[0]:
             omissions.append(f"missing path `{ptr}`")
 
     for ptr, reqs in assertions.get("required_lists", {}).items():
-        ok, node = resolve_ptr(schema, ptr)
+        ok, node = resolve_schema_ptr(schema, ptr)
         node = deref_node(schema, node) if ok else None
         if not isinstance(node, dict):
             omissions.append(f"missing object at `{ptr}`")
             continue
-        missing_req = [r for r in reqs if r not in set(node.get("required", []))]
+        raw_req = node.get("required")
+        if not isinstance(raw_req, list) or not all(isinstance(r, str) for r in raw_req):
+            mutations.append(f"invalid non-list `required` at `{ptr}` (got {raw_req!r})")
+            continue
+        missing_req = [r for r in reqs if r not in set(raw_req)]
         if missing_req:
             mutations.append(f"dropped required {missing_req} at `{ptr}`")
 
     for ptr, vals in assertions.get("enums", {}).items():
-        ok, node = resolve_ptr(schema, ptr)
+        ok, node = resolve_schema_ptr(schema, ptr)
         node = deref_node(schema, node) if ok else None
         if not isinstance(node, dict) or "enum" not in node:
             omissions.append(f"dropped enum at `{ptr}`")
             continue
         got = node["enum"]
-        if len(got) != len(vals) or not all(_exact_json_eq(a, b) for a, b in zip(got, vals)):
+        if not isinstance(got, list):
+            mutations.append(f"non-list `enum` at `{ptr}` (got {got!r})")
+            continue
+        exp_ms = _scalar_multiset(vals)
+        got_ms = _scalar_multiset(got)
+        if exp_ms is None or got_ms is None or got_ms != exp_ms:
             mutations.append(f"mutated enum at `{ptr}`: expected {vals!r}, got {got!r}")
 
     for ptr in assertions.get("nullable_paths", []):
-        ok, node = resolve_ptr(schema, ptr)
-        if not ok or not isinstance(node, dict):
+        ok, node = resolve_schema_ptr(schema, ptr)
+        node = deref_node(schema, node) if ok else None
+        if not isinstance(node, dict):
             omissions.append(f"missing nullable node `{ptr}`")
             continue
         has_anyof_null = isinstance(node.get("anyOf"), list) and any(
@@ -220,7 +267,7 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
                 transforms.append(f"nullable:true rewrite at `{ptr}`")
 
     for ptr, expected_desc in assertions.get("descriptions", {}).items():
-        ok, node = resolve_ptr(schema, ptr)
+        ok, node = resolve_schema_ptr(schema, ptr)
         if not ok or not isinstance(node, dict):
             omissions.append(f"missing described node `{ptr}`")
             continue
@@ -229,19 +276,39 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
 
     fb = assertions.get("def_site_description_fallback")
     if fb:
-        ok, node = resolve_ptr(schema, fb["path"])
+        ok, node = resolve_schema_ptr(schema, fb["path"])
         eff = deref_node(schema, node) if ok and isinstance(node, dict) else None
         if not isinstance(eff, dict) or eff.get("description") != fb["expected"]:
             mutations.append(f"lost def-site description fallback at `{fb['path']}`")
 
     for ptr in assertions.get("open_object_paths", []):
-        ok, node = resolve_ptr(schema, ptr)
-        if ok and isinstance(node, dict) and node.get("additionalProperties") is False:
+        ok, node = resolve_schema_ptr(schema, ptr)
+        node = deref_node(schema, node) if ok else None
+        if not isinstance(node, dict):
+            omissions.append(f"missing open object at `{ptr}`")
+        elif node.get("additionalProperties") is False:
             mutations.append(f"silently closed open object at `{ptr}`")
+
     for ptr in assertions.get("closed_object_paths", []):
-        ok, node = resolve_ptr(schema, ptr)
-        if ok and isinstance(node, dict) and node.get("additionalProperties") is not False:
+        ok, node = resolve_schema_ptr(schema, ptr)
+        node = deref_node(schema, node) if ok else None
+        if not isinstance(node, dict):
+            omissions.append(f"missing closed object at `{ptr}`")
+        elif node.get("additionalProperties") is not False:
             mutations.append(f"silently opened closed object at `{ptr}`")
+
+    prune_ptr = assertions.get("check_dangling_required_pruned")
+    if prune_ptr:
+        ok, node = resolve_schema_ptr(schema, prune_ptr)
+        node = deref_node(schema, node) if ok else None
+        raw_ok, raw_node = resolve_schema_ptr(raw_schema, prune_ptr)
+        expected_req = raw_node.get("required", []) if raw_ok and isinstance(raw_node, dict) else []
+        if not isinstance(node, dict):
+            omissions.append(f"missing node at `{prune_ptr}`")
+        else:
+            got_req = node.get("required")
+            if not isinstance(got_req, list) or any(r not in got_req for r in expected_req):
+                mutations.append(f"silently pruned `required` at `{prune_ptr}` (expected {expected_req!r}, got {got_req!r})")
 
     prov_omissions, prov_mutations = _check_provider_rules(provider, schema)
     omissions.extend(prov_omissions)
