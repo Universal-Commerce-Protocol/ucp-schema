@@ -72,13 +72,17 @@ def grade_observed(fixtures: list[dict[str, Any]], args: dict[str, Any]) -> dict
         return {"error": "expected `observed` array"}
 
     by_name: dict[str, dict[str, Any]] = {}
-    for entry in observed_list:
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-            raw_name = entry["name"].strip()
-            by_name[raw_name] = entry
-            for sep in ("__", "/", ":", "."):
-                if sep in raw_name:
-                    by_name.setdefault(raw_name.rsplit(sep, 1)[-1], entry)
+    for idx, entry in enumerate(observed_list):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            return {"error": f"observed[{idx}] must be an object with string `name`"}
+        raw_keys = entry.get("keys")
+        if not isinstance(raw_keys, list) or not all(isinstance(k, str) for k in raw_keys):
+            return {"error": f"observed[{idx}].keys must be an array of strings"}
+        raw_name = entry["name"].strip()
+        by_name[raw_name] = entry
+        for sep in ("__", "/", ":", "."):
+            if sep in raw_name:
+                by_name.setdefault(raw_name.rsplit(sep, 1)[-1], entry)
 
     missing_tools: list[str] = []
     collapsed_tools: list[str] = []
@@ -87,9 +91,11 @@ def grade_observed(fixtures: list[dict[str, Any]], args: dict[str, Any]) -> dict
 
     for fix in fixtures:
         tname = fix["tool"]["name"]
-        exp_keys: set[str] = set(fix.get("assertions", {}).get("expected_keys_anywhere", []))
-        if not exp_keys:
-            collect_property_keys(fix["tool"]["inputSchema"], exp_keys)
+        exp_keys: set[str] = set()
+        collect_property_keys(fix["tool"]["inputSchema"], exp_keys)
+        explicit = fix.get("assertions", {}).get("expected_keys_anywhere")
+        if explicit:
+            exp_keys.update(explicit)
 
         obs = by_name.get(tname)
         label = f"{fix['id']} ({tname})"
@@ -99,7 +105,7 @@ def grade_observed(fixtures: list[dict[str, Any]], args: dict[str, Any]) -> dict
         if obs.get("collapsed_to_unknown") is True and exp_keys:
             collapsed_tools.append(label)
             continue
-        seen_keys = {k for k in (obs.get("keys") or []) if isinstance(k, str)}
+        seen_keys = set(obs["keys"])
         dropped = sorted(exp_keys - seen_keys)
         if dropped:
             missing_keys[label] = dropped

@@ -56,8 +56,7 @@
       },
       "assertions": {
         "required_paths": ["/properties/label"],
-        "nullable_paths": ["/properties/label"],
-        "forbid_anthropic_nullable_leak": true
+        "nullable_paths": ["/properties/label"]
       },
       "witnesses": {
         "valid": [

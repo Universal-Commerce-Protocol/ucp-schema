@@ -165,7 +165,7 @@ Write a ~15-line shim that reads `python3 tool-schema-profile/verify.py --dump-f
 }
 ```
 
-_(For Code Mode TypeScript renderers, set `"kind": "typescript"` and return `{ "ok": true, "ts": "...", "signature": "..." }` per tool.)_
+_(For Code Mode TypeScript renderers, set `"kind": "typescript"` and return `{ "ok": true, "ts": "...", "signature": "..." }` per tool. Note: `kind: "typescript"` performs lightweight structural property/literal/comment visibility checks without a full TS parser; use `kind: "json_schema"` for full structural and witness verification.)_
 
 **Rust example (e.g. `openai/codex`):**
 
@@ -234,6 +234,8 @@ UCP Source Schemas (full Draft 2020-12, 1 + N extensions, if/then, ucp_request)
 ---
 
 ## The Baseline Profile: `ucp-tool-core`
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
 
 Think of `ucp-tool-core` as the **clean, TypeScript-shaped subset of JSON Schema** that every modern frontier provider API (OpenAI Responses/Chat, Anthropic Messages, Google Gemini `parametersJsonSchema`) and every modern Platform understands faithfully without guessing or silently dropping fields.
 

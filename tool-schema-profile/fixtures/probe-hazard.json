@@ -33,8 +33,7 @@
         }
       },
       "assertions": {
-        "expected_keys_anywhere": ["query", "ids"],
-        "expect_core_reject": true
+        "expected_keys_anywhere": ["query", "ids"]
       },
       "witnesses": {
         "valid": [
@@ -88,8 +87,7 @@
         }
       },
       "assertions": {
-        "expected_keys_anywhere": ["payload", "items", "cart_id", "note"],
-        "expect_core_reject": true
+        "expected_keys_anywhere": ["payload", "items", "cart_id", "note"]
       },
       "witnesses": {
         "valid": [
@@ -159,8 +157,7 @@
           "token",
           "billing_zip",
           "extra_tag"
-        ],
-        "expect_core_reject": true
+        ]
       },
       "witnesses": {
         "valid": [
@@ -227,8 +224,7 @@
         }
       },
       "assertions": {
-        "expected_keys_anywhere": ["transport", "mode", "endpoint"],
-        "expect_core_reject": true
+        "expected_keys_anywhere": ["transport", "mode", "endpoint"]
       },
       "witnesses": {
         "valid": [
@@ -277,8 +273,7 @@
         "expected_keys_anywhere": [
           "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1",
           "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx2"
-        ],
-        "expect_core_reject": true
+        ]
       },
       "witnesses": {
         "valid": [

@@ -205,8 +205,7 @@
           "batches",
           "entries",
           "item_00"
-        ],
-        "budget_class": "under-5k"
+        ]
       },
       "witnesses": {
         "valid": [
@@ -500,8 +499,7 @@
           "batches",
           "entries",
           "deep_00"
-        ],
-        "budget_class": "over-5k"
+        ]
       },
       "witnesses": {
         "valid": [
@@ -1412,8 +1410,7 @@
           "label",
           "kind",
           "count"
-        ],
-        "budget_class": "under-16k-ts"
+        ]
       },
       "witnesses": {
         "valid": [

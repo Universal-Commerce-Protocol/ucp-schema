@@ -27,8 +27,10 @@ class SchemaHelpersTests(unittest.TestCase):
         self.assertEqual(_schema.resolve_ptr(doc, "/arr/-1"), (False, None))
         self.assertEqual(_schema.resolve_ptr(doc, "/arr/01"), (False, None))
         self.assertEqual(_schema.resolve_ptr(doc, "/arr/+0"), (False, None))
-        # Leading empty token `//a` resolves `doc[""]["a"]` per RFC 6901.
+        # Leading empty token `//a` resolves `doc[""]["a"]` and `"/"` resolves `doc[""]` per RFC 6901.
         self.assertEqual(_schema.resolve_ptr(doc, "//a"), (True, 123))
+        self.assertEqual(_schema.resolve_ptr({"": "empty-value"}, "/"), (True, "empty-value"))
+        self.assertEqual(_schema.resolve_ptr({"": "empty-value"}, ""), (True, {"": "empty-value"}))
 
     def test_find_dangling_refs_checks_property_named_default_or_const(self) -> None:
         schema = {
@@ -78,11 +80,120 @@ class VerifyGraderTests(unittest.TestCase):
         res_ok = verify.grade_one(fix, "typescript", "generic", {"ok": True, "ts": ts_complete})
         self.assertEqual(res_ok.verdict, "ACCEPT_EXACT", res_ok.notes)
 
-    def test_ts_accepts_single_quoted_string_literals(self) -> None:
+    def test_ts_accepts_single_quoted_string_literals_and_rejects_stringified_numbers_booleans(self) -> None:
         fix = self.fixtures["C03-typed-enums"]
         ts_single = "{ mode: 'fast' | 'balanced' | 'thorough'; level: 1 | 2 | 3; enabled?: true; }"
         res = verify.grade_one(fix, "typescript", "generic", {"ok": True, "ts": ts_single})
         self.assertEqual(res.verdict, "ACCEPT_EXACT", res.notes)
+
+        ts_stringified = "{ mode: 'fast' | 'balanced' | 'thorough'; level: '1' | '2' | '3'; enabled?: 'true'; }"
+        res_bad = verify.grade_one(fix, "typescript", "generic", {"ok": True, "ts": ts_stringified})
+        self.assertEqual(res_bad.verdict, "FAIL_SILENT_MUTATION", res_bad.notes)
+
+    def test_structural_corruption_and_bool_int_mutation_are_caught(self) -> None:
+        # 1. C01 type mutation (title string -> object)
+        c01 = self.fixtures["C01-flat-primitives"]
+        mut_type = copy.deepcopy(c01["tool"]["inputSchema"])
+        mut_type["properties"]["title"]["type"] = "object"
+        self.assertEqual(verify.grade_one(c01, "json_schema", "generic", {"ok": True, "schema": mut_type}).verdict, "FAIL_SILENT_MUTATION")
+
+        # 2. C01 optional field promoted to required
+        mut_req = copy.deepcopy(c01["tool"]["inputSchema"])
+        mut_req["required"].append("weight")
+        self.assertEqual(verify.grade_one(c01, "json_schema", "generic", {"ok": True, "schema": mut_req}).verdict, "FAIL_SILENT_MUTATION")
+
+        # 3. C02 root required removed
+        c02 = self.fixtures["C02-nested-objects-arrays"]
+        mut_c02 = copy.deepcopy(c02["tool"]["inputSchema"])
+        mut_c02["required"] = []
+        self.assertEqual(verify.grade_one(c02, "json_schema", "generic", {"ok": True, "schema": mut_c02}).verdict, "FAIL_SILENT_MUTATION")
+
+        # 4. C07 open root silently closed
+        c07 = self.fixtures["C07-identifiers-boundaries"]
+        mut_c07 = copy.deepcopy(c07["tool"]["inputSchema"])
+        mut_c07["additionalProperties"] = False
+        self.assertEqual(verify.grade_one(c07, "json_schema", "generic", {"ok": True, "schema": mut_c07}).verdict, "FAIL_SILENT_MUTATION")
+
+        # 5. R01 destination fields erased while origin keeps postal_code/street
+        r01 = self.fixtures["R01-defs-use-site-desc"]
+        mut_r01 = copy.deepcopy(r01["tool"]["inputSchema"])
+        mut_r01["properties"]["destination"] = {"type": "object", "description": "Final delivery address.", "properties": {}}
+        self.assertEqual(verify.grade_one(r01, "json_schema", "generic", {"ok": True, "schema": mut_r01}).verdict, "FAIL_SILENT_OMISSION")
+
+        # 6. C10 minimum: 1 -> minimum: True (Python 1 == True trap!)
+        c10 = self.fixtures["C10-advisory-bounds-formats"]
+        mut_c10 = copy.deepcopy(c10["tool"]["inputSchema"])
+        mut_c10["properties"]["limit"]["minimum"] = True
+        self.assertEqual(verify.grade_one(c10, "json_schema", "generic", {"ok": True, "schema": mut_c10}).verdict, "FAIL_SILENT_MUTATION")
+
+        # 7. C10 advisory bounds stripped cleanly -> allowed transform
+        stripped_c10 = copy.deepcopy(c10["tool"]["inputSchema"])
+        for prop in stripped_c10["properties"].values():
+            for k in ("minimum", "maximum", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems"):
+                prop.pop(k, None)
+        res_advisory = verify.grade_one(c10, "json_schema", "generic", {"ok": True, "schema": stripped_c10})
+        self.assertEqual(res_advisory.verdict, "ACCEPT_ALLOWED_TRANSFORM", res_advisory.notes)
+
+    def test_budget_fixture_catches_partial_leaf_truncation(self) -> None:
+        p14 = self.fixtures["P14-budget-deep-under-5kb"]
+        truncated = copy.deepcopy(p14["tool"]["inputSchema"])
+        entries = truncated["properties"]["request"]["properties"]["envelope"]["properties"]["batches"]["items"]["properties"]["entries"]["items"]["properties"]
+        # Drop every leaf except item_00
+        truncated["properties"]["request"]["properties"]["envelope"]["properties"]["batches"]["items"]["properties"]["entries"]["items"]["properties"] = {"item_00": entries["item_00"]}
+        res = verify.grade_one(p14, "json_schema", "generic", {"ok": True, "schema": truncated})
+        self.assertEqual(res.verdict, "FAIL_SILENT_OMISSION")
+
+    def test_hoisted_ref_description_is_accepted(self) -> None:
+        r03 = self.fixtures["R03-defs-both-descriptions"]
+        hoisted = copy.deepcopy(r03["tool"]["inputSchema"])
+        hoisted["$defs"]["CeilingMoney"] = {
+            **hoisted["$defs"]["Money"],
+            "description": "Hard ceiling chosen by approver.",
+        }
+        hoisted["properties"]["ceiling"] = {"$ref": "#/$defs/CeilingMoney"}
+        res = verify.grade_one(r03, "json_schema", "generic", {"ok": True, "schema": hoisted})
+        self.assertEqual(res.verdict, "ACCEPT_ALLOWED_TRANSFORM", res.notes)
+
+    def test_missing_fixtures_dir_fails_closed_with_nonzero_exit(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(HERE / "verify.py"), "--fixtures-dir", "/nonexistent/path/ucp"],
+            input="{}",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_external_ref_never_triggers_outbound_http_fetch(self) -> None:
+        import http.server
+        import threading
+
+        hits: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"type": "string"}')
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            c01 = self.fixtures["C01-flat-primitives"]
+            ext = copy.deepcopy(c01["tool"]["inputSchema"])
+            ext["properties"]["title"] = {"$ref": f"http://127.0.0.1:{port}/should-not-fetch"}
+            res = verify.grade_one(c01, "json_schema", "generic", {"ok": True, "schema": ext})
+            self.assertEqual(res.verdict, "FAIL_SILENT_OMISSION")
+            self.assertEqual(hits, [], f"unexpected outbound HTTP fetch: {hits}")
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_non_list_required_and_enum_report_mutation_instead_of_crashing(self) -> None:
         fix = self.fixtures["C01-flat-primitives"]
@@ -178,6 +289,15 @@ class ServeMcpTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "check_observed_tools",
+                    "arguments": {"observed": [{"name": "legacy_search", "keys": 42}]},
+                },
+            }),
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_observed_tools",
                     "arguments": {
                         "observed": [
                             {"name": "mcp__srv__legacy_search", "keys": ["query", "ids"]},
@@ -185,6 +305,7 @@ class ServeMcpTests(unittest.TestCase):
                     },
                 },
             }),
+            json.dumps({"jsonrpc": "2.0", "id": 6, "method": "ping"}),
         ]
         proc = subprocess.run(
             [sys.executable, "-B", script, "--corpus", "probe-hazard"],
@@ -194,13 +315,15 @@ class ServeMcpTests(unittest.TestCase):
             check=True,
         )
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4])
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6])
         self.assertIn("protocolVersion", responses[0]["result"])
         self.assertIn("check_observed_tools", responses[1]["result"]["messages"][0]["content"]["text"])
         self.assertTrue(responses[2]["result"].get("isError"))
-        report = json.loads(responses[3]["result"]["content"][0]["text"])
+        self.assertTrue(responses[3]["result"].get("isError"))
+        report = json.loads(responses[4]["result"]["content"][0]["text"])
         self.assertEqual(report["clean"], 1)
         self.assertEqual(len(report["missing_tools"]), 4)
+        self.assertEqual(responses[5]["result"], {})
 
 
 if __name__ == "__main__":

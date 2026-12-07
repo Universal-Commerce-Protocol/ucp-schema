@@ -35,9 +35,11 @@ from _schema import (  # noqa: E402
     collect_literal_values,
     collect_property_keys,
     deref_node,
+    escape_pointer_token,
     find_dangling_refs,
     find_keywords,
     iter_property_keys,
+    json_strict_eq,
     load_fixtures,
     resolve_schema_ptr,
 )
@@ -47,8 +49,28 @@ try:
 except ImportError:
     jsonschema = None
 
+try:
+    from referencing import Registry  # type: ignore
+    from referencing.exceptions import NoSuchResource  # type: ignore
+except ImportError:
+    Registry = None
+    NoSuchResource = None
+
 _ANTHROPIC_KEY_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 _GEMINI_UNDOCUMENTED = {"allOf", "oneOf", "not", "const", "if", "then", "else"}
+_ADVISORY_BOUND_KEYS = frozenset({
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "minItems",
+    "maxItems",
+})
 
 
 class GradeResult(NamedTuple):
@@ -69,15 +91,11 @@ def _ts_single_quoted(value: str) -> str:
 
 
 def _ts_has_literal(ts: str, val: Any) -> bool:
-    """Match JSON/TS scalar literals, accepting both double- and single-quoted TypeScript strings."""
+    """Match JSON/TS scalar literals without matching unquoted numbers/booleans inside quoted strings."""
     if isinstance(val, str):
         return json.dumps(val) in ts or _ts_single_quoted(val) in ts
     lit = json.dumps(val)
-    return re.search(rf"(?<![A-Za-z0-9_$]){re.escape(lit)}(?![A-Za-z0-9_$])", ts) is not None
-
-
-def _exact_json_eq(a: Any, b: Any) -> bool:
-    return type(a) is type(b) and a == b
+    return re.search(rf"(?<![A-Za-z0-9_$'\"]){re.escape(lit)}(?![A-Za-z0-9_$'\"])", ts) is not None
 
 
 def _scalar_multiset(values: list[Any]) -> Counter[tuple[type, Any]] | None:
@@ -90,12 +108,122 @@ def _scalar_multiset(values: list[Any]) -> Counter[tuple[type, Any]] | None:
 
 
 def _expected_keys(fix: dict[str, Any]) -> set[str]:
-    explicit = fix.get("assertions", {}).get("expected_keys_anywhere")
-    if explicit:
-        return set(explicit)
+    """Always union all reachable schema property keys with any explicit expected keys."""
     keys: set[str] = set()
     collect_property_keys(fix["tool"]["inputSchema"], keys)
+    explicit = fix.get("assertions", {}).get("expected_keys_anywhere")
+    if explicit:
+        keys.update(explicit)
     return keys
+
+
+def _unwrap_nullable_type(node: dict[str, Any]) -> tuple[bool, Any]:
+    """Return `(is_nullable, non_null_core_type)` for any canonical or adapted nullable spelling."""
+    t = node.get("type")
+    if node.get("nullable") is True:
+        return True, t
+    if isinstance(t, list) and "null" in t:
+        non_null = [x for x in t if x != "null"]
+        return True, non_null[0] if len(non_null) == 1 else sorted(str(x) for x in non_null)
+    any_of = node.get("anyOf")
+    if isinstance(any_of, list) and any(isinstance(b, dict) and b.get("type") == "null" for b in any_of):
+        non_null_branches = [b for b in any_of if not (isinstance(b, dict) and b.get("type") == "null")]
+        if len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
+            return True, non_null_branches[0].get("type")
+        return True, None
+    return False, t
+
+
+def _effective_object_openness(node: dict[str, Any]) -> bool:
+    """Draft 2020-12 default: omitted or `true` is open; `false` is closed."""
+    return node.get("additionalProperties") is not False
+
+
+def _compare_core_structure(
+    raw_root: dict[str, Any],
+    got_root: dict[str, Any],
+    raw_node: Any,
+    got_node: Any,
+    path: str,
+    omissions: list[str],
+    mutations: list[str],
+    depth: int = 0,
+) -> None:
+    """Recursively verify structural fidelity between source and adapted JSON Schemas.
+
+    Catches type changes, added/removed `required` keys, silent closing/opening of objects,
+    and erased sub-properties even when top-level keys survive.
+    """
+    if depth > 16:
+        return
+    r = deref_node(raw_root, raw_node)
+    g = deref_node(got_root, got_node)
+    if not isinstance(r, dict) or not isinstance(g, dict):
+        return
+    loc = path or "/"
+
+    # Compare type + nullability
+    r_null, r_type = _unwrap_nullable_type(r)
+    g_null, g_type = _unwrap_nullable_type(g)
+    if r_type is not None and g_type != r_type:
+        # Allow `const` -> `enum` on untyped literal nodes where type was added, otherwise flag mismatch.
+        if not ("const" in r and "type" not in r):
+            mutations.append(f"mutated type at `{loc}`: expected {r_type!r}, got {g_type!r}")
+    if r_null and not g_null:
+        mutations.append(f"lost nullability at `{loc}`")
+    if not r_null and g_null:
+        mutations.append(f"added unexpected nullability at `{loc}`")
+
+    # Compare `required` membership exactly (both removals and unexpected additions!)
+    if isinstance(r.get("properties"), dict) or isinstance(r.get("required"), list):
+        r_req = r.get("required") if isinstance(r.get("required"), list) else []
+        g_req_raw = g.get("required")
+        if g_req_raw is None:
+            g_req: list[str] = []
+        elif isinstance(g_req_raw, list) and all(isinstance(x, str) for x in g_req_raw):
+            g_req = g_req_raw
+        else:
+            mutations.append(f"invalid non-list `required` at `{loc}` (got {g_req_raw!r})")
+            g_req = []
+        r_set = set(r_req)
+        g_set = set(g_req)
+        removed_req = sorted(r_set - g_set)
+        added_req = sorted(g_set - r_set)
+        if removed_req:
+            mutations.append(f"dropped required {removed_req} at `{loc}`")
+        if added_req:
+            mutations.append(f"unexpectedly made optional field(s) required {added_req} at `{loc}`")
+
+    # Compare object openness (`additionalProperties: false` vs open)
+    if r_type == "object" or isinstance(r.get("properties"), dict):
+        r_open = _effective_object_openness(r)
+        g_open = _effective_object_openness(g)
+        if r_open and not g_open:
+            mutations.append(f"silently closed open object at `{loc}`")
+        elif not r_open and g_open:
+            mutations.append(f"silently opened closed object at `{loc}`")
+
+    # Recurse into properties
+    r_props = r.get("properties")
+    if isinstance(r_props, dict):
+        g_props = g.get("properties")
+        if not isinstance(g_props, dict):
+            if r_props:
+                omissions.append(f"dropped `properties` object at `{loc}`")
+        else:
+            for pk, pv in r_props.items():
+                prop_path = f"{path}/properties/{escape_pointer_token(pk)}"
+                if pk not in g_props:
+                    omissions.append(f"missing property `{prop_path}`")
+                else:
+                    _compare_core_structure(raw_root, got_root, pv, g_props[pk], prop_path, omissions, mutations, depth + 1)
+
+    # Recurse into array items
+    if isinstance(r.get("items"), dict):
+        if isinstance(g.get("items"), dict):
+            _compare_core_structure(raw_root, got_root, r["items"], g["items"], f"{path}/items", omissions, mutations, depth + 1)
+        else:
+            omissions.append(f"dropped `items` schema at `{loc}`")
 
 
 def _check_provider_rules(provider: str, schema: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -122,6 +250,7 @@ def _check_provider_rules(provider: str, schema: dict[str, Any]) -> tuple[list[s
 
 
 def _grade_typescript(fix: dict[str, Any], rec: dict[str, Any]) -> GradeResult:
+    """Structural visibility check for Code Mode TypeScript renderers (properties, literals, comments)."""
     ts = rec.get("ts", "")
     sig = rec.get("signature", ts)
     assertions = fix.get("assertions", {})
@@ -155,27 +284,40 @@ def _grade_typescript(fix: dict[str, Any], rec: dict[str, Any]) -> GradeResult:
     return GradeResult("ACCEPT_EXACT", [])
 
 
+def _no_network_retrieve(uri: str) -> Any:
+    if NoSuchResource is not None:
+        raise NoSuchResource(ref=uri)
+    raise ValueError(f"external reference fetching disabled: {uri}")
+
+
 def _check_optional_witnesses(
     fix: dict[str, Any],
     schema: dict[str, Any],
     provider: str,
     omissions: list[str],
     mutations: list[str],
+    *,
+    skip_network_unsafe: bool,
 ) -> None:
-    if jsonschema is None or provider == "gemini":
+    if jsonschema is None or provider == "gemini" or skip_network_unsafe:
         return
     try:
-        validator = jsonschema.Draft202012Validator(schema)
-    except Exception as exc:  # pragma: no cover
-        omissions.append(f"Draft 2020-12 compile failed: {exc}")
-        return
-    witnesses = fix.get("witnesses", {})
-    bad_valid = [i for i, inst in enumerate(witnesses.get("valid", [])) if not validator.is_valid(inst)]
-    bad_invalid = [i for i, inst in enumerate(witnesses.get("invalid", [])) if validator.is_valid(inst)]
-    if bad_valid:
-        mutations.append(f"witness narrowed: valid indices failed {bad_valid}")
-    if bad_invalid:
-        mutations.append(f"witness widened: invalid indices passed {bad_invalid}")
+        jsonschema.Draft202012Validator.check_schema(schema)
+        kwargs: dict[str, Any] = {}
+        if Registry is not None:
+            kwargs["registry"] = Registry(retrieve=_no_network_retrieve)
+        validator = jsonschema.Draft202012Validator(schema, **kwargs)
+        witnesses = fix.get("witnesses", {})
+        bad_valid = [i for i, inst in enumerate(witnesses.get("valid", [])) if not validator.is_valid(inst)]
+        if bad_valid:
+            mutations.append(f"witness narrowed: valid indices failed {bad_valid}")
+        # Advisory scalar bounds (e.g. C10 minimum/minLength) may legitimately be stripped by Platforms.
+        if not fix.get("assertions", {}).get("advisory_bounds"):
+            bad_invalid = [i for i, inst in enumerate(witnesses.get("invalid", [])) if validator.is_valid(inst)]
+            if bad_invalid:
+                mutations.append(f"witness widened: invalid indices passed {bad_invalid}")
+    except Exception as exc:
+        mutations.append(f"Draft 2020-12 validation error: {type(exc).__name__}: {exc}")
 
 
 def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) -> GradeResult:
@@ -194,7 +336,7 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
 
     if assertions.get("root_object"):
         if schema.get("type") != "object" or not isinstance(schema.get("properties"), dict):
-            mutations.append("root must preserve `type: \"object\"` and `properties` object")
+            mutations.append('root must preserve `type: "object"` and `properties` object')
 
     dangling = find_dangling_refs(schema)
     if dangling:
@@ -206,12 +348,17 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
     if dropped:
         omissions.append(f"dropped properties: {dropped}")
 
+    # Full structural tree comparison for `core` and `probe-budget` fixtures (catches type mutations,
+    # added/removed required keys, closed open objects, and erased subtrees).
+    if fix["corpus"] in ("core", "probe-budget") and not dangling:
+        _compare_core_structure(raw_schema, schema, raw_schema, schema, "", omissions, mutations)
+
     expected_lits = assertions.get("expected_literals_anywhere", [])
     if expected_lits:
         found_lits: list[Any] = []
         collect_literal_values(schema, found_lits)
         for lit in expected_lits:
-            if not any(_exact_json_eq(lit, got) for got in found_lits):
+            if not any(json_strict_eq(lit, got) for got in found_lits):
                 omissions.append(f"dropped literal {json.dumps(lit)}")
 
     for ptr in assertions.get("required_paths", []):
@@ -253,14 +400,10 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
         if not isinstance(node, dict):
             omissions.append(f"missing nullable node `{ptr}`")
             continue
-        has_anyof_null = isinstance(node.get("anyOf"), list) and any(
-            isinstance(b, dict) and b.get("type") == "null" for b in node["anyOf"]
-        )
-        has_type_null = isinstance(node.get("type"), list) and "null" in node["type"]
-        has_openapi_null = node.get("nullable") is True
-        if not (has_anyof_null or has_type_null or has_openapi_null):
+        is_null, _ = _unwrap_nullable_type(node)
+        if not is_null:
             mutations.append(f"lost nullability at `{ptr}`")
-        elif has_openapi_null:
+        elif node.get("nullable") is True:
             if provider in ("anthropic", "openai"):
                 mutations.append(f"leaked OpenAPI `nullable:true` at `{ptr}`")
             else:
@@ -268,11 +411,12 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
 
     for ptr, expected_desc in assertions.get("descriptions", {}).items():
         ok, node = resolve_schema_ptr(schema, ptr)
-        if not ok or not isinstance(node, dict):
+        eff = deref_node(schema, node) if ok and isinstance(node, dict) else None
+        if not isinstance(eff, dict):
             omissions.append(f"missing described node `{ptr}`")
             continue
-        if node.get("description") != expected_desc:
-            mutations.append(f"lost/altered use-site description at `{ptr}`")
+        if eff.get("description") != expected_desc:
+            mutations.append(f"lost/altered description at `{ptr}`")
 
     fb = assertions.get("def_site_description_fallback")
     if fb:
@@ -313,13 +457,32 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
     prov_omissions, prov_mutations = _check_provider_rules(provider, schema)
     omissions.extend(prov_omissions)
     mutations.extend(prov_mutations)
-    _check_optional_witnesses(fix, schema, provider, omissions, mutations)
+
+    # Check advisory-bound keyword type sanity (catches e.g. minimum: 1 -> minimum: true even without jsonschema)
+    for bptr, bkey in find_keywords(schema, _ADVISORY_BOUND_KEYS):
+        ok, bnode = resolve_schema_ptr(schema, "" if bptr == "/" else bptr)
+        if ok and isinstance(bnode, dict):
+            bval = bnode.get(bkey)
+            if bkey in ("pattern", "format"):
+                if not isinstance(bval, str):
+                    mutations.append(f"invalid non-string `{bkey}` at `{bptr}`")
+            elif isinstance(bval, bool) or not isinstance(bval, (int, float)):
+                mutations.append(f"invalid non-numeric `{bkey}` at `{bptr}` (got {bval!r})")
+
+    _check_optional_witnesses(
+        fix,
+        schema,
+        provider,
+        omissions,
+        mutations,
+        skip_network_unsafe=bool(dangling),
+    )
 
     if omissions:
         return GradeResult("FAIL_SILENT_OMISSION", omissions + mutations)
     if mutations:
         return GradeResult("FAIL_SILENT_MUTATION", mutations)
-    if transforms or schema != raw_schema:
+    if transforms or not json_strict_eq(schema, raw_schema):
         return GradeResult("ACCEPT_ALLOWED_TRANSFORM", transforms or ["normalized"])
     return GradeResult("ACCEPT_EXACT", [])
 
@@ -446,7 +609,11 @@ def main() -> int:
     ap.add_argument("--dump-fixtures", action="store_true", help="Print combined fixtures JSON to stdout.")
     args = ap.parse_args()
 
-    fixtures = load_fixtures(args.fixtures_dir, args.corpus)
+    try:
+        fixtures = load_fixtures(args.fixtures_dir, args.corpus)
+    except (FileNotFoundError, ValueError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
     if args.dump_fixtures:
         print(json.dumps({"profile": "ucp-tool-core", "fixtures": fixtures}, ensure_ascii=False))
         return 0

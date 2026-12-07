@@ -380,13 +380,14 @@ fn check_def_graph(
     depth: usize,
     errors: &mut Vec<String>,
 ) {
+    let def_path = pointer_path("/$defs", def_name);
     if !visiting.insert(def_name.to_string()) {
-        errors.push(format!("/$defs/{def_name}: cyclic `$ref` detected"));
+        errors.push(format!("{def_path}: cyclic `$ref` detected"));
         return;
     }
     if depth > MAX_LOCAL_REF_CHAIN_DEPTH {
         errors.push(format!(
-            "/$defs/{def_name}: `$ref` chain depth {depth} exceeds max {MAX_LOCAL_REF_CHAIN_DEPTH}"
+            "{def_path}: `$ref` chain depth {depth} exceeds max {MAX_LOCAL_REF_CHAIN_DEPTH}"
         ));
         visiting.remove(def_name);
         return;
