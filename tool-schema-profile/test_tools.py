@@ -134,6 +134,12 @@ class VerifyGraderTests(unittest.TestCase):
         res_advisory = verify.grade_one(c10, "json_schema", "generic", {"ok": True, "schema": stripped_c10})
         self.assertEqual(res_advisory.verdict, "ACCEPT_ALLOWED_TRANSFORM", res_advisory.notes)
 
+        # 8. C10 replacing query object schema with boolean `true` (erasing string type) MUST fail!
+        bool_c10 = copy.deepcopy(c10["tool"]["inputSchema"])
+        bool_c10["properties"]["query"] = True
+        res_bool = verify.grade_one(c10, "json_schema", "generic", {"ok": True, "schema": bool_c10})
+        self.assertEqual(res_bool.verdict, "FAIL_SILENT_MUTATION", res_bool.notes)
+
     def test_budget_fixture_catches_partial_leaf_truncation(self) -> None:
         p14 = self.fixtures["P14-budget-deep-under-5kb"]
         truncated = copy.deepcopy(p14["tool"]["inputSchema"])

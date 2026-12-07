@@ -158,9 +158,12 @@ def _compare_core_structure(
         return
     r = deref_node(raw_root, raw_node)
     g = deref_node(got_root, got_node)
-    if not isinstance(r, dict) or not isinstance(g, dict):
-        return
     loc = path or "/"
+    if not isinstance(r, dict):
+        return
+    if not isinstance(g, dict):
+        mutations.append(f"mutated schema object at `{loc}` to non-object {g!r}")
+        return
 
     # Compare type + nullability
     r_null, r_type = _unwrap_nullable_type(r)
