@@ -13,7 +13,7 @@ pub struct SchemaTransitionInfo {
 }
 
 /// Valid UCP operations for annotation object form.
-pub const VALID_OPERATIONS: &[&str] = &["create", "update", "complete", "read"];
+pub const VALID_OPERATIONS: &[&str] = &["create", "update", "complete", "read", "cancel"];
 
 /// UCP annotation keys.
 pub const UCP_ANNOTATIONS: &[&str] = &["ucp_request", "ucp_response"];
