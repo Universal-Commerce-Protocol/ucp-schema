@@ -744,6 +744,7 @@ fn ucp_corpus_generate_mcp_emits_zero_hazard_compacted_tools_and_enforces_ap2() 
                 "dev.ucp.shopping.fulfillment",
                 "dev.ucp.common.payment.ap2_mandate",
             ])
+            .include_output_schemas(true)
             .omit_meta(true),
     )
     .unwrap();
@@ -779,6 +780,23 @@ fn ucp_corpus_generate_mcp_emits_zero_hazard_compacted_tools_and_enforces_ap2() 
         // Every compacted schema must compile cleanly as Draft 2020-12 JSON Schema!
         jsonschema::draft202012::new(&ct.input_schema)
             .unwrap_or_else(|e| panic!("{} inputSchema failed to compile: {e}", ct.name));
+        let out = ct
+            .output_schema
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} outputSchema missing", ct.name));
+        assert!(
+            out.get("$ref").is_none(),
+            "{} outputSchema must not be a bare root $ref",
+            ct.name
+        );
+        assert_eq!(
+            out.get("type").and_then(Value::as_str),
+            Some("object"),
+            "{} outputSchema must declare root type=object",
+            ct.name
+        );
+        jsonschema::draft202012::new(out)
+            .unwrap_or_else(|e| panic!("{} outputSchema failed to compile: {e}", ct.name));
         total_raw += serde_json::to_vec(&rt.input_schema).unwrap().len();
         total_cmp += serde_json::to_vec(&ct.input_schema).unwrap().len();
     }
@@ -799,5 +817,458 @@ fn ucp_corpus_generate_mcp_emits_zero_hazard_compacted_tools_and_enforces_ap2() 
     assert!(
         checkout_req.contains(&json!("ap2")),
         "complete_checkout must keep ap2 required when ap2_mandate is active: {checkout_req:?}"
+    );
+}
+
+#[test]
+fn output_schemas_emit_root_object_type_and_properties_named_after_keywords_resolve_refs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (schemas, profile) = write_synthetic_mcp_fixture(tmp.path());
+
+    // Add an auxiliary external schema with both root `$defs` and a fragment target carrying
+    // its own `$defs` plus a `ucp_request` annotation, and reference it under a property literally
+    // named `"default"` in the OpenRPC template.
+    let aux_dir = schemas.join("shopping/types");
+    std::fs::create_dir_all(&aux_dir).unwrap();
+    std::fs::write(
+        aux_dir.join("aux_fragment.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {
+                "RootLeaf": { "type": "string", "minLength": 2 },
+                "Target": {
+                    "type": "object",
+                    "properties": {
+                        "leaf": { "$ref": "#/$defs/RootLeaf" },
+                        "local_only": { "type": "integer" },
+                        "server_id": { "type": "string", "ucp_request": "omit" }
+                    },
+                    "$defs": {
+                        "LocalOnly": { "type": "integer" }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let openrpc_path = tmp.path().join("services/shopping/mcp.openrpc.json");
+    let mut openrpc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&openrpc_path).unwrap()).unwrap();
+    openrpc["methods"][0]["params"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "config",
+            "required": false,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "default": { "$ref": "../../schemas/shopping/types/aux_fragment.json#/$defs/Target" }
+                }
+            }
+        }));
+    std::fs::write(
+        &openrpc_path,
+        serde_json::to_string_pretty(&openrpc).unwrap(),
+    )
+    .unwrap();
+
+    for compact in [true, false] {
+        let doc = generate_mcp(
+            &GenerateMcpOptions::from_profile(profile.to_str().unwrap())
+                .schema_local_base(tmp.path())
+                .schema_remote_base("https://example.org/2026-08-25")
+                .include_output_schemas(true)
+                .compact(compact),
+        )
+        .unwrap();
+
+        for tool in &doc.tools {
+            let out = tool
+                .output_schema
+                .as_ref()
+                .expect("output_schema must be present");
+            assert!(
+                out.get("$ref").is_none(),
+                "tool {} outputSchema (compact={compact}) must not be a bare root $ref: {out}",
+                tool.name
+            );
+            assert_eq!(
+                out.get("type").and_then(Value::as_str),
+                Some("object"),
+                "tool {} outputSchema (compact={compact}) must declare root type=object: {out}",
+                tool.name
+            );
+            jsonschema::draft202012::new(out)
+                .unwrap_or_else(|e| panic!("{} outputSchema invalid: {e}", tool.name));
+        }
+
+        let create = doc
+            .tools
+            .iter()
+            .find(|t| t.name == "create_checkout")
+            .unwrap();
+        let serialized = serde_json::to_string(&create.input_schema).unwrap();
+        assert!(
+            !serialized.contains("aux_fragment.json"),
+            "property named `default` must still have its external $ref bound (compact={compact}): {serialized}"
+        );
+        assert!(
+            !serialized.contains("ucp_request"),
+            "auxiliary external ref must resolve/strip ucp_request annotations (compact={compact}): {serialized}"
+        );
+        assert!(
+            !serialized.contains("server_id"),
+            "ucp_request: omit field must be omitted on request auxiliary schema (compact={compact}): {serialized}"
+        );
+        let validator = jsonschema::draft202012::new(&create.input_schema).unwrap();
+        assert!(validator.is_valid(&json!({
+            "meta": { "ucp-agent": { "profile": "https://agent.example" }, "idempotency-key": "k1" },
+            "checkout": { "currency": "USD" },
+            "config": { "default": { "leaf": "ok", "local_only": 7 } }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "meta": { "ucp-agent": { "profile": "https://agent.example" }, "idempotency-key": "k1" },
+            "checkout": { "currency": "USD" },
+            "config": { "default": { "leaf": "x", "local_only": 7 } }
+        })));
+    }
+}
+
+#[test]
+fn generate_mcp_cli_rejects_output_inside_schema_dir_and_unpaired_base_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (schemas, _profile) = write_synthetic_mcp_fixture(tmp.path());
+
+    // Output inside --schema-dir must be rejected.
+    assert_cmd::cargo::cargo_bin_cmd!("ucp-schema")
+        .args([
+            "generate-mcp",
+            "--schema-dir",
+            schemas.to_str().unwrap(),
+            "--vertical",
+            "shopping",
+            "-o",
+            schemas.join("mcp.json").to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+
+    // --schema-remote-base without --schema-local-base must be rejected by clap.
+    assert_cmd::cargo::cargo_bin_cmd!("ucp-schema")
+        .args([
+            "generate-mcp",
+            "--profile",
+            "profile.json",
+            "--schema-remote-base",
+            "https://example.org/2026-08-25",
+        ])
+        .assert()
+        .failure();
+
+    // --schema-local-base without --profile must be rejected by clap.
+    assert_cmd::cargo::cargo_bin_cmd!("ucp-schema")
+        .args([
+            "generate-mcp",
+            "--schema-dir",
+            schemas.to_str().unwrap(),
+            "--vertical",
+            "shopping",
+            "--schema-local-base",
+            tmp.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn auxiliary_resource_identity_shadowed_defs_alias_chains_untyped_outputs_and_search_ops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (schemas, profile) = write_synthetic_mcp_fixture(tmp.path());
+    let aux_dir = schemas.join("shopping/types");
+    std::fs::create_dir_all(&aux_dir).unwrap();
+
+    // 2A: Auxiliary schema with explicit `$id` and recursive URI self-ref `U#/$defs/Node`,
+    // plus a root-recursive schema `U` (`next: { "$ref": U }`), a relative `$id` schema, and a
+    // percent-encoded fragment `$defs["a b"]`.
+    let graph_id = "https://example.org/2026-08-25/schemas/shopping/types/graph.json";
+    std::fs::write(
+        aux_dir.join("graph.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": graph_id,
+            "type": "object",
+            "properties": { "node": { "$ref": "#/$defs/Node" } },
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "required": ["value"],
+                    "properties": {
+                        "value": { "type": "integer" },
+                        "next": { "$ref": format!("{graph_id}#/$defs/Node") }
+                    }
+                },
+                "a b": { "type": "integer", "minimum": 10 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let root_rec_id = "https://example.org/2026-08-25/schemas/shopping/types/root_rec.json";
+    std::fs::write(
+        aux_dir.join("root_rec.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": root_rec_id,
+            "type": "object",
+            "required": ["value"],
+            "properties": {
+                "value": { "type": "integer" },
+                "next": { "$ref": root_rec_id }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        aux_dir.join("rel_id.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "rel_id.json",
+            "type": "object",
+            "properties": { "n": { "$ref": "#/$defs/Node" } },
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "required": ["v"],
+                    "properties": {
+                        "v": { "type": "string" },
+                        "next": { "$ref": "rel_id.json#/$defs/Node" }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2B: Auxiliary schema where `$defs.Target.$defs.X` shadows root `$defs.X`; without a
+    // nested `$id`, `#/$defs/X` inside `Target` MUST resolve to root `$defs.X` (string node),
+    // NOT `Target.$defs.X` (integer).
+    std::fs::write(
+        aux_dir.join("shadowed.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {
+                "X": {
+                    "type": "object",
+                    "required": ["value"],
+                    "properties": {
+                        "value": { "type": "string" },
+                        "next": { "$ref": "#/$defs/X" }
+                    }
+                },
+                "Target": {
+                    "type": "object",
+                    "properties": { "x": { "$ref": "#/$defs/X" } },
+                    "$defs": { "X": { "type": "integer" } }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 6: Auxiliary schema with search-specific `ucp_request` annotation.
+    std::fs::write(
+        aux_dir.join("search_opts.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "token": {
+                    "type": "string",
+                    "ucp_request": { "search": "required", "read": "omit" }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let openrpc_path = tmp.path().join("services/shopping/mcp.openrpc.json");
+    let mut openrpc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&openrpc_path).unwrap()).unwrap();
+    openrpc["components"]["schemas"]["AliasB"] = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } }
+    });
+    openrpc["components"]["schemas"]["AliasA"] = json!({
+        "$ref": "#/components/schemas/AliasB"
+    });
+    openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "search_items",
+        "description": "Search items.",
+        "params": [
+            { "name": "checkout", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json" } },
+            { "name": "graph", "required": false, "schema": { "$ref": "../../schemas/shopping/types/graph.json" } },
+            { "name": "root_rec", "required": false, "schema": { "$ref": "../../schemas/shopping/types/root_rec.json" } },
+            { "name": "rel_id", "required": false, "schema": { "$ref": "../../schemas/shopping/types/rel_id.json" } },
+            { "name": "spaced", "required": false, "schema": { "$ref": "../../schemas/shopping/types/graph.json#/$defs/a%20b" } },
+            { "name": "shadow", "required": false, "schema": { "$ref": "../../schemas/shopping/types/shadowed.json#/$defs/Target" } },
+            { "name": "opts", "required": true, "schema": { "$ref": "../../schemas/shopping/types/search_opts.json" } }
+        ],
+        "result": {
+            "name": "result",
+            "schema": { "$ref": "#/components/schemas/AliasA" }
+        }
+    }));
+    openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "untyped_probe",
+        "description": "Untyped output probe.",
+        "params": [
+            { "name": "checkout", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json" } }
+        ],
+        "result": {
+            "name": "result",
+            "schema": { "properties": { "x": { "type": "integer" } } }
+        }
+    }));
+    std::fs::write(
+        &openrpc_path,
+        serde_json::to_string_pretty(&openrpc).unwrap(),
+    )
+    .unwrap();
+
+    for compact in [true, false] {
+        let doc = generate_mcp(
+            &GenerateMcpOptions::from_profile(profile.to_str().unwrap())
+                .schema_local_base(tmp.path())
+                .schema_remote_base("https://example.org/2026-08-25")
+                .include_output_schemas(true)
+                .compact(compact),
+        )
+        .unwrap();
+
+        let search = doc
+            .tools
+            .iter()
+            .find(|t| t.name == "search_items")
+            .expect("search_items tool must exist");
+
+        // 2A: Self-contained export succeeds (zero stranded URI $refs).
+        ucp_schema::export_schema(&search.input_schema).unwrap_or_else(|e| {
+            panic!("search_items inputSchema (compact={compact}) failed self-contained export: {e}")
+        });
+
+        let v = jsonschema::draft202012::new(&search.input_schema).unwrap();
+        // 2A + 2B + 6: Valid recursive graph, root-recursive aux, relative `$id`, percent-encoded
+        // fragment, recursive string X, and required search token.
+        assert!(v.is_valid(&json!({
+            "graph": { "node": { "value": 1, "next": { "value": 2 } } },
+            "root_rec": { "value": 1, "next": { "value": 2, "next": { "value": 3 } } },
+            "rel_id": { "n": { "v": "a", "next": { "v": "b" } } },
+            "spaced": 12,
+            "shadow": { "x": { "value": "ok", "next": { "value": "also-ok" } } },
+            "opts": { "token": "tok_123" }
+        })));
+        // Root-recursive aux must NOT rebind `$ref: "#"` to the outer tool root!
+        assert!(
+            !v.is_valid(&json!({
+                "root_rec": { "value": 1, "next": { "value": 2, "next": { "value": "BAD" } } },
+                "opts": { "token": "tok_123" }
+            })),
+            "root-recursive auxiliary ref must reject invalid nested value (compact={compact})"
+        );
+        assert!(
+            !v.is_valid(&json!({
+                "root_rec": { "value": 1, "next": {} },
+                "opts": { "token": "tok_123" }
+            })),
+            "root-recursive auxiliary ref must require value on nested node (compact={compact})"
+        );
+        assert!(!v.is_valid(&json!({
+            "spaced": 5,
+            "opts": { "token": "tok_123" }
+        })));
+        assert!(!v.is_valid(&json!({
+            "rel_id": { "n": { "v": "a", "next": { "v": 99 } } },
+            "opts": { "token": "tok_123" }
+        })));
+        // 2A: Reject invalid nested graph node.
+        assert!(!v.is_valid(&json!({
+            "graph": { "node": { "value": 1, "next": { "value": "bad" } } },
+            "opts": { "token": "tok_123" }
+        })));
+        // 2B: Reject integer where root $defs.X expects object.
+        assert!(!v.is_valid(&json!({
+            "shadow": { "x": 42 },
+            "opts": { "token": "tok_123" }
+        })));
+        // 6: Missing required search `token` must fail validation!
+        assert!(
+            !v.is_valid(&json!({ "opts": {} })),
+            "search_items must keep `token` required via ucp_request.search (compact={compact})"
+        );
+
+        // 5A: Multi-hop component alias chain AliasA -> AliasB unwraps to root type=object.
+        let search_out = search.output_schema.as_ref().unwrap();
+        assert!(search_out.get("$ref").is_none());
+        assert_eq!(search_out.get("type"), Some(&json!("object")));
+
+        // 5B: Untyped result schema `{"properties": {"x": {"type": "integer"}}}` is NOT narrowed
+        // when compact=false (must still accept `null`).
+        if !compact {
+            let untyped = doc
+                .tools
+                .iter()
+                .find(|t| t.name == "untyped_probe")
+                .expect("untyped_probe tool must exist");
+            let untyped_out = untyped.output_schema.as_ref().unwrap();
+            let vo = jsonschema::draft202012::new(untyped_out).unwrap();
+            assert!(
+                vo.is_valid(&json!(null)),
+                "untyped output schema must not silently narrow out null: {untyped_out}"
+            );
+        }
+    }
+
+    // Auxiliary ref pointing to a non-schema scalar fragment (`#/title`) MUST fail closed.
+    let mut bad_openrpc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&openrpc_path).unwrap()).unwrap();
+    std::fs::write(
+        aux_dir.join("with_title.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "not-a-schema",
+            "type": "object"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    bad_openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "bad_frag_probe",
+        "params": [
+            { "name": "checkout", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json" } },
+            { "name": "bad", "required": false, "schema": { "$ref": "../../schemas/shopping/types/with_title.json#/title" } }
+        ]
+    }));
+    std::fs::write(
+        &openrpc_path,
+        serde_json::to_string_pretty(&bad_openrpc).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        generate_mcp(
+            &GenerateMcpOptions::from_profile(profile.to_str().unwrap())
+                .schema_local_base(tmp.path())
+                .schema_remote_base("https://example.org/2026-08-25")
+        )
+        .is_err(),
+        "non-schema scalar fragment target must fail closed"
     );
 }

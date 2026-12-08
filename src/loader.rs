@@ -431,9 +431,15 @@ fn crawl_external_refs(
     }
 
     let base = |doc: &Value, fallback: &str| -> String {
-        doc.get("$id")
-            .and_then(Value::as_str)
-            .map_or_else(|| fallback.to_string(), ToString::to_string)
+        doc.get("$id").and_then(Value::as_str).map_or_else(
+            || fallback.to_string(),
+            |id| {
+                Url::parse(id)
+                    .or_else(|_| Url::parse(fallback).and_then(|b| b.join(id)))
+                    .map(String::from)
+                    .unwrap_or_else(|_| id.to_string())
+            },
+        )
     };
 
     let mut resources = Vec::new();
@@ -798,6 +804,18 @@ fn unmask_instance_refs(value: &mut Value) {
 /// the exclusion list names. `$ref`-shaped payload under *non-standard*
 /// carriers remains out of reach of any static rule; upstream dereference
 /// walks blindly there too, so behavior matches the validator.
+/// Schema-valued dictionary keywords whose keys are user-chosen property or definition names
+/// (e.g. a property literally named `"default"` or `"const"`), NOT JSON Schema keywords.
+/// Walkers must descend directly into their values without treating entry keys as
+/// `INSTANCE_DATA_KEYWORDS`.
+pub(crate) const SCHEMA_MAP_KEYWORDS: &[&str] = &[
+    "properties",
+    "$defs",
+    "definitions",
+    "patternProperties",
+    "dependentSchemas",
+];
+
 pub(crate) fn for_each_schema_object_mut(
     schema: &mut Value,
     f: &mut impl FnMut(&mut Map<String, Value>),
@@ -806,7 +824,13 @@ pub(crate) fn for_each_schema_object_mut(
         Value::Object(obj) => {
             f(obj);
             for (key, child) in obj.iter_mut() {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Some(map) = child.as_object_mut() {
+                        for entry in map.values_mut() {
+                            for_each_schema_object_mut(entry, f);
+                        }
+                    }
+                } else if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
                     for_each_schema_object_mut(child, f);
                 }
             }
@@ -836,7 +860,13 @@ fn for_each_own_schema_object_mut(
             }
             f(obj);
             for (key, child) in obj.iter_mut() {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Some(map) = child.as_object_mut() {
+                        for entry in map.values_mut() {
+                            for_each_own_schema_object_mut(entry, false, f);
+                        }
+                    }
+                } else if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
                     for_each_own_schema_object_mut(child, false, f);
                 }
             }
@@ -856,7 +886,13 @@ pub(crate) fn for_each_schema_object(schema: &Value, f: &mut impl FnMut(&Map<Str
         Value::Object(obj) => {
             f(obj);
             for (key, child) in obj {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Some(map) = child.as_object() {
+                        for entry in map.values() {
+                            for_each_schema_object(entry, f);
+                        }
+                    }
+                } else if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
                     for_each_schema_object(child, f);
                 }
             }
@@ -927,13 +963,20 @@ fn collapse_and_strip(schema: &mut Value, is_root: bool) -> bool {
     };
 
     // Children first so nested one-branch allOfs collapse before parents.
-    // Same default-open traversal as the walkers: recurse everywhere except
-    // instance-data subtrees, whose values must survive byte-for-byte.
+    // Unwrap schema-map containers (`properties`, `$defs`, etc.) so payload properties
+    // literally named `$id`, `$schema`, `default`, or `const` are never treated as schema
+    // keywords or stripped.
     let mut has_ref = false;
     {
         let obj = schema.as_object_mut().expect("checked above");
         for (key, child) in obj.iter_mut() {
-            if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+            if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                if let Some(map) = child.as_object_mut() {
+                    for entry in map.values_mut() {
+                        has_ref |= collapse_children(entry);
+                    }
+                }
+            } else if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
                 has_ref |= collapse_children(child);
             }
         }
@@ -1453,6 +1496,40 @@ mod tests {
         // Explicitly passed single files are never filtered out
         assert_eq!(collect_json_files(&types), vec![types]);
         assert_eq!(collect_schema_files(&openapi), vec![openapi]);
+    }
+
+    #[test]
+    fn bundle_refs_preserves_properties_named_id_and_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut schema = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "$id": { "type": "string" },
+                "$schema": { "type": "integer" },
+                "default": { "type": "string" },
+                "const": { "type": "integer" }
+            },
+            "required": ["$id", "$schema"]
+        });
+        bundle_refs(&mut schema, tmp.path()).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(
+            props.get("$id"),
+            Some(&serde_json::json!({ "type": "string" }))
+        );
+        assert_eq!(
+            props.get("$schema"),
+            Some(&serde_json::json!({ "type": "integer" }))
+        );
+        assert_eq!(
+            props.get("default"),
+            Some(&serde_json::json!({ "type": "string" }))
+        );
+        assert_eq!(
+            props.get("const"),
+            Some(&serde_json::json!({ "type": "integer" }))
+        );
     }
 
     // Remote tests run against a local mockito server so they're deterministic

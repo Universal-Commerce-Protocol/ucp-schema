@@ -274,12 +274,21 @@ pub(super) fn compute_reachable_closure(
         }
     }
 
+    let mut active_targets = active_capabilities.clone();
+    for &idx in active_exts {
+        let item = &loaded[idx];
+        active_targets.insert(item.stem.clone());
+        if let Some(name) = &item.name {
+            active_targets.insert(name.clone());
+        }
+    }
+
     while let Some(idx) = queue.pop_front() {
         let item = &loaded[idx];
         let Some(parent_dir) = item.path.parent() else {
             continue;
         };
-        let inactive_locals = compute_inactive_local_defs(item, active_capabilities);
+        let inactive_locals = compute_inactive_local_defs(item, &active_targets);
         for ref_str in collect_active_external_refs(item, &inactive_locals) {
             let file_part = ref_str.split('#').next().unwrap_or("");
             if file_part.is_empty() {

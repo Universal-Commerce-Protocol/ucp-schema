@@ -261,63 +261,71 @@ pub(super) struct Stage1Closure {
     pub active_cap_indices: BTreeSet<usize>,
     pub active_ext_indices: BTreeSet<usize>,
     pub active_capabilities: BTreeSet<String>,
+    pub profile_version: Option<String>,
 }
 
 pub(super) fn load_stage1(options: &GenerateTypesOptions) -> Result<Stage1Closure, CodegenError> {
-    let (loaded, reachable_indices, active_cap_indices, active_ext_indices, active_capabilities) =
-        if let Some(profile_source) = options.profile.as_deref() {
-            let has_caps = options
-                .capabilities
-                .as_deref()
-                .is_some_and(|s| !s.is_empty());
-            let has_exts = options.extensions.as_deref().is_some_and(|s| !s.is_empty());
-            if options.schema_dir.is_some() || options.vertical.is_some() || has_caps || has_exts {
-                return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
-                    message:
-                        "--profile cannot be combined with --schema-dir, --vertical, --capability, or --extension"
-                            .to_string(),
-                }));
-            }
-            let base_config = SchemaBaseConfig {
-                local_base: options.schema_local_base.as_deref(),
-                remote_base: options.schema_remote_base.as_deref(),
-            };
-            profile::load_and_compute_profile_closure(profile_source, &base_config)?
-        } else {
-            let Some(schema_dir) = options.schema_dir.as_deref() else {
-                return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
-                    message: "--schema-dir is required when --profile is not provided".to_string(),
-                }));
-            };
-            if !schema_dir.exists() {
-                return Err(CodegenError::ResolveError(ResolveError::FileNotFound {
-                    path: schema_dir.to_path_buf(),
-                }));
-            }
-            let loaded = load_all_schemas(schema_dir, options.vertical.as_deref())?;
-            let cap_queries = options.capabilities.as_deref().filter(|s| !s.is_empty());
-            let ext_queries = options.extensions.as_deref().filter(|s| !s.is_empty());
-            let (active_cap_indices, active_ext_indices, active_capabilities) =
-                select_active_schemas(&loaded, cap_queries, ext_queries)?;
-            let include_all = cap_queries.is_none() && ext_queries.is_none();
-            let reachable_indices = compute_reachable_closure(
-                &loaded,
-                &active_cap_indices,
-                &active_ext_indices,
-                &active_capabilities,
-                include_all,
-            );
-            if options.vertical.is_some() {
-                verify_vertical_ref_closure(&loaded, &reachable_indices, &active_capabilities)?;
-            }
-            (
-                loaded,
-                reachable_indices,
-                active_cap_indices,
-                active_ext_indices,
-                active_capabilities,
-            )
+    let (
+        loaded,
+        reachable_indices,
+        active_cap_indices,
+        active_ext_indices,
+        active_capabilities,
+        profile_version,
+    ) = if let Some(profile_source) = options.profile.as_deref() {
+        let has_caps = options
+            .capabilities
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let has_exts = options.extensions.as_deref().is_some_and(|s| !s.is_empty());
+        if options.schema_dir.is_some() || options.vertical.is_some() || has_caps || has_exts {
+            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                message:
+                    "--profile cannot be combined with --schema-dir, --vertical, --capability, or --extension"
+                        .to_string(),
+            }));
+        }
+        let base_config = SchemaBaseConfig {
+            local_base: options.schema_local_base.as_deref(),
+            remote_base: options.schema_remote_base.as_deref(),
         };
+        profile::load_and_compute_profile_closure(profile_source, &base_config)?
+    } else {
+        let Some(schema_dir) = options.schema_dir.as_deref() else {
+            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                message: "--schema-dir is required when --profile is not provided".to_string(),
+            }));
+        };
+        if !schema_dir.exists() {
+            return Err(CodegenError::ResolveError(ResolveError::FileNotFound {
+                path: schema_dir.to_path_buf(),
+            }));
+        }
+        let loaded = load_all_schemas(schema_dir, options.vertical.as_deref())?;
+        let cap_queries = options.capabilities.as_deref().filter(|s| !s.is_empty());
+        let ext_queries = options.extensions.as_deref().filter(|s| !s.is_empty());
+        let (active_cap_indices, active_ext_indices, active_capabilities) =
+            select_active_schemas(&loaded, cap_queries, ext_queries)?;
+        let include_all = cap_queries.is_none() && ext_queries.is_none();
+        let reachable_indices = compute_reachable_closure(
+            &loaded,
+            &active_cap_indices,
+            &active_ext_indices,
+            &active_capabilities,
+            include_all,
+        );
+        if options.vertical.is_some() {
+            verify_vertical_ref_closure(&loaded, &reachable_indices, &active_capabilities)?;
+        }
+        (
+            loaded,
+            reachable_indices,
+            active_cap_indices,
+            active_ext_indices,
+            active_capabilities,
+            None,
+        )
+    };
 
     Ok(Stage1Closure {
         loaded,
@@ -325,6 +333,38 @@ pub(super) fn load_stage1(options: &GenerateTypesOptions) -> Result<Stage1Closur
         active_cap_indices,
         active_ext_indices,
         active_capabilities,
+        profile_version,
+    })
+}
+
+pub(super) fn load_stage1_from_parsed_profile(
+    profile_source: &str,
+    parsed: &ParsedProfile,
+    options: &GenerateTypesOptions,
+) -> Result<Stage1Closure, CodegenError> {
+    let base_config = SchemaBaseConfig {
+        local_base: options.schema_local_base.as_deref(),
+        remote_base: options.schema_remote_base.as_deref(),
+    };
+    let (
+        loaded,
+        reachable_indices,
+        active_cap_indices,
+        active_ext_indices,
+        active_capabilities,
+        profile_version,
+    ) = profile::load_and_compute_profile_closure_from_parsed(
+        profile_source,
+        parsed,
+        &base_config,
+    )?;
+    Ok(Stage1Closure {
+        loaded,
+        reachable_indices,
+        active_cap_indices,
+        active_ext_indices,
+        active_capabilities,
+        profile_version,
     })
 }
 
@@ -344,6 +384,7 @@ pub(super) fn compile_types_from_stage1(
         active_cap_indices,
         active_ext_indices,
         active_capabilities,
+        profile_version: _,
     } = stage1;
 
     // Stage 2: Upfront $defs Hoisting & Collision Qualification

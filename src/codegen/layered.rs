@@ -20,26 +20,23 @@ use serde_json::{json, Map, Value};
 
 use crate::codegen::compose::{deref_local_mixin_refs, find_referenced_container_op};
 use crate::codegen::normalizer::{
-    flatten_object_allof, is_generic_def_name, is_reverse_domain_name, normalize_def_schema,
-    qualify_container_op_name, qualify_def_name, qualify_inline_object_titles, ref_to_def_name,
-    rewrite_refs_to_defs, schema_supports_complete, slice_directional_schemas_with_complete,
-    to_pascal_case,
+    flatten_object_allof, is_reverse_domain_name, normalize_def_schema, qualify_container_op_name,
+    qualify_def_name, qualify_inline_object_titles, ref_to_def_name, rewrite_refs_to_defs,
+    schema_supports_complete, slice_directional_schemas_with_complete, to_pascal_case,
 };
-use crate::codegen::profile::parse_profile_source;
+use crate::codegen::profile::ParsedProfile;
 use crate::codegen::reachability::{
     collect_active_external_refs, compute_inactive_local_defs, is_container_op_key, LoadedSchema,
 };
 use crate::codegen::{
     align_all_directional_refs_with_known, collision_qualified_name, compile_types_from_stage1,
     compute_directional_schema_names, directional_request_suffix,
-    ensure_conditional_variant_request_slices, has_root_schema_body, load_stage1, local_def_ref,
-    prune_empty_object_defs, reify, CodegenError, GenerateTypesOptions, SchemaMap, Stage1Closure,
-    TypesBundleDoc,
+    ensure_conditional_variant_request_slices, has_root_schema_body, load_stage1,
+    load_stage1_from_parsed_profile, local_def_ref, prune_empty_object_defs, reify, CodegenError,
+    GenerateTypesOptions, SchemaMap, Stage1Closure, TypesBundleDoc,
 };
 use crate::error::ResolveError;
-use crate::loader::{
-    for_each_schema_object, for_each_schema_object_mut, load_schema_auto, INSTANCE_DATA_KEYWORDS,
-};
+use crate::loader::{for_each_schema_object, for_each_schema_object_mut};
 use crate::resolver::resolve;
 use crate::types::{Direction, ResolveOptions};
 
@@ -116,7 +113,23 @@ pub fn generate_layered_types(
     options: &GenerateTypesOptions,
 ) -> Result<LayeredTypesBundle, CodegenError> {
     let stage1 = load_stage1(options)?;
-    let ucp_version = extract_ucp_version(options, &stage1);
+    generate_layered_types_from_stage1(stage1, options)
+}
+
+pub(crate) fn generate_layered_types_from_parsed_profile(
+    profile_source: &str,
+    parsed: &ParsedProfile,
+    options: &GenerateTypesOptions,
+) -> Result<LayeredTypesBundle, CodegenError> {
+    let stage1 = load_stage1_from_parsed_profile(profile_source, parsed, options)?;
+    generate_layered_types_from_stage1(stage1, options)
+}
+
+fn generate_layered_types_from_stage1(
+    stage1: Stage1Closure,
+    options: &GenerateTypesOptions,
+) -> Result<LayeredTypesBundle, CodegenError> {
+    let ucp_version = extract_ucp_version(&stage1);
 
     // 1. Compile the base layer with zero active extensions and ambient $defs pruned.
     let base_stage1 = build_base_only_stage1(&stage1);
@@ -320,12 +333,34 @@ pub fn write_layered_bundle(
 ) -> Result<(), CodegenError> {
     let schemas_dir = out_dir.join("schemas");
     let base_dir = schemas_dir.join("base");
+    let ext_dir = schemas_dir.join("extensions");
+    let norm_ext_dir = crate::codegen::reachability::normalize_lexical_path(&ext_dir);
+
+    // Validate all extension output identifiers and containment BEFORE creating directories,
+    // pruning stale files, or writing manifest/base documents.
+    let mut ext_targets: Vec<(std::path::PathBuf, &ExtensionDeltaDoc)> =
+        Vec::with_capacity(bundle.extensions.len());
+    for (fqdn, ext_doc) in &bundle.extensions {
+        validate_extension_filename_stem(fqdn)?;
+        let file_path = ext_dir.join(format!("{fqdn}.json"));
+        let norm_file = crate::codegen::reachability::normalize_lexical_path(&file_path);
+        if !norm_file.starts_with(&norm_ext_dir)
+            || norm_file.parent() != Some(norm_ext_dir.as_path())
+        {
+            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                message: format!(
+                    "invalid extension identifier '{fqdn}': path escapes extensions directory"
+                ),
+            }));
+        }
+        ext_targets.push((file_path, ext_doc));
+    }
+
     fs::create_dir_all(&base_dir).map_err(|source| ResolveError::ReadError {
         path: base_dir.clone(),
         source,
     })?;
-    if !bundle.extensions.is_empty() {
-        let ext_dir = schemas_dir.join("extensions");
+    if !ext_targets.is_empty() {
         fs::create_dir_all(&ext_dir).map_err(|source| ResolveError::ReadError {
             path: ext_dir.clone(),
             source,
@@ -363,11 +398,61 @@ pub fn write_layered_bundle(
 
     write_json_file(&manifest_path, &bundle.manifest, pretty)?;
     write_json_file(&base_dir.join("types.json"), &bundle.base, pretty)?;
-    for (fqdn, ext_doc) in &bundle.extensions {
-        let file_path = schemas_dir.join("extensions").join(format!("{fqdn}.json"));
+    for (file_path, ext_doc) in ext_targets {
         write_json_file(&file_path, ext_doc, pretty)?;
     }
     Ok(())
+}
+
+fn validate_extension_filename_stem(fqdn: &str) -> Result<(), CodegenError> {
+    let invalid = fqdn.is_empty()
+        || fqdn == "."
+        || fqdn == ".."
+        || fqdn.contains('/')
+        || fqdn.contains('\\')
+        || fqdn.contains("..")
+        || fqdn.contains('\0')
+        || fqdn.starts_with('.');
+    if invalid {
+        return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+            message: format!(
+                "invalid extension identifier '{fqdn}': must be a safe single filename component"
+            ),
+        }));
+    }
+    Ok(())
+}
+
+/// Positively recognize a container-shaped capability schema/extension block:
+/// an object whose `$defs` declares at least one `{op}_{dir}` entry and whose root contains
+/// only `$defs` plus non-validation metadata/annotation keywords.
+fn is_container_extension_block(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let has_op_defs = obj
+        .get("$defs")
+        .and_then(Value::as_object)
+        .is_some_and(|d| d.keys().any(|k| is_container_op_key(k)));
+    if !has_op_defs {
+        return false;
+    }
+    obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "$defs"
+                | "$id"
+                | "$schema"
+                | "$comment"
+                | "title"
+                | "description"
+                | "name"
+                | "version"
+                | "extends"
+                | "requires"
+                | "examples"
+        )
+    })
 }
 
 /// Resolve a single extension's delta schema for one `(capability_fqdn, direction, operation)`
@@ -389,11 +474,45 @@ pub fn resolve_extension_delta(
     let Some(ext_defs_obj) = ext_schema.get("$defs").and_then(Value::as_object) else {
         return Ok(None);
     };
-    let Some(ext_block) = ext_defs_obj.get(capability_fqdn) else {
+    let Some(raw_ext_block) = ext_defs_obj.get(capability_fqdn) else {
         return Ok(None);
     };
 
-    if let Some(base) = base_schema {
+    // Positively recognize container-shaped capability extension blocks: an object whose
+    // `$defs` declares `{op}_{dir}` shapes (e.g. `search_request` / `search_response`) and
+    // carries no constraint keywords at its own root. Never misclassify boolean schemas (`false`)
+    // or constraint-only objects (e.g. `{"required": ["token"]}`) as empty containers.
+    let op_key = format!("{}_{}", operation.to_lowercase(), direction.dir_str());
+    let (ext_block, container_op_key) = if is_container_extension_block(raw_ext_block) {
+        if let Some(op_block) = raw_ext_block
+            .get("$defs")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get(&op_key))
+        {
+            (op_block, Some(op_key.as_str()))
+        } else {
+            return Ok(None);
+        }
+    } else {
+        (raw_ext_block, None)
+    };
+
+    let effective_base = base_schema.map(|base| {
+        if let Some(key) = container_op_key {
+            if is_container_extension_block(base) {
+                if let Some(base_op) = base
+                    .get("$defs")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get(key))
+                {
+                    return base_op;
+                }
+            }
+        }
+        base
+    });
+
+    if let Some(base) = effective_base {
         check_conjunctive_annotation_compatibility(
             ext_block,
             base,
@@ -440,20 +559,31 @@ pub fn resolve_extension_delta(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let base_def_map: BTreeMap<String, Value> = base_defs
-        .into_iter()
-        .map(|(k, v)| (to_pascal_case(&k), v))
-        .collect();
+    // Index base `$defs` by BOTH original raw key (e.g. `snake_case`) and PascalCase so
+    // raw schemas with `#/$defs/line_item` and compiled schemas with `#/$defs/LineItem`
+    // both dereference and strip covered supertype `$ref`s cleanly.
+    let mut base_def_map: BTreeMap<String, Value> = BTreeMap::new();
+    for (k, v) in base_defs {
+        let pascal = to_pascal_case(&k);
+        base_def_map.insert(k, v.clone());
+        base_def_map.entry(pascal).or_insert(v);
+    }
     let base_def_names: BTreeSet<String> = base_def_map.keys().cloned().collect();
 
     let mut stripped = strip_root_base_ref_matching(&prepared, |ref_str| {
+        if let Some(op_k) = container_op_key {
+            let suffix = format!("#/$defs/{op_k}");
+            if ref_str == suffix || ref_str.ends_with(&suffix) {
+                return true;
+            }
+        }
         if let Some(local) = ref_str.strip_prefix("#/$defs/") {
-            local == cap_stem
+            local == cap_stem || to_pascal_case(local) == cap_stem
         } else {
             ref_to_def_name(ref_str, None) == cap_stem
         }
     });
-    if let Some(base) = base_schema {
+    if let Some(base) = effective_base {
         let mut ref_counts = count_local_def_uses(&stripped, &local_defs);
         strip_covered_base_refs(
             &mut stripped,
@@ -555,24 +685,9 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result
     Ok(())
 }
 
-fn extract_ucp_version(options: &GenerateTypesOptions, stage1: &Stage1Closure) -> Option<String> {
-    if let Some(profile_source) = options.profile.as_deref() {
-        if let Ok(profile_val) = load_schema_auto(profile_source) {
-            if let Some(v) = profile_val
-                .get("ucp")
-                .and_then(|u| u.get("version"))
-                .and_then(Value::as_str)
-            {
-                return Some(v.to_string());
-            }
-        }
-        if let Ok(parsed) = parse_profile_source(profile_source) {
-            if let Some(cap) = parsed.capabilities.first() {
-                if !cap.version.is_empty() {
-                    return Some(cap.version.clone());
-                }
-            }
-        }
+fn extract_ucp_version(stage1: &Stage1Closure) -> Option<String> {
+    if let Some(v) = stage1.profile_version.as_ref() {
+        return Some(v.clone());
     }
     for item in &stage1.loaded {
         if let Some(id) = item.schema.get("$id").and_then(Value::as_str) {
@@ -649,6 +764,7 @@ fn build_base_only_stage1(stage1: &Stage1Closure) -> Stage1Closure {
         active_cap_indices: stage1.active_cap_indices.clone(),
         active_ext_indices: BTreeSet::new(),
         active_capabilities: stage1.active_capabilities.clone(),
+        profile_version: stage1.profile_version.clone(),
     }
 }
 
@@ -1070,8 +1186,6 @@ fn compile_extension_delta(
         }
     }
     align_all_directional_refs_with_known(&mut defs, &all_sliced_bases, &all_known_defs);
-    // Align container request ops too (their suffix is `Request` rather than `CreateRequest`,
-    // matching `catalog_search_request` -> `SearchRequest` etc. if any directional sub-refs exist).
     flatten_object_allof(&mut defs);
 
     // Stage 7: Ordered anyOf union lowering & subtype registration
@@ -1158,11 +1272,20 @@ fn hoist_extension_only_external_files(
         .flat_map(|(i, item)| item.resolved_urls.iter().map(move |u| (u.as_str(), i)))
         .collect();
 
+    let mut active_targets = stage1.active_capabilities.clone();
+    for &idx in &stage1.active_ext_indices {
+        let ext_item = &stage1.loaded[idx];
+        active_targets.insert(ext_item.stem.clone());
+        if let Some(name) = &ext_item.name {
+            active_targets.insert(name.clone());
+        }
+    }
+
     let mut visited = BTreeSet::from([ext_idx]);
     let mut queue = VecDeque::from([ext_idx]);
     while let Some(idx) = queue.pop_front() {
         let item = &stage1.loaded[idx];
-        let inactive = compute_inactive_local_defs(item, &stage1.active_capabilities);
+        let inactive = compute_inactive_local_defs(item, &active_targets);
         for ext_ref in collect_active_external_refs(item, &inactive) {
             let file_part = ext_ref.split('#').next().unwrap_or("");
             if file_part.is_empty() {
@@ -1174,11 +1297,7 @@ fn hoist_extension_only_external_files(
                 continue;
             };
             let target = &stage1.loaded[target_idx];
-            if target.is_capability || target.is_extension {
-                continue;
-            }
-            // If this external file is already represented in base.defs, leave refs pointing to base.
-            if base_def_names.contains(&target.stem_pascal) {
+            if target.is_capability {
                 continue;
             }
             if !visited.insert(target_idx) {
@@ -1186,6 +1305,10 @@ fn hoist_extension_only_external_files(
             }
             queue.push_back(target_idx);
 
+            // Inspect every non-FQDN `$defs` helper individually even when `target.stem_pascal`
+            // is in `base_def_names` (catches helpers pruned by `prune_ambient = true`) and
+            // when `target.is_extension` (hoists parent-extension helper types for multi-level
+            // extension-of-extension schemas). Unreferenced helpers are pruned by reachability.
             if let Some(target_defs) = target.schema.get("$defs").and_then(Value::as_object) {
                 for (k, v) in target_defs {
                     if is_reverse_domain_name(k) {
@@ -1205,7 +1328,9 @@ fn hoist_extension_only_external_files(
                     }
                 }
             }
-            if has_root_schema_body(&target.schema)
+            if !target.is_extension
+                && !base_def_names.contains(&target.stem_pascal)
+                && has_root_schema_body(&target.schema)
                 && !raw_local_defs.contains_key(&target.stem_pascal)
             {
                 let mut cloned = target.schema.clone();
@@ -1227,40 +1352,26 @@ fn rewrite_extension_refs(
     ext_stem_pascal: &str,
     local_key_map: &BTreeMap<String, String>,
 ) {
-    match val {
-        Value::Object(obj) => {
-            if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str).map(str::to_string) {
-                if let Some(raw_local) = ref_str.strip_prefix("#/$defs/") {
-                    let target = local_key_map
-                        .get(raw_local)
-                        .cloned()
-                        .unwrap_or_else(|| qualify_def_name(ext_stem_pascal, raw_local));
-                    obj.insert(
-                        "$ref".to_string(),
-                        Value::String(format!("#/$defs/{target}")),
-                    );
-                } else {
-                    let target = ref_to_def_name(&ref_str, Some(ext_stem_pascal));
-                    obj.insert(
-                        "$ref".to_string(),
-                        Value::String(format!("#/$defs/{target}")),
-                    );
-                }
-            }
-            for (k, v) in obj.iter_mut() {
-                if INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
-                    continue;
-                }
-                rewrite_extension_refs(v, ext_stem_pascal, local_key_map);
+    for_each_schema_object_mut(val, &mut |obj| {
+        if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str).map(str::to_string) {
+            if let Some(raw_local) = ref_str.strip_prefix("#/$defs/") {
+                let target = local_key_map
+                    .get(raw_local)
+                    .cloned()
+                    .unwrap_or_else(|| qualify_def_name(ext_stem_pascal, raw_local));
+                obj.insert(
+                    "$ref".to_string(),
+                    Value::String(format!("#/$defs/{target}")),
+                );
+            } else {
+                let target = ref_to_def_name(&ref_str, Some(ext_stem_pascal));
+                obj.insert(
+                    "$ref".to_string(),
+                    Value::String(format!("#/$defs/{target}")),
+                );
             }
         }
-        Value::Array(arr) => {
-            for item in arr {
-                rewrite_extension_refs(item, ext_stem_pascal, local_key_map);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Verify that an extension block's `ucp_request`/`ucp_response` annotations on base-owned
@@ -1582,6 +1693,8 @@ fn strip_covered_base_refs(
             .strip_prefix("#/$defs/")
             .is_some_and(|t| covered_base_refs.contains(t))
             || (!ref_str.starts_with('#')
+                && !ref_str.contains("://")
+                && !ref_str.starts_with("urn:")
                 && covered_base_refs.contains(&ref_to_def_name(ref_str, None)))
     });
 
@@ -1590,6 +1703,9 @@ fn strip_covered_base_refs(
     // Instead, specialize a fresh `<def>Overlay` clone for this covered site and leave the
     // original helper intact for uncovered sites.
     if let Some(def_name) = local_def_ref(delta_node).map(str::to_string) {
+        if stripped_defs.contains(&def_name) {
+            return;
+        }
         if let Some(orig_def) = ext_local_defs.get(&def_name).cloned() {
             let uses = local_def_uses.get(&def_name).copied().unwrap_or(1);
             if uses <= 1 {
@@ -1728,6 +1844,11 @@ fn collect_direct_enforced_base_defs(
         if let Some(target) = local_def_ref(node) {
             if seen.insert(target.to_string()) {
                 out.insert(target.to_string());
+                let pascal = to_pascal_case(target);
+                if pascal != target {
+                    out.insert(pascal.clone());
+                    super_queue.push_back(pascal);
+                }
                 super_queue.push_back(target.to_string());
                 if let Some(unsliced) = strip_directional_suffix(target) {
                     out.insert(unsliced.to_string());
@@ -2081,10 +2202,4 @@ fn inline_referenced_base_defs(
         collect_local_refs_into(base_val, &mut queue);
         ext_defs.insert(target, base_val.clone());
     }
-}
-
-// Keep `is_generic_def_name` reference in scope when checking future naming rules.
-#[allow(dead_code)]
-fn _assert_imports_used() {
-    let _ = is_generic_def_name;
 }

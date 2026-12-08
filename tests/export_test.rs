@@ -320,3 +320,89 @@ fn legacy_definitions_only_survive_through_reachable_references() {
     assert!(exported.get("definitions").is_none());
     assert_eq!(exported["$defs"].as_object().unwrap().len(), 1);
 }
+
+#[test]
+fn reachable_external_ref_with_fragment_reports_outside_document() {
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "meta": { "$ref": "../ucp.json#/$defs/request_meta" }
+        }
+    });
+    let error = export_schema(&schema).unwrap_err().to_string();
+    assert!(
+        error.contains("outside the supplied"),
+        "expected external-ref error rather than missing-pointer error, got: {error}"
+    );
+}
+
+#[test]
+fn nested_embedded_schema_keyword_is_stripped_while_root_and_property_survive() {
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.test/root.json",
+        "type": "object",
+        "properties": {
+            "$schema": { "type": "string" },
+            "item": { "$ref": "https://example.test/embedded.json" }
+        },
+        "$defs": {
+            "embedded": {
+                "$id": "https://example.test/embedded.json",
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                }
+            }
+        }
+    });
+    let exported = assert_equivalent(
+        &schema,
+        &[json!({ "$schema": "ok", "item": { "id": "1" } })],
+        &[json!({ "$schema": 123, "item": { "id": "1" } })],
+    );
+    assert_eq!(
+        exported.get("$schema").and_then(Value::as_str),
+        Some("https://json-schema.org/draft/2020-12/schema"),
+        "root $schema must survive"
+    );
+    assert!(
+        exported["properties"].get("$schema").is_some(),
+        "property literally named `$schema` must survive"
+    );
+    assert!(
+        exported["properties"]["item"].get("$schema").is_none(),
+        "non-root embedded `$schema` must be stripped when `$id` is stripped: {exported}"
+    );
+}
+
+#[test]
+fn export_cli_accepts_short_output_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("in.json");
+    let output = tmp.path().join("out.json");
+    std::fs::write(
+        &input,
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": { "id": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_cmd::cargo::cargo_bin_cmd!("ucp-schema")
+        .args([
+            "export",
+            input.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
+    assert_eq!(parsed["type"], "object");
+}

@@ -1309,7 +1309,20 @@ fn collect_all_refs(v: &Value, out: &mut Vec<String>) {
                 out.push(r.to_string());
             }
             for (k, sub) in map {
-                if !matches!(k.as_str(), "const" | "enum" | "examples" | "default") {
+                if matches!(
+                    k.as_str(),
+                    "properties"
+                        | "$defs"
+                        | "definitions"
+                        | "patternProperties"
+                        | "dependentSchemas"
+                ) {
+                    if let Some(inner) = sub.as_object() {
+                        for child in inner.values() {
+                            collect_all_refs(child, out);
+                        }
+                    }
+                } else if !matches!(k.as_str(), "const" | "enum" | "examples" | "default") {
                     collect_all_refs(sub, out);
                 }
             }
@@ -1321,4 +1334,597 @@ fn collect_all_refs(v: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+#[test]
+fn write_layered_bundle_rejects_path_traversal_fqdn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas_dir = write_synthetic_corpus(tmp.path());
+    let mut bundle = generate_layered_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(&schemas_dir)
+            .capabilities(["org.example.shopping.checkout"])
+            .extensions(["org.example.shopping.discount"]),
+    )
+    .unwrap();
+    let valid_doc = bundle
+        .extensions
+        .remove("org.example.shopping.discount")
+        .unwrap();
+    bundle
+        .extensions
+        .insert("../../escaped".to_string(), valid_doc);
+
+    let out_dir = tmp.path().join("bundle_out");
+    // Pre-populate a valid manifest + file so we also verify validation happens BEFORE any writes.
+    fs::create_dir_all(&out_dir).unwrap();
+    let sentinel = out_dir.join("manifest.json");
+    fs::write(&sentinel, "sentinel").unwrap();
+
+    let err = write_layered_bundle(&bundle, &out_dir, false).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid extension identifier"),
+        "expected path-traversal rejection, got: {err}"
+    );
+    assert!(!tmp.path().join("escaped.json").exists());
+    assert_eq!(
+        fs::read_to_string(&sentinel).unwrap(),
+        "sentinel",
+        "invalid extension identifier must fail before mutating existing out_dir"
+    );
+}
+
+#[test]
+fn resolve_extension_delta_handles_raw_snake_case_base_defs_and_container_capabilities() {
+    // 1. Raw base schema using `snake_case` `$defs` key `line_item` referenced as `#/$defs/line_item`.
+    let raw_base = json!({
+        "type": "object",
+        "properties": {
+            "items": { "type": "array", "items": { "$ref": "#/$defs/line_item" } }
+        },
+        "$defs": {
+            "line_item": {
+                "type": "object",
+                "properties": { "sku": { "type": "string" } },
+                "required": ["sku"]
+            }
+        }
+    });
+    let ext = json!({
+        "name": "org.example.shopping.gift",
+        "$defs": {
+            "gift_line_item": {
+                "allOf": [
+                    { "$ref": "types/line_item.json" },
+                    { "type": "object", "properties": { "gift_note": { "type": "string" } } }
+                ]
+            },
+            "org.example.shopping.checkout": {
+                "allOf": [
+                    { "$ref": "checkout.json" },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "items": {
+                                "type": "array",
+                                "items": { "$ref": "#/$defs/gift_line_item" }
+                            }
+                        }
+                    }
+                ]
+            }
+        }
+    });
+    let delta = resolve_extension_delta(
+        &ext,
+        "org.example.shopping.checkout",
+        Some(&raw_base),
+        Direction::Request,
+        "create",
+    )
+    .unwrap()
+    .expect("delta must be emitted");
+    let serialized = serde_json::to_string(&delta).unwrap();
+    assert!(
+        !serialized.contains("types/line_item.json"),
+        "covered raw snake_case base def ref must be stripped: {serialized}"
+    );
+    assert!(serialized.contains("gift_note"));
+
+    // 2. Container-shaped capability whose extension block nests `$defs["search_request"]`.
+    let container_base = json!({
+        "name": "org.example.shopping.catalog.search",
+        "$defs": {
+            "search_request": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }
+        }
+    });
+    let container_ext = json!({
+        "name": "org.example.shopping.catalog.promo",
+        "$defs": {
+            "org.example.shopping.catalog.search": {
+                "$defs": {
+                    "search_request": {
+                        "allOf": [
+                            { "$ref": "catalog_search.json#/$defs/search_request" },
+                            {
+                                "type": "object",
+                                "properties": { "promo_only": { "type": "boolean" } }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    });
+    let container_delta = resolve_extension_delta(
+        &container_ext,
+        "org.example.shopping.catalog.search",
+        Some(&container_base),
+        Direction::Request,
+        "search",
+    )
+    .unwrap()
+    .expect("container delta must be emitted for search_request");
+    let container_ser = serde_json::to_string(&container_delta).unwrap();
+    assert!(
+        !container_ser.contains("catalog_search.json"),
+        "container base op ref must be stripped: {container_ser}"
+    );
+    assert!(container_ser.contains("promo_only"));
+}
+
+#[test]
+fn layered_extensions_hoist_pruned_base_helpers_parent_ext_defs_and_keyword_named_props() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas_dir = tmp.path().join("schemas");
+    let shopping = schemas_dir.join("shopping");
+    let types_dir = shopping.join("types");
+    fs::create_dir_all(&types_dir).unwrap();
+
+    // Base-included shared file with a root type used by checkout AND an auxiliary `$defs` helper
+    // (`extra_badge`) that base does NOT reference (so `prune_ambient` drops it from base).
+    fs::write(
+        types_dir.join("amount.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "integer",
+            "minimum": 0,
+            "$defs": {
+                "extra_badge": {
+                    "type": "object",
+                    "properties": { "label": { "type": "string" } },
+                    "required": ["label"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        shopping.join("checkout.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.checkout",
+            "type": "object",
+            "properties": {
+                "total": { "$ref": "types/amount.json" }
+            },
+            "required": ["total"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Parent extension declaring a reusable helper `$defs/promo_tag`.
+    fs::write(
+        shopping.join("promo.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.promo",
+            "$defs": {
+                "promo_tag": {
+                    "type": "object",
+                    "properties": { "tag": { "type": "string" } },
+                    "required": ["tag"]
+                },
+                "org.example.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "promo": { "$ref": "#/$defs/promo_tag" }
+                            }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Child extension extending parent extension, referencing:
+    // 1. Pruned helper `types/amount.json#/$defs/extra_badge` (from a base-owned file!)
+    // 2. Parent extension helper `promo.json#/$defs/promo_tag` (from `target.is_extension`!)
+    // 3. Inside a property literally named `"default"`!
+    fs::write(
+        shopping.join("vip_promo.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.vip_promo",
+            "$defs": {
+                "org.example.shopping.promo": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "default": { "$ref": "types/amount.json#/$defs/extra_badge" },
+                                "vip_tag": { "$ref": "promo.json#/$defs/promo_tag" }
+                            }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = generate_layered_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(&schemas_dir)
+            .capabilities(["org.example.shopping.checkout"])
+            .extensions([
+                "org.example.shopping.promo",
+                "org.example.shopping.vip_promo",
+            ]),
+    )
+    .unwrap();
+
+    assert!(
+        !bundle.base.defs.contains_key("ExtraBadge")
+            && !bundle.base.defs.contains_key("AmountExtraBadge"),
+        "ambient helper unused by base should be pruned from base layer"
+    );
+
+    let vip_doc = &bundle.extensions["org.example.shopping.vip_promo"];
+    let vip_val = serde_json::to_value(vip_doc).unwrap();
+    let mut refs = Vec::new();
+    collect_all_refs(&vip_val, &mut refs);
+    assert!(!refs.is_empty(), "vip_promo should emit resolved $refs");
+    for r in &refs {
+        if let Some(local) = r.strip_prefix("#/$defs/") {
+            assert!(
+                vip_doc.defs.contains_key(local),
+                "dangling local ref '{r}' in vip_promo; defs={:?}",
+                vip_doc.defs.keys().collect::<Vec<_>>()
+            );
+        } else if let Some(base_ref) = r.strip_prefix(&format!("{BASE_LAYER_REL_REF}#/$defs/")) {
+            assert!(
+                bundle.base.defs.contains_key(base_ref),
+                "dangling base ref '{r}' in vip_promo"
+            );
+        } else {
+            panic!("unrewritten external ref '{r}' in vip_promo");
+        }
+    }
+}
+
+#[test]
+fn generate_types_cli_rejects_layered_out_dir_inside_schema_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas_dir = write_synthetic_corpus(tmp.path());
+
+    cargo_bin_cmd!("ucp-schema")
+        .args([
+            "generate-types",
+            "--schema-dir",
+            schemas_dir.to_str().unwrap(),
+            "--layered",
+            "--out-dir",
+            schemas_dir.join("layered_out").to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("alias_to_schemas");
+        std::os::unix::fs::symlink(&schemas_dir, &alias).unwrap();
+        cargo_bin_cmd!("ucp-schema")
+            .args([
+                "generate-types",
+                "--schema-dir",
+                schemas_dir.to_str().unwrap(),
+                "--layered",
+                "--out-dir",
+                alias.join("nonexistent/bundle").to_str().unwrap(),
+            ])
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn recursive_extension_overlay_does_not_stack_overflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas_dir = tmp.path().join("schemas");
+    let shopping = schemas_dir.join("shopping");
+    fs::create_dir_all(&shopping).unwrap();
+
+    fs::write(
+        shopping.join("checkout.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.checkout",
+            "type": "object",
+            "properties": { "node": { "$ref": "#/$defs/node" } },
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": { "next": { "$ref": "#/$defs/node" } }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        shopping.join("rec_ext.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.rec_ext",
+            "$defs": {
+                "overlay": {
+                    "type": "object",
+                    "properties": {
+                        "next": { "$ref": "#/$defs/overlay" },
+                        "gift": { "type": "string" }
+                    }
+                },
+                "org.example.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": { "node": { "$ref": "#/$defs/overlay" } }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = generate_layered_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(&schemas_dir)
+            .capabilities(["org.example.shopping.checkout"])
+            .extensions(["org.example.shopping.rec_ext"]),
+    )
+    .unwrap();
+    assert!(bundle
+        .extensions
+        .contains_key("org.example.shopping.rec_ext"));
+}
+
+#[test]
+fn resolve_extension_delta_preserves_constraint_only_blocks_and_distinct_external_uris() {
+    let base = json!({
+        "type": "object",
+        "properties": {
+            "p": { "$ref": "https://a.test/value.json" }
+        }
+    });
+
+    // 8A: Constraint-only object `{"required": ["token"]}` must NOT be dropped as empty container.
+    let req_ext = json!({
+        "name": "org.example.shopping.token_req",
+        "$defs": {
+            "org.example.shopping.checkout": { "required": ["token"] }
+        }
+    });
+    let req_delta = resolve_extension_delta(
+        &req_ext,
+        "org.example.shopping.checkout",
+        Some(&base),
+        Direction::Request,
+        "create",
+    )
+    .unwrap()
+    .expect("constraint-only extension block must emit a delta");
+    let v_req = jsonschema::draft202012::new(&req_delta).unwrap();
+    assert!(!v_req.is_valid(&json!({})));
+    assert!(v_req.is_valid(&json!({ "token": "ok" })));
+
+    // 8B: Boolean `false` extension block must NOT be dropped as empty container.
+    let false_ext = json!({
+        "name": "org.example.shopping.forbid",
+        "$defs": {
+            "org.example.shopping.checkout": false
+        }
+    });
+    let false_delta = resolve_extension_delta(
+        &false_ext,
+        "org.example.shopping.checkout",
+        Some(&base),
+        Direction::Request,
+        "create",
+    )
+    .unwrap()
+    .expect("boolean false extension block must emit a delta");
+    assert_eq!(false_delta, json!(false));
+
+    // 9: Different external URIs sharing a basename (`a.test/value.json` vs `b.test/value.json`)
+    // must NOT be equated or stripped.
+    let uri_ext = json!({
+        "name": "org.example.shopping.strict_val",
+        "$defs": {
+            "org.example.shopping.checkout": {
+                "allOf": [
+                    { "$ref": "checkout.json" },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "p": {
+                                "allOf": [
+                                    { "$ref": "https://b.test/value.json" },
+                                    { "minLength": 3 }
+                                ]
+                            }
+                        }
+                    }
+                ]
+            }
+        }
+    });
+    // 9: Different external URIs sharing a basename (`a.test/value.json` vs `b.test/value.json`)
+    // must NOT be equated or stripped — even when base wraps `a.test/value.json` in a local
+    // `#/$defs/Value` alias!
+    let aliased_base = json!({
+        "type": "object",
+        "properties": { "p": { "$ref": "#/$defs/Value" } },
+        "$defs": { "Value": { "$ref": "https://a.test/value.json" } }
+    });
+    for b in [&base, &aliased_base] {
+        let uri_delta = resolve_extension_delta(
+            &uri_ext,
+            "org.example.shopping.checkout",
+            Some(b),
+            Direction::Request,
+            "create",
+        )
+        .unwrap()
+        .expect("delta must be emitted");
+        assert!(
+            serde_json::to_string(&uri_delta)
+                .unwrap()
+                .contains("https://b.test/value.json"),
+            "distinct external URI ref sharing basename must NOT be stripped: {uri_delta}"
+        );
+    }
+}
+
+#[test]
+fn profile_mode_crawls_helpers_under_parent_extension_keyed_blocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas_dir = tmp.path().join("schemas");
+    let shopping = schemas_dir.join("shopping");
+    let types_dir = shopping.join("types");
+    fs::create_dir_all(&types_dir).unwrap();
+
+    fs::write(
+        types_dir.join("badge.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.org/2026-08-25/schemas/shopping/types/badge.json",
+            "type": "object",
+            "required": ["label"],
+            "properties": { "label": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shopping.join("checkout.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.org/2026-08-25/schemas/shopping/checkout.json",
+            "name": "org.example.shopping.checkout",
+            "type": "object",
+            "properties": { "id": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shopping.join("promo.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.org/2026-08-25/schemas/shopping/promo.json",
+            "name": "org.example.shopping.promo",
+            "$defs": {
+                "org.example.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        { "type": "object", "properties": { "promo": { "type": "string" } } }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shopping.join("vip_promo.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.org/2026-08-25/schemas/shopping/vip_promo.json",
+            "name": "org.example.shopping.vip_promo",
+            "$defs": {
+                "org.example.shopping.promo": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": { "badge": { "$ref": "types/badge.json" } }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let profile_path = tmp.path().join("profile.json");
+    fs::write(
+        &profile_path,
+        serde_json::to_string_pretty(&json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "capabilities": {
+                    "org.example.shopping.checkout": [{
+                        "version": "2026-08-25",
+                        "schema": "https://example.org/2026-08-25/schemas/shopping/checkout.json"
+                    }],
+                    "org.example.shopping.promo": [{
+                        "version": "2026-08-25",
+                        "extends": "org.example.shopping.checkout",
+                        "schema": "https://example.org/2026-08-25/schemas/shopping/promo.json"
+                    }],
+                    "org.example.shopping.vip_promo": [{
+                        "version": "2026-08-25",
+                        "extends": "org.example.shopping.promo",
+                        "schema": "https://example.org/2026-08-25/schemas/shopping/vip_promo.json"
+                    }]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = generate_layered_types(
+        &GenerateTypesOptions::new()
+            .profile(profile_path.to_str().unwrap())
+            .schema_local_base(tmp.path())
+            .schema_remote_base("https://example.org/2026-08-25"),
+    )
+    .unwrap();
+    let vip = &bundle.extensions["org.example.shopping.vip_promo"];
+    assert!(
+        vip.defs.contains_key("Badge"),
+        "profile crawler must load helper referenced inside parent-extension block; defs={:?}",
+        vip.defs.keys().collect::<Vec<_>>()
+    );
 }

@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::codegen::layered::{generate_layered_types, LayeredTypesBundle, BASE_LAYER_REL_REF};
+use crate::codegen::layered::{
+    generate_layered_types, generate_layered_types_from_parsed_profile, LayeredTypesBundle,
+    BASE_LAYER_REL_REF,
+};
 use crate::codegen::normalizer::{qualify_container_op_name, ref_to_def_name, to_pascal_case};
 use crate::codegen::profile::{
     parse_profile_source, relocate_url_via_base_config, resolve_service_schema_target,
@@ -30,8 +33,10 @@ use crate::compose::{Capability, SchemaBaseConfig};
 use crate::error::ResolveError;
 use crate::loader::{
     bundle_refs, bundle_refs_with_url_mapping, for_each_schema_object_mut, is_url,
-    load_schema_auto, navigate_fragment, INSTANCE_DATA_KEYWORDS,
+    load_schema_auto, INSTANCE_DATA_KEYWORDS, SCHEMA_MAP_KEYWORDS,
 };
+use crate::resolver::resolve;
+use crate::types::{Direction, ResolveOptions};
 
 pub use compact::{compact_mcp_schema, CompactOptions};
 
@@ -386,7 +391,7 @@ pub fn generate_mcp(options: &GenerateMcpOptions) -> Result<McpToolsDoc, Codegen
                 ));
         }
         let parsed = parse_profile_source(profile)?;
-        let selected = select_mcp_services(Some(profile), parsed.mcp_services, options)?;
+        let selected = select_mcp_services(Some(profile), parsed.mcp_services.clone(), options)?;
         let mut type_opts = GenerateTypesOptions::new().profile(profile);
         if let Some(local) = options.schema_local_base.as_ref() {
             type_opts = type_opts.schema_local_base(local.clone());
@@ -394,7 +399,7 @@ pub fn generate_mcp(options: &GenerateMcpOptions) -> Result<McpToolsDoc, Codegen
         if let Some(remote) = options.schema_remote_base.as_deref() {
             type_opts = type_opts.schema_remote_base(remote);
         }
-        let bundle = generate_layered_types(&type_opts)?;
+        let bundle = generate_layered_types_from_parsed_profile(profile, &parsed, &type_opts)?;
         (Some(profile), parsed.capabilities, selected, bundle)
     } else {
         let (Some(dir), Some(vert)) = (options.schema_dir.as_deref(), options.vertical.as_deref())
@@ -515,6 +520,7 @@ pub fn generate_mcp(options: &GenerateMcpOptions) -> Result<McpToolsDoc, Codegen
 
             let output_schema = if options.include_output_schemas {
                 match build_method_output_schema(
+                    method_name,
                     method_obj,
                     component_schemas,
                     template_path,
@@ -789,7 +795,13 @@ fn collect_external_refs(
                 }
             }
             for (k, child) in obj {
-                if !INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
+                if SCHEMA_MAP_KEYWORDS.contains(&k.as_str()) {
+                    if let Some(map) = child.as_object() {
+                        for sub in map.values() {
+                            collect_external_refs(sub, component_schemas, seen_components, out);
+                        }
+                    }
+                } else if !INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
                     collect_external_refs(child, component_schemas, seen_components, out);
                 }
             }
@@ -838,7 +850,7 @@ impl ToolDefTable {
     /// any conflicting helper def whose schema differs from an already-registered def of the
     /// same name (never silently dropping definitions via first-wins insertion).
     fn insert_composed_op(&mut self, preferred_op_name: &str, mut op_schema: Value) -> String {
-        let op_sub_defs = op_schema
+        let mut op_sub_defs = op_schema
             .as_object_mut()
             .and_then(|o| o.remove("$defs"))
             .and_then(|v| match v {
@@ -847,15 +859,61 @@ impl ToolDefTable {
             })
             .unwrap_or_default();
 
-        // Build collision-free rename table for `op_sub_defs` against existing `self.defs`.
-        let mut rename_map: BTreeMap<String, String> = BTreeMap::new();
+        // Allocate the op root's target key first (reusing `preferred_op_name` if structurally
+        // equal after relocating root self-references `"$ref": "#"` to `#/$defs/<op_key>`).
+        let mut candidate_root_name = preferred_op_name.to_string();
+        let mut op_with_pref = op_schema.clone();
+        let mut sub_defs_with_pref = op_sub_defs.clone();
+        rewrite_root_self_refs(&mut op_with_pref, &candidate_root_name);
+        for dv in sub_defs_with_pref.values_mut() {
+            rewrite_root_self_refs(dv, &candidate_root_name);
+        }
+
+        let reuse_preferred = self.defs.get(preferred_op_name).is_some_and(|existing| {
+            // Check whether relocating root self-refs to `preferred_op_name` makes the op
+            // identical (with its sub-defs remapped) to the already-registered definition.
+            let mut probe = op_with_pref.clone();
+            let mut probe_map: BTreeMap<String, String> = sub_defs_with_pref
+                .keys()
+                .map(|dk| (dk.clone(), dk.clone()))
+                .collect();
+            let mut probe_reserved: BTreeSet<String> = self.defs.keys().cloned().collect();
+            for dk in sub_defs_with_pref.keys() {
+                probe_reserved.insert(dk.clone());
+            }
+            resolve_def_rename_fixpoint(
+                &self.defs,
+                &sub_defs_with_pref,
+                &mut probe_map,
+                &mut probe_reserved,
+            );
+            if probe_map.iter().any(|(k, v)| k != v) {
+                remap_local_defs_refs(&mut probe, &probe_map);
+            }
+            existing == &probe
+        });
+
+        let (mut op_schema, op_sub_defs) = if reuse_preferred {
+            (op_with_pref, sub_defs_with_pref)
+        } else {
+            candidate_root_name = self.allocate_name(preferred_op_name);
+            rewrite_root_self_refs(&mut op_schema, &candidate_root_name);
+            for dv in op_sub_defs.values_mut() {
+                rewrite_root_self_refs(dv, &candidate_root_name);
+            }
+            (op_schema, op_sub_defs)
+        };
+
+        // Build collision-free rename table for `op_sub_defs` against existing `self.defs`
+        // (and reserve `candidate_root_name` so no helper def collides with the op root).
+        let mut rename_map: BTreeMap<String, String> = op_sub_defs
+            .keys()
+            .map(|dk| (dk.clone(), dk.clone()))
+            .collect();
         let mut reserved: BTreeSet<String> = self.defs.keys().cloned().collect();
-        for (dk, dv) in &op_sub_defs {
-            if let Some(existing) = self.defs.get(dk) {
-                if existing == dv {
-                    rename_map.insert(dk.clone(), dk.clone());
-                    continue;
-                }
+        reserved.insert(candidate_root_name.clone());
+        for dk in op_sub_defs.keys() {
+            if dk == &candidate_root_name {
                 let mut n = 2usize;
                 let fresh = loop {
                     let cand = format!("{dk}{n}");
@@ -868,9 +926,9 @@ impl ToolDefTable {
                 rename_map.insert(dk.clone(), fresh);
             } else {
                 reserved.insert(dk.clone());
-                rename_map.insert(dk.clone(), dk.clone());
             }
         }
+        resolve_def_rename_fixpoint(&self.defs, &op_sub_defs, &mut rename_map, &mut reserved);
 
         let needs_rewrite = rename_map.iter().any(|(k, v)| k != v);
         if needs_rewrite {
@@ -884,36 +942,149 @@ impl ToolDefTable {
             self.defs.entry(target_key).or_insert(dv);
         }
 
-        // Insert the op root itself, reusing if identical or allocating a collision-free name.
-        if let Some(existing) = self.defs.get(preferred_op_name) {
-            if existing == &op_schema {
-                return preferred_op_name.to_string();
-            }
+        if reuse_preferred {
+            return preferred_op_name.to_string();
         }
-        let op_key = self.allocate_name(preferred_op_name);
-        self.defs.insert(op_key.clone(), op_schema);
-        op_key
+        self.defs.insert(candidate_root_name.clone(), op_schema);
+        candidate_root_name
     }
 }
 
-fn remap_local_defs_refs(val: &mut Value, rename_map: &BTreeMap<String, String>) {
+fn resolve_def_rename_fixpoint(
+    existing_defs: &Map<String, Value>,
+    op_sub_defs: &Map<String, Value>,
+    rename_map: &mut BTreeMap<String, String>,
+    reserved: &mut BTreeSet<String>,
+) {
+    loop {
+        let mut changed = false;
+        for (dk, dv) in op_sub_defs {
+            if rename_map.get(dk).map(String::as_str) != Some(dk.as_str()) {
+                continue;
+            }
+            if let Some(existing) = existing_defs.get(dk) {
+                let mut candidate = dv.clone();
+                remap_local_defs_refs(&mut candidate, rename_map);
+                if existing != &candidate {
+                    let mut n = 2usize;
+                    let fresh = loop {
+                        let cand = format!("{dk}{n}");
+                        if !reserved.contains(&cand) {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    reserved.insert(fresh.clone());
+                    rename_map.insert(dk.clone(), fresh);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Relocate root self-references (`"$ref": "#"` or `"$ref": "#/<tail>"` outside `#/$defs/`)
+/// to the schema's allocated `#/$defs/<root_key>` slot before embedding into a tool document.
+fn rewrite_root_self_refs(val: &mut Value, root_key: &str) {
+    let encoded_root = encode_pointer_token_fragment(root_key);
     for_each_schema_object_mut(val, &mut |obj| {
-        if let Some(local) = obj
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|r| r.strip_prefix("#/$defs/"))
-            .map(str::to_string)
-        {
-            if let Some(renamed) = rename_map.get(&local) {
-                if renamed != &local {
+        if let Some(r) = obj.get("$ref").and_then(Value::as_str).map(str::to_string) {
+            if r == "#" {
+                obj.insert(
+                    "$ref".to_string(),
+                    Value::String(format!("#/$defs/{encoded_root}")),
+                );
+            } else if let Some(frag) = r.strip_prefix('#') {
+                let decoded = compact::percent_decode_fragment(frag);
+                if decoded.starts_with('/') && !decoded.starts_with("/$defs/") {
+                    let tail_encoded = encode_pointer_segments(&decoded[1..]);
                     obj.insert(
                         "$ref".to_string(),
-                        Value::String(format!("#/$defs/{renamed}")),
+                        Value::String(format!("#/$defs/{encoded_root}/{tail_encoded}")),
                     );
                 }
             }
         }
     });
+}
+
+fn remap_local_defs_refs(val: &mut Value, rename_map: &BTreeMap<String, String>) {
+    for_each_schema_object_mut(val, &mut |obj| {
+        if let Some(frag) = obj
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| r.strip_prefix('#'))
+            .map(str::to_string)
+        {
+            // Percent-decode the URI fragment BEFORE JSON Pointer segmentation so encoded
+            // slashes (`%2F`) are tokenized as pointer separators per RFC 6901 §6.
+            let decoded_frag = compact::percent_decode_fragment(&frag);
+            if let Some(rest) = decoded_frag.strip_prefix("/$defs/") {
+                let (raw_token, tail) = match rest.split_once('/') {
+                    Some((head, suffix)) => (head, Some(suffix)),
+                    None => (rest, None),
+                };
+                let decoded_key = compact::unescape_pointer_token(raw_token);
+                if let Some(renamed) = rename_map.get(&decoded_key) {
+                    if renamed != &decoded_key {
+                        let encoded_head = encode_pointer_token_fragment(renamed);
+                        let updated = match tail {
+                            Some(suffix) => {
+                                let encoded_tail = encode_pointer_segments(suffix);
+                                format!("#/$defs/{encoded_head}/{encoded_tail}")
+                            }
+                            None => format!("#/$defs/{encoded_head}"),
+                        };
+                        obj.insert("$ref".to_string(), Value::String(updated));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn encode_pointer_segments(path_after_slash: &str) -> String {
+    path_after_slash
+        .split('/')
+        .map(|seg| encode_pointer_token_fragment(&compact::unescape_pointer_token(seg)))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn encode_pointer_token_fragment(key: &str) -> String {
+    let escaped = key.replace('~', "~0").replace('/', "~1");
+    let mut out = String::with_capacity(escaped.len());
+    for byte in escaped.bytes() {
+        let safe = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+            );
+        if safe {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -928,6 +1099,7 @@ fn build_method_input_schema(
     options: &GenerateMcpOptions,
 ) -> Result<Value, CodegenError> {
     let req_suffix = method_directional_suffix(method_name);
+    let operation = method_operation_name(method_name);
     let mut properties = Map::new();
     let mut required = Vec::new();
     let mut table = ToolDefTable::new();
@@ -954,6 +1126,8 @@ fn build_method_input_schema(
                 bundle,
                 active_exts,
                 req_suffix,
+                Direction::Request,
+                operation,
                 &mut table,
             )?;
             properties.insert(param_name.to_string(), bound);
@@ -975,7 +1149,9 @@ fn build_method_input_schema(
     Ok(Value::Object(root))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_method_output_schema(
+    method_name: &str,
     method_obj: &Map<String, Value>,
     component_schemas: &Map<String, Value>,
     template_source: &str,
@@ -986,6 +1162,7 @@ fn build_method_output_schema(
     let Some(raw_schema) = method_obj.get("result").and_then(|r| r.get("schema")) else {
         return Ok(None);
     };
+    let operation = method_operation_name(method_name);
     let mut table = ToolDefTable::new();
     let mut bound = bind_openrpc_schema(
         raw_schema,
@@ -995,14 +1172,211 @@ fn build_method_output_schema(
         bundle,
         active_exts,
         None,
+        Direction::Response,
+        operation,
         &mut table,
     )?;
+
+    // MCP `Tool.outputSchema` requires a root object schema (`"type": "object"`), not a bare
+    // root `$ref` with a `$defs` sibling. Follow pure root `#/$defs/<Name>` alias chains
+    // (with cycle detection) into the top-level schema object while preserving outer annotations
+    // and any still-referenced `$defs` (including self-recursive roots).
+    let mut visited_roots = BTreeSet::new();
+    let mut unwrapped_roots = Vec::new();
+    loop {
+        let next_root = bound.as_object().and_then(|bound_obj| {
+            let root_ref_name = bound_obj
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+                .filter(|name| !name.contains('/'))
+                .map(compact::decode_pointer_token)?;
+            let only_ref_and_annotations = bound_obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "$ref" | "description" | "title" | "default" | "examples" | "deprecated"
+                )
+            });
+            if !only_ref_and_annotations || visited_roots.contains(&root_ref_name) {
+                return None;
+            }
+            let target_obj = table.defs.get(&root_ref_name)?.as_object()?.clone();
+            Some((root_ref_name, bound_obj.clone(), target_obj))
+        });
+
+        let Some((root_name, outer_obj, mut target_obj)) = next_root else {
+            break;
+        };
+        visited_roots.insert(root_name.clone());
+        unwrapped_roots.push(root_name);
+        for (k, v) in outer_obj {
+            if k != "$ref" {
+                if k == "description" {
+                    target_obj.insert(k, v);
+                } else {
+                    target_obj.entry(k).or_insert(v);
+                }
+            }
+        }
+        bound = Value::Object(target_obj);
+    }
+
+    if !unwrapped_roots.is_empty() {
+        for root_name in unwrapped_roots {
+            let mut refs_from_root = VecDeque::new();
+            compact::collect_local_def_refs(&bound, &mut refs_from_root);
+            let mut referenced_elsewhere = refs_from_root.iter().any(|r| r == &root_name);
+            if !referenced_elsewhere {
+                for (dk, dv) in &table.defs {
+                    if dk == &root_name {
+                        continue;
+                    }
+                    let mut sub_refs = VecDeque::new();
+                    compact::collect_local_def_refs(dv, &mut sub_refs);
+                    if sub_refs.iter().any(|r| r == &root_name) {
+                        referenced_elsewhere = true;
+                        break;
+                    }
+                }
+            }
+            if !referenced_elsewhere {
+                table.defs.remove(&root_name);
+            }
+        }
+    }
+
     if !table.defs.is_empty() {
         if let Some(obj) = bound.as_object_mut() {
             obj.insert("$defs".to_string(), Value::Object(table.defs));
         }
     }
+    ensure_output_root_object_type(&mut bound);
     Ok(Some(bound))
+}
+
+/// MCP `Tool.outputSchema` mandates a root object schema (`"type": "object"`).
+/// When a tool result schema is composed via `allOf`/`anyOf`/`oneOf` whose branches already
+/// enforce `"type": "object"` (for example `oneOf: [Checkout, ErrorResponse]` or an `allOf`
+/// of base + extension object layers), explicitly attach `"type": "object"` at the root
+/// without narrowing validation semantics (never inferring `"type": "object"` from bare
+/// `"properties"`, which permits non-object instances in Draft 2020-12).
+fn ensure_output_root_object_type(root: &mut Value) {
+    let Some(obj) = root.as_object() else {
+        return;
+    };
+    if obj.contains_key("type") || obj.contains_key("$ref") {
+        return;
+    }
+    let defs = obj.get("$defs").and_then(Value::as_object);
+    let enforces_object = |branch: &Value| -> bool {
+        let mut cur = branch;
+        let mut depth = 0;
+        while depth < 8 {
+            let Some(b) = cur.as_object() else {
+                return false;
+            };
+            if b.get("type").and_then(Value::as_str) == Some("object") {
+                return true;
+            }
+            if let Some(all_of) = b.get("allOf").and_then(Value::as_array) {
+                if all_of
+                    .iter()
+                    .any(|m| m.get("type").and_then(Value::as_str) == Some("object"))
+                {
+                    return true;
+                }
+            }
+            if let Some(local) = b
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+                .filter(|s| !s.contains('/'))
+                .map(compact::decode_pointer_token)
+            {
+                if let Some(target) = defs.and_then(|d| d.get(&local)) {
+                    cur = target;
+                    depth += 1;
+                    continue;
+                }
+            }
+            return false;
+        }
+        false
+    };
+
+    let root_is_object = obj
+        .get("allOf")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().any(enforces_object))
+        || obj
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(enforces_object))
+        || obj
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(enforces_object));
+
+    if root_is_object {
+        if let Some(obj_mut) = root.as_object_mut() {
+            obj_mut.insert("type".to_string(), Value::String("object".to_string()));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_openrpc_child_value(
+    key: &str,
+    val: &Value,
+    component_schemas: &Map<String, Value>,
+    template_source: &str,
+    base_config: &SchemaBaseConfig<'_>,
+    bundle: &LayeredTypesBundle,
+    active_exts: &[&str],
+    req_suffix: Option<&str>,
+    direction: Direction,
+    operation: &str,
+    table: &mut ToolDefTable,
+) -> Result<Value, CodegenError> {
+    if SCHEMA_MAP_KEYWORDS.contains(&key) {
+        if let Some(map) = val.as_object() {
+            let mut out = Map::new();
+            for (prop_name, prop_schema) in map {
+                out.insert(
+                    prop_name.clone(),
+                    bind_openrpc_schema(
+                        prop_schema,
+                        component_schemas,
+                        template_source,
+                        base_config,
+                        bundle,
+                        active_exts,
+                        req_suffix,
+                        direction,
+                        operation,
+                        table,
+                    )?,
+                );
+            }
+            return Ok(Value::Object(out));
+        }
+        return Ok(val.clone());
+    }
+    if INSTANCE_DATA_KEYWORDS.contains(&key) {
+        return Ok(val.clone());
+    }
+    bind_openrpc_schema(
+        val,
+        component_schemas,
+        template_source,
+        base_config,
+        bundle,
+        active_exts,
+        req_suffix,
+        direction,
+        operation,
+        table,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1014,6 +1388,8 @@ fn bind_openrpc_schema(
     bundle: &LayeredTypesBundle,
     active_exts: &[&str],
     req_suffix: Option<&str>,
+    direction: Direction,
+    operation: &str,
     table: &mut ToolDefTable,
 ) -> Result<Value, CodegenError> {
     match val {
@@ -1048,6 +1424,8 @@ fn bind_openrpc_schema(
                             bundle,
                             active_exts,
                             req_suffix,
+                            direction,
+                            operation,
                             table,
                         )?;
                         table.defs.insert(name.clone(), bound_comp);
@@ -1056,26 +1434,28 @@ fn bind_openrpc_schema(
                     let mut out = Map::new();
                     out.insert(
                         "$ref".to_string(),
-                        Value::String(format!("#/$defs/{def_name}")),
+                        Value::String(format!(
+                            "#/$defs/{}",
+                            encode_pointer_token_fragment(&def_name)
+                        )),
                     );
                     for (k, v) in obj {
                         if k != "$ref" {
                             out.insert(
                                 k.clone(),
-                                if INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
-                                    v.clone()
-                                } else {
-                                    bind_openrpc_schema(
-                                        v,
-                                        component_schemas,
-                                        template_source,
-                                        base_config,
-                                        bundle,
-                                        active_exts,
-                                        req_suffix,
-                                        table,
-                                    )?
-                                },
+                                bind_openrpc_child_value(
+                                    k,
+                                    v,
+                                    component_schemas,
+                                    template_source,
+                                    base_config,
+                                    bundle,
+                                    active_exts,
+                                    req_suffix,
+                                    direction,
+                                    operation,
+                                    table,
+                                )?,
                             );
                         }
                     }
@@ -1090,33 +1470,40 @@ fn bind_openrpc_schema(
                     } else {
                         // Load auxiliary external ref (honoring SchemaBaseConfig & bundling its
                         // transitive refs), failing loudly if it cannot be resolved.
-                        let loaded_ref =
-                            load_template_external_ref(template_source, ref_str, base_config)?;
+                        let loaded_ref = load_template_external_ref(
+                            template_source,
+                            ref_str,
+                            base_config,
+                            direction,
+                            operation,
+                        )?;
                         table.insert_composed_op(&op_name, loaded_ref)
                     };
                     let mut out = Map::new();
                     out.insert(
                         "$ref".to_string(),
-                        Value::String(format!("#/$defs/{registered_name}")),
+                        Value::String(format!(
+                            "#/$defs/{}",
+                            encode_pointer_token_fragment(&registered_name)
+                        )),
                     );
                     for (k, v) in obj {
                         if k != "$ref" {
                             out.insert(
                                 k.clone(),
-                                if INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
-                                    v.clone()
-                                } else {
-                                    bind_openrpc_schema(
-                                        v,
-                                        component_schemas,
-                                        template_source,
-                                        base_config,
-                                        bundle,
-                                        active_exts,
-                                        req_suffix,
-                                        table,
-                                    )?
-                                },
+                                bind_openrpc_child_value(
+                                    k,
+                                    v,
+                                    component_schemas,
+                                    template_source,
+                                    base_config,
+                                    bundle,
+                                    active_exts,
+                                    req_suffix,
+                                    direction,
+                                    operation,
+                                    table,
+                                )?,
                             );
                         }
                     }
@@ -1126,23 +1513,22 @@ fn bind_openrpc_schema(
 
             let mut out = Map::new();
             for (k, v) in obj {
-                if INSTANCE_DATA_KEYWORDS.contains(&k.as_str()) {
-                    out.insert(k.clone(), v.clone());
-                } else {
-                    out.insert(
-                        k.clone(),
-                        bind_openrpc_schema(
-                            v,
-                            component_schemas,
-                            template_source,
-                            base_config,
-                            bundle,
-                            active_exts,
-                            req_suffix,
-                            table,
-                        )?,
-                    );
-                }
+                out.insert(
+                    k.clone(),
+                    bind_openrpc_child_value(
+                        k,
+                        v,
+                        component_schemas,
+                        template_source,
+                        base_config,
+                        bundle,
+                        active_exts,
+                        req_suffix,
+                        direction,
+                        operation,
+                        table,
+                    )?,
+                );
             }
             Ok(Value::Object(out))
         }
@@ -1157,6 +1543,8 @@ fn bind_openrpc_schema(
                     bundle,
                     active_exts,
                     req_suffix,
+                    direction,
+                    operation,
                     table,
                 )?);
             }
@@ -1167,12 +1555,15 @@ fn bind_openrpc_schema(
 }
 
 /// Load and bundle an auxiliary external `$ref` from an OpenRPC template (e.g. `error_response.json`
-/// or a direct `types/address.json` parameter ref), honoring `SchemaBaseConfig` offline mapping
-/// and bundling any nested transitive references so the returned schema is self-contained.
+/// or a direct `types/address.json` parameter ref), honoring `SchemaBaseConfig` offline mapping,
+/// bundling any nested transitive references, and resolving UCP direction annotations so the
+/// returned schema is self-contained.
 fn load_template_external_ref(
     template_source: &str,
     ref_str: &str,
     base_config: &SchemaBaseConfig<'_>,
+    direction: Direction,
+    operation: &str,
 ) -> Result<Value, CodegenError> {
     let file_part = ref_str.split('#').next().unwrap_or("");
     if file_part.is_empty() {
@@ -1190,7 +1581,10 @@ fn load_template_external_ref(
         })?;
 
     let mut loaded = load_schema_auto(&resolved)?;
-    if !is_url(&resolved) {
+    if is_url(&resolved) {
+        #[cfg(feature = "remote")]
+        crate::loader::bundle_refs_remote(&mut loaded, &resolved)?;
+    } else {
         let base_dir = Path::new(&resolved).parent().unwrap_or(Path::new("."));
         if let (Some(local_base), Some(remote_base)) =
             (base_config.local_base, base_config.remote_base)
@@ -1200,19 +1594,96 @@ fn load_template_external_ref(
             bundle_refs(&mut loaded, base_dir)?;
         }
     }
-    if let Some(frag) = ref_str.split_once('#').map(|(_, f)| f) {
-        if !frag.is_empty() {
-            let selected = navigate_fragment(&loaded, frag)?.clone();
-            let mut result = selected;
-            if let Some(defs) = loaded.get("$defs").cloned() {
-                if let Some(obj) = result.as_object_mut() {
-                    obj.entry("$defs".to_string()).or_insert(defs);
+
+    // Resolve UCP directional annotations over the full bundled resource BEFORE extracting
+    // any fragment or relocating references so `$defs` scopes remain intact.
+    let mut resolved_doc = resolve(&loaded, &ResolveOptions::new(direction, operation))?;
+    let frag = ref_str
+        .split_once('#')
+        .map(|(_, f)| f)
+        .filter(|f| !f.is_empty());
+
+    if resolved_doc.is_boolean() && frag.is_none() {
+        return Ok(resolved_doc);
+    }
+
+    // Relocate all reachable URI, anchor, and fragment references into pure document-local
+    // `#/$defs/...` pointers via `export_schema` so removing `$id`/`$schema` never strands
+    // recursive URI `$ref`s and fragment extraction never merges distinct `$defs` scopes.
+    // Fail closed on export errors (e.g. missing/non-schema fragments or unsupported
+    // `$dynamicAnchor` scopes) rather than silently dropping `$defs` or emitting broken refs.
+    if let Some(doc_obj) = resolved_doc.as_object_mut() {
+        // Normalize relative `$id` (e.g. `"aux.json"`) against the retrieval URL/synthetic base
+        // so embedded resource resolution succeeds consistently.
+        if let Some(raw_id) = doc_obj
+            .get("$id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            if url::Url::parse(&raw_id).is_err() {
+                let base_url = url::Url::parse(&resolved)
+                    .ok()
+                    .or_else(|| url::Url::parse("https://ucp-schema.invalid/aux/").ok());
+                if let Some(joined) = base_url.and_then(|b| b.join(&raw_id).ok()) {
+                    doc_obj.insert("$id".to_string(), Value::String(joined.to_string()));
                 }
             }
-            return Ok(result);
         }
     }
-    Ok(loaded)
+
+    let export_input = if let Some(frag_str) = frag {
+        if let Some(doc_obj) = resolved_doc.as_object_mut() {
+            let inner_id = match doc_obj.get("$id").and_then(Value::as_str) {
+                Some(existing) if url::Url::parse(existing).is_ok() => existing.to_string(),
+                _ => {
+                    let synthetic = "https://ucp-schema.invalid/aux/resource.json".to_string();
+                    doc_obj.insert("$id".to_string(), Value::String(synthetic.clone()));
+                    synthetic
+                }
+            };
+            json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$ref": format!("{inner_id}#{frag_str}"),
+                "$defs": {
+                    "__ucp_aux_resource": resolved_doc
+                }
+            })
+        } else {
+            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                message: format!(
+                    "cannot select fragment '#{frag_str}' from non-object schema '{resolved}'"
+                ),
+            }));
+        }
+    } else {
+        resolved_doc
+    };
+
+    let mut exported = crate::export::export_schema(&export_input)?;
+    if let Some(obj) = exported.as_object_mut() {
+        obj.remove("$schema");
+    }
+    Ok(exported)
+}
+
+fn method_operation_name(method_name: &str) -> &'static str {
+    if method_name.starts_with("create_") {
+        "create"
+    } else if method_name.starts_with("update_") {
+        "update"
+    } else if method_name.starts_with("complete_") {
+        "complete"
+    } else if method_name.starts_with("cancel_") {
+        "cancel"
+    } else if method_name.starts_with("search_") {
+        "search"
+    } else if method_name.starts_with("lookup_") {
+        "lookup"
+    } else if method_name == "get_product" || method_name.starts_with("get_product_") {
+        "get_product"
+    } else {
+        "read"
+    }
 }
 
 fn method_directional_suffix(method_name: &str) -> Option<&'static str> {
@@ -1232,6 +1703,13 @@ fn resolve_external_ref_target(
     req_suffix: Option<&str>,
     base_defs: &BTreeMap<String, Value>,
 ) -> String {
+    let decoded_ref: Cow<'_, str> = match ref_str.split_once('#') {
+        Some((file, frag)) if frag.contains('%') => {
+            Cow::Owned(format!("{file}#{}", compact::percent_decode_fragment(frag)))
+        }
+        _ => Cow::Borrowed(ref_str),
+    };
+    let ref_str = decoded_ref.as_ref();
     if let Some((file_part, def_key)) = ref_str.split_once("#/$defs/") {
         if let Some(stem) = extract_file_stem(file_part) {
             let qualified = qualify_container_op_name(&to_pascal_case(&stem), def_key);
@@ -1266,4 +1744,107 @@ fn extract_file_stem(ref_str: &str) -> Option<String> {
         .file_stem()
         .and_then(|s| s.to_str())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_def_table_renames_transitive_referencers_when_target_collides() {
+        let mut table = ToolDefTable::new();
+        let op1 = json!({
+            "type": "object",
+            "properties": { "b": { "$ref": "#/$defs/B" } },
+            "$defs": {
+                "A": { "type": "string" },
+                "B": { "type": "object", "properties": { "a": { "$ref": "#/$defs/A" } } }
+            }
+        });
+        let op2 = json!({
+            "type": "object",
+            "properties": { "b": { "$ref": "#/$defs/B" } },
+            "$defs": {
+                "A": { "type": "integer" },
+                "B": { "type": "object", "properties": { "a": { "$ref": "#/$defs/A" } } }
+            }
+        });
+
+        let k1 = table.insert_composed_op("OpOne", op1);
+        let k2 = table.insert_composed_op("OpTwo", op2);
+
+        let root = json!({
+            "type": "object",
+            "properties": {
+                "one": { "$ref": format!("#/$defs/{k1}") },
+                "two": { "$ref": format!("#/$defs/{k2}") }
+            },
+            "$defs": table.defs
+        });
+        let validator = jsonschema::draft202012::new(&root).expect("schema must compile");
+        assert!(validator
+            .is_valid(&json!({ "one": { "b": { "a": "hello" } }, "two": { "b": { "a": 42 } } })));
+        assert!(!validator.is_valid(&json!({ "one": { "b": { "a": 42 } } })));
+        assert!(!validator.is_valid(&json!({ "two": { "b": { "a": "hello" } } })));
+    }
+
+    #[test]
+    fn tool_def_table_renames_escaped_and_deep_json_pointer_refs() {
+        let mut table = ToolDefTable::new();
+        let op1 = json!({
+            "type": "object",
+            "properties": {
+                "node": { "$ref": "#/$defs/Node~1Item" },
+                "leaf": { "$ref": "#/$defs/Node~1Item/properties/value" }
+            },
+            "$defs": {
+                "Node/Item": {
+                    "type": "object",
+                    "required": ["value"],
+                    "properties": {
+                        "value": { "type": "string" },
+                        "next": { "$ref": "#/$defs/Node~1Item" }
+                    }
+                }
+            }
+        });
+        let op2 = json!({
+            "type": "object",
+            "properties": {
+                "node": { "$ref": "#/$defs/Node~1Item" },
+                "leaf": { "$ref": "#/$defs/Node~1Item/properties/value" }
+            },
+            "$defs": {
+                "Node/Item": {
+                    "type": "object",
+                    "required": ["value"],
+                    "properties": {
+                        "value": { "type": "integer" },
+                        "next": { "$ref": "#/$defs/Node~1Item" }
+                    }
+                }
+            }
+        });
+
+        let k1 = table.insert_composed_op("OpOne", op1);
+        let k2 = table.insert_composed_op("OpTwo", op2);
+        let root = json!({
+            "type": "object",
+            "properties": {
+                "one": { "$ref": format!("#/$defs/{k1}") },
+                "two": { "$ref": format!("#/$defs/{k2}") }
+            },
+            "$defs": table.defs
+        });
+        let validator = jsonschema::draft202012::new(&root).expect("schema must compile");
+        assert!(validator.is_valid(&json!({
+            "one": { "node": { "value": "a", "next": { "value": "b" } }, "leaf": "c" },
+            "two": { "node": { "value": 1, "next": { "value": 2 } }, "leaf": 3 }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "two": { "node": { "value": 1, "next": { "value": "bad" } }, "leaf": 3 }
+        })));
+        assert!(!validator.is_valid(&json!({ "two": { "leaf": "bad" } })));
+    }
 }

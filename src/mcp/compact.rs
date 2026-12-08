@@ -141,6 +141,8 @@ struct SchemaFeatures {
     has_anchor_ref: bool,
     has_non_root_id: bool,
     has_deep_pointer_ref: bool,
+    has_external_or_uri_ref: bool,
+    has_legacy_definitions: bool,
     deep_pinned_defs: BTreeSet<String>,
 }
 
@@ -158,29 +160,35 @@ pub fn compact_mcp_schema(schema: &Value, options: &CompactOptions) -> Result<Va
 
     let mut doc = schema.clone();
     let features = analyze_schema_features(&doc);
+    let can_touch_defs = !features.has_non_root_id
+        && !features.has_anchor_ref
+        && !features.has_external_or_uri_ref
+        && !features.has_legacy_definitions;
+    let can_restructure = can_touch_defs && !features.has_deep_pointer_ref;
 
     strip_schema_metadata(&mut doc, true, options, &features);
 
     for _ in 0..8 {
-        let before = compact_len(&doc)?;
-        if !features.has_non_root_id && !features.has_anchor_ref {
+        let prev = doc.clone();
+        if can_touch_defs {
             inline_trivial_and_single_use_defs(
                 &mut doc,
                 options.inline_max_bytes,
                 &features.deep_pinned_defs,
             )?;
         }
-        factor_common_anyof_properties(&mut doc, features.has_unevaluated);
-        simplify_allof(&mut doc, features.has_unevaluated);
-        if options.hoist_composition_siblings {
-            hoist_composition_siblings(&mut doc, "")?;
+        if can_restructure {
+            factor_common_anyof_properties(&mut doc, features.has_unevaluated);
             simplify_allof(&mut doc, features.has_unevaluated);
+            if options.hoist_composition_siblings {
+                hoist_composition_siblings(&mut doc, "")?;
+                simplify_allof(&mut doc, features.has_unevaluated);
+            }
         }
-        if !features.has_non_root_id && !features.has_anchor_ref {
+        if can_touch_defs {
             prune_unused_defs(&mut doc, &features.deep_pinned_defs);
         }
-        let after = compact_len(&doc)?;
-        if after == before {
+        if doc == prev {
             break;
         }
     }
@@ -189,11 +197,7 @@ pub fn compact_mcp_schema(schema: &Value, options: &CompactOptions) -> Result<Va
         ensure_explicit_object_types(&mut doc);
     }
 
-    if options.factor_min_bytes > 0
-        && !features.has_deep_pointer_ref
-        && !features.has_non_root_id
-        && !features.has_anchor_ref
-    {
+    if options.factor_min_bytes > 0 && can_restructure && !features.has_unevaluated {
         factor_repeated_subtrees(&mut doc, options.factor_min_bytes, options.max_ref_count)?;
         factor_shared_property_subsets(&mut doc, options.factor_min_bytes, options.max_ref_count)?;
     }
@@ -230,15 +234,14 @@ fn for_each_child_schema(
 ) {
     for (k, v) in obj {
         match k.as_str() {
-            "$defs" | "definitions" => {
-                if include_defs {
-                    if let Some(map) = v.as_object() {
-                        for sub in map.values() {
-                            f(sub, true);
-                        }
+            "$defs" | "definitions" if include_defs => {
+                if let Some(map) = v.as_object() {
+                    for sub in map.values() {
+                        f(sub, true);
                     }
                 }
             }
+            "$defs" | "definitions" => {}
             "properties" | "patternProperties" | "dependentSchemas" => {
                 if let Some(map) = v.as_object() {
                     for sub in map.values() {
@@ -276,15 +279,14 @@ fn for_each_child_schema_mut(
 ) {
     for (k, v) in obj.iter_mut() {
         match k.as_str() {
-            "$defs" | "definitions" => {
-                if include_defs {
-                    if let Some(map) = v.as_object_mut() {
-                        for sub in map.values_mut() {
-                            f(sub, true);
-                        }
+            "$defs" | "definitions" if include_defs => {
+                if let Some(map) = v.as_object_mut() {
+                    for sub in map.values_mut() {
+                        f(sub, true);
                     }
                 }
             }
+            "$defs" | "definitions" => {}
             "properties" | "patternProperties" | "dependentSchemas" => {
                 if let Some(map) = v.as_object_mut() {
                     for sub in map.values_mut() {
@@ -315,15 +317,48 @@ fn for_each_child_schema_mut(
 }
 
 fn parse_simple_local_def_ref(ref_str: &str) -> Option<String> {
-    let rest = ref_str.strip_prefix("#/$defs/")?;
+    let frag = ref_str.strip_prefix('#')?;
+    let decoded_frag = percent_decode_fragment(frag);
+    let rest = decoded_frag.strip_prefix("/$defs/")?;
     if rest.is_empty() || rest.contains('/') {
         return None;
     }
-    Some(decode_pointer_token(rest))
+    Some(unescape_pointer_token(rest))
 }
 
-fn decode_pointer_token(token: &str) -> String {
+pub(crate) fn decode_pointer_token(token: &str) -> String {
+    unescape_pointer_token(&percent_decode_fragment(token))
+}
+
+pub(crate) fn percent_decode_fragment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+pub(crate) fn unescape_pointer_token(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn analyze_schema_features(root: &Value) -> SchemaFeatures {
@@ -339,24 +374,42 @@ fn analyze_rec(val: &Value, is_root: bool, out: &mut SchemaFeatures) {
     if !is_root && obj.contains_key("$id") {
         out.has_non_root_id = true;
     }
+    if obj.contains_key("definitions") {
+        out.has_legacy_definitions = true;
+    }
     if obj.contains_key("unevaluatedProperties") || obj.contains_key("unevaluatedItems") {
         out.has_unevaluated = true;
     }
-    if obj.contains_key("$dynamicRef") || obj.contains_key("$dynamicAnchor") {
+    if obj.contains_key("$dynamicAnchor") {
         out.has_anchor_ref = true;
+    }
+    if let Some(dyn_ref) = obj.get("$dynamicRef").and_then(Value::as_str) {
+        out.has_anchor_ref = true;
+        if !dyn_ref.starts_with('#') {
+            out.has_external_or_uri_ref = true;
+        }
     }
     if let Some(r) = obj.get("$ref").and_then(Value::as_str) {
         if let Some(frag) = r.strip_prefix('#') {
-            if frag.is_empty() {
+            let decoded_frag = percent_decode_fragment(frag);
+            if decoded_frag.is_empty() {
                 out.has_deep_pointer_ref = true;
-            } else if !frag.starts_with('/') {
+            } else if !decoded_frag.starts_with('/') {
                 out.has_anchor_ref = true;
             } else if parse_simple_local_def_ref(r).is_none() {
                 out.has_deep_pointer_ref = true;
-                if let Some(rest) = r.strip_prefix("#/$defs/") {
+                if let Some(rest) = decoded_frag.strip_prefix("/$defs/") {
                     if let Some((first_seg, _)) = rest.split_once('/') {
-                        out.deep_pinned_defs.insert(decode_pointer_token(first_seg));
+                        out.deep_pinned_defs
+                            .insert(unescape_pointer_token(first_seg));
                     }
+                }
+            }
+        } else {
+            out.has_external_or_uri_ref = true;
+            if let Some((_, frag)) = r.split_once('#') {
+                if !frag.is_empty() && !frag.starts_with('/') {
+                    out.has_anchor_ref = true;
                 }
             }
         }
@@ -392,16 +445,16 @@ fn strip_schema_metadata(
     if !is_root {
         obj.remove("$schema");
     }
-    if !features.has_non_root_id {
+    if !features.has_non_root_id && !features.has_external_or_uri_ref {
         obj.remove("$id");
     }
     if !features.has_anchor_ref {
         obj.remove("$anchor");
     }
-    if options.strip_titles {
+    if options.strip_titles && !features.has_deep_pointer_ref {
         obj.remove("title");
     }
-    if options.strip_ucp_metadata {
+    if options.strip_ucp_metadata && !features.has_deep_pointer_ref {
         // Safe for post-composition MCP leaf projections only: UCP version-compatibility rules
         // (`dev.ucp.*` version matching; independent 3P extension versions) are enforced upstream
         // during profile negotiation and schema composition (`compose`/`generate-types`/`generate-mcp`),
@@ -419,11 +472,13 @@ fn strip_schema_metadata(
     }
     if options.strip_redundant_additional_properties
         && !features.has_unevaluated
+        && !features.has_deep_pointer_ref
         && obj.get("additionalProperties") == Some(&Value::Bool(true))
     {
         obj.remove("additionalProperties");
     }
     if !is_root
+        && !features.has_deep_pointer_ref
         && obj
             .get("required")
             .and_then(Value::as_array)
@@ -1151,7 +1206,11 @@ fn simplify_allof(value: &mut Value, has_unevaluated: bool) {
         flattened.push(member);
     }
 
-    let flattened = if has_unevaluated {
+    let enforces_object = obj.get("type").and_then(Value::as_str) == Some("object")
+        || flattened
+            .iter()
+            .any(|m| m.get("type").and_then(Value::as_str) == Some("object"));
+    let flattened = if has_unevaluated || !enforces_object {
         flattened
     } else {
         lower_discriminated_if_then(flattened)
@@ -1411,7 +1470,9 @@ fn canonical_factor_key_map(obj: &Map<String, Value>) -> Option<(String, Value)>
         return None;
     }
     let mut body = obj.clone();
-    body.remove("description");
+    for key in ANNOTATION_ONLY_KEYS {
+        body.remove(*key);
+    }
     let body_val = Value::Object(body);
     let serialized = serde_json::to_string(&body_val).ok()?;
     Some((serialized, body_val))
@@ -1516,14 +1577,15 @@ fn replace_matching_subtree(
     if !is_root {
         if let Some((serialized, _)) = canonical_factor_key_map(obj) {
             if serialized == target_json {
-                let outer_desc = obj.get("description").cloned();
                 let mut ref_obj = Map::new();
                 ref_obj.insert(
                     "$ref".to_string(),
                     Value::String(format!("#/$defs/{def_name}")),
                 );
-                if let Some(desc) = outer_desc {
-                    ref_obj.insert("description".to_string(), desc);
+                for key in ANNOTATION_ONLY_KEYS {
+                    if let Some(v) = obj.get(*key) {
+                        ref_obj.insert((*key).to_string(), v.clone());
+                    }
                 }
                 *val = Value::Object(ref_obj);
                 return 1;
@@ -1578,6 +1640,7 @@ fn lower_discriminated_if_then(members: Vec<Value>) -> Vec<Value> {
                         .get("required")
                         .and_then(Value::as_array)
                         .is_some_and(|r| !r.is_empty())
+                    || b.then_obj.contains_key("type")
             })
             .collect();
         if substantive.is_empty() {
@@ -1656,6 +1719,12 @@ fn extract_simple_discriminated_if_then(
     {
         return None;
     }
+    if if_obj
+        .get("type")
+        .is_some_and(|t| t != &Value::String("object".to_string()))
+    {
+        return None;
+    }
     let if_props = if_obj.get("properties")?.as_object()?;
     if if_props.len() != 1 {
         return None;
@@ -1667,6 +1736,9 @@ fn extract_simple_discriminated_if_then(
         || !disc_obj
             .keys()
             .all(|k| matches!(k.as_str(), "const" | "type"))
+        || disc_obj
+            .get("type")
+            .is_some_and(|t| t != &Value::String("string".to_string()))
     {
         return None;
     }
@@ -1690,8 +1762,7 @@ fn extract_simple_discriminated_if_then(
     }
     if then_obj
         .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t != "object")
+        .is_some_and(|t| t != &Value::String("object".to_string()))
     {
         return None;
     }
@@ -1758,7 +1829,11 @@ fn collect_subset_bases(
     let Some(obj) = val.as_object() else {
         return;
     };
-    if !is_root && is_mergeable_plain_object(val) && !obj.contains_key("required") {
+    if !is_root
+        && obj.get("type").and_then(Value::as_str) == Some("object")
+        && is_mergeable_plain_object(val)
+        && !obj.contains_key("required")
+    {
         if let Some(props) = obj.get("properties").and_then(Value::as_object) {
             if props.len() >= 4 {
                 if let Ok(serialized) = serde_json::to_string(props) {
@@ -1783,13 +1858,20 @@ fn replace_property_superset(
     let Some(obj) = val.as_object_mut() else {
         return 0;
     };
-    if !is_root && is_mergeable_plain_object(&Value::Object(obj.clone())) {
+    if !is_root
+        && obj.get("type").and_then(Value::as_str) == Some("object")
+        && is_mergeable_plain_object(&Value::Object(obj.clone()))
+    {
         let matches_all = obj
             .get("properties")
             .and_then(Value::as_object)
             .is_some_and(|props| base_props.iter().all(|(bk, bv)| props.get(bk) == Some(bv)));
         if matches_all {
-            let outer_desc = obj.get("description").cloned();
+            let preserved_annotations: Vec<(String, Value)> = ANNOTATION_ONLY_KEYS
+                .iter()
+                .filter_map(|k| obj.get(*k).map(|v| ((*k).to_string(), v.clone())))
+                .collect();
+            let preserved_ap = obj.get("additionalProperties").cloned();
             let req = obj.get("required").cloned();
             let extra_props: Map<String, Value> = obj
                 .get("properties")
@@ -1803,14 +1885,14 @@ fn replace_property_superset(
                 })
                 .unwrap_or_default();
             let ref_node = json!({ "$ref": format!("#/$defs/{def_name}") });
-            if extra_props.is_empty() && req.is_none() {
+            if extra_props.is_empty() && req.is_none() && preserved_ap.is_none() {
                 let mut replacement = Map::new();
                 replacement.insert(
                     "$ref".to_string(),
                     Value::String(format!("#/$defs/{def_name}")),
                 );
-                if let Some(d) = outer_desc {
-                    replacement.insert("description".to_string(), d);
+                for (ak, av) in preserved_annotations {
+                    replacement.insert(ak, av);
                 }
                 *val = Value::Object(replacement);
             } else {
@@ -1824,8 +1906,11 @@ fn replace_property_superset(
                 }
                 let mut wrapper = Map::new();
                 wrapper.insert("type".to_string(), Value::String("object".to_string()));
-                if let Some(d) = outer_desc {
-                    wrapper.insert("description".to_string(), d);
+                for (ak, av) in preserved_annotations {
+                    wrapper.insert(ak, av);
+                }
+                if let Some(ap) = preserved_ap {
+                    wrapper.insert("additionalProperties".to_string(), ap);
                 }
                 wrapper.insert(
                     "allOf".to_string(),

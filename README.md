@@ -31,6 +31,9 @@ For example, a field annotated with `"ucp_request": {"create": "omit", "update":
 | Validate a catalog (container) response             | `validate response.json --op search --response --schema-local-base ./schemas` |
 | Validate against a named shape (request/error/view) | `validate payload.json --schema s.json --op read --def error_response`        |
 | Check schemas for errors before runtime             | `lint schemas/`                                                               |
+| Generate `1 + N` layered SDK type bundles           | `generate-types --profile profile.json --layered --out-dir ./out`             |
+| Generate host-safe MCP tool schemas                 | `generate-mcp --profile profile.json --omit-meta --pretty`                    |
+| Export a self-contained schema with local `$defs`   | `export schema.json -o exported.json --pretty`                                |
 | Debug compose, resolve, or validate                 | Add `--verbose` to that command                                               |
 
 ## Installation
@@ -193,22 +196,23 @@ Options:
   --quiet, -q           Suppress per-file progress; keep the final summary
 ```
 
-| Code | Category    | Issue                                                          | Severity |
-| ---- | ----------- | -------------------------------------------------------------- | -------- |
-| E001 | Syntax      | Invalid JSON                                                   | Error    |
-| E002 | References  | `$ref` to missing file                                         | Error    |
-| E003 | References  | `$ref` to missing anchor (`#/$defs/foo`)                       | Error    |
-| E004 | Annotations | Invalid visibility value or schema transition                  | Error    |
-| E005 | Annotations | Invalid `ucp_*` type (must be string or object)                | Error    |
-| E006 | Requires    | Invalid `requires` structure (wrong types, bad version format) | Error    |
-| E007 | Requires    | `requires.capabilities` key not found in `$defs`               | Error    |
-| E008 | Examples    | An `examples` entry does not validate against its own schema   | Error    |
-| W002 | Hygiene     | Missing `$id` field                                            | Warning  |
-| W003 | Hygiene     | Unknown operation in annotation (e.g., `{"delete": "omit"}`)   | Warning  |
-| W004 | Requires    | Version constraint has `min` > `max`                           | Warning  |
-| W005 | Requires    | Unknown key in `requires` or version constraint                | Warning  |
-| W006 | Examples    | `examples` not validated: sub-schema could not be compiled     | Warning  |
-| W007 | Annotations | Unrecognized `ucp_*` key (reserved prefix, inert)              | Warning  |
+| Code | Category      | Issue                                                                                                                                       | Severity |
+| ---- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| E001 | Syntax        | Invalid JSON                                                                                                                                | Error    |
+| E002 | References    | `$ref` to missing file                                                                                                                      | Error    |
+| E003 | References    | `$ref` to missing anchor (`#/$defs/foo`)                                                                                                    | Error    |
+| E004 | Annotations   | Invalid visibility value or schema transition                                                                                               | Error    |
+| E005 | Annotations   | Invalid `ucp_*` type (must be string or object)                                                                                             | Error    |
+| E006 | Requires      | Invalid `requires` structure (wrong types, bad version format)                                                                              | Error    |
+| E007 | Requires      | `requires.capabilities` key not found in `$defs`                                                                                            | Error    |
+| E008 | Examples      | An `examples` entry does not validate against its own schema                                                                                | Error    |
+| E009 | Extensibility | Closed object keywords (`additionalProperties: false` / `unevaluatedProperties: false`) on an extensible UCP capability or extension schema | Error    |
+| W002 | Hygiene       | Missing `$id` field                                                                                                                         | Warning  |
+| W003 | Hygiene       | Unknown operation in annotation (e.g., `{"delete": "omit"}`)                                                                                | Warning  |
+| W004 | Requires      | Version constraint has `min` > `max`                                                                                                        | Warning  |
+| W005 | Requires      | Unknown key in `requires` or version constraint                                                                                             | Warning  |
+| W006 | Examples      | `examples` not validated: sub-schema could not be compiled                                                                                  | Warning  |
+| W007 | Annotations   | Unrecognized `ucp_*` key (reserved prefix, inert)                                                                                           | Warning  |
 
 ```bash
 # Lint a directory of schemas
@@ -249,6 +253,76 @@ Exit codes: `0` passed, `1` errors found (or warnings with `--strict`), `2` path
 ```
 
 </details>
+
+### `export` — Export a self-contained schema with local `$defs`
+
+Rewrites a single self-contained Draft 2020-12 JSON Schema so all reachable references resolve via document-local `#/$defs/...` pointers, stripping `$id`/`$anchor`/nested `$schema` and factoring repeated subtrees when compact size strictly decreases. Does not load external files, compose capabilities, or resolve `ucp_*` annotations.
+
+```bash
+ucp-schema export <schema> [options]
+
+Options:
+  -o, --output <path>   Write to file instead of stdout
+  --pretty              Pretty-print JSON output
+```
+
+### `generate-types` — Generate JSON Schema 2020-12 type bundles
+
+Compiles a UCP discovery profile or local schema directory into either a flat `$defs` bundle or a `1 + N` layered bundle (`manifest.json`, `schemas/base/types.json`, and independent `schemas/extensions/<fqdn>.json` deltas).
+
+```bash
+# 1 + N layered bundle from a profile (with offline URL mapping)
+ucp-schema generate-types --profile profile.json \
+  --schema-local-base ./spec/source --schema-remote-base https://ucp.dev/2026-08-25 \
+  --layered --out-dir ./out
+
+# Flat bundle from a schema directory with ambient pruning
+ucp-schema generate-types --schema-dir ./schemas --vertical shopping --prune-ambient -o shopping.types.json
+
+Options:
+  -p, --profile <path|url>       UCP discovery profile (mutually exclusive with --schema-dir)
+  -s, --schema-dir <dir>         Local schema directory
+  --vertical <slug>              Scope --schema-dir to one vertical (e.g. shopping)
+  --capability <fqdn>            Explicit base capability FQDN in directory mode (repeatable)
+  --extension <fqdn>             Explicit extension FQDN in directory mode (repeatable)
+  --schema-local-base <dir>      Local directory for offline URL resolution in --profile mode
+  --schema-remote-base <url>     URL prefix to strip when mapping onto --schema-local-base
+  --prune-ambient                Prune ambient protocol $defs unreachable from active capabilities
+  --layered                      Emit 1 + N layered bundle into --out-dir
+  --out-dir <dir>                Output directory for --layered mode
+  --self-contained-extensions    Copy referenced shared base leaf $defs into each extension file
+  -o, --output <path>            Write flat bundle to file instead of stdout
+  --pretty[=<true|false>]        Pretty-print JSON output (default: true)
+```
+
+### `generate-mcp` — Generate host-safe MCP tool schemas
+
+Binds UCP MCP OpenRPC templates (`services/*/mcp.openrpc.json`) onto the `1 + N` layered type engine and runs lossless MCP schema compaction (`compact_mcp_schema`) to emit self-contained per-tool `inputSchema` (and optional `outputSchema`) definitions.
+
+```bash
+# From a discovery profile
+ucp-schema generate-mcp --profile profile.json \
+  --schema-local-base ./spec/source --schema-remote-base https://ucp.dev/2026-08-25 \
+  --omit-meta -o tools.json
+
+# From a local schema directory
+ucp-schema generate-mcp --schema-dir ./schemas --vertical shopping --include-output-schemas
+
+Options:
+  -p, --profile <path|url>       UCP discovery profile declaring an MCP service binding
+  -s, --schema-dir <dir>         Local schema directory (requires --vertical)
+  --vertical <slug>              Vertical directory slug (e.g. shopping)
+  --capability <fqdn>            Explicit base capability FQDN in directory mode (repeatable)
+  --extension <fqdn>             Explicit extension FQDN in directory mode (repeatable)
+  --schema-local-base <dir>      Local directory for offline URL resolution in --profile mode
+  --schema-remote-base <url>     URL prefix to strip when mapping onto --schema-local-base
+  --service <fqdn>               Filter to one MCP service FQDN
+  --include-output-schemas       Emit compiled root-object outputSchema per tool
+  --no-compact                   Disable lossless MCP schema compaction
+  --omit-meta                    Omit the OpenRPC `meta` parameter from tool inputSchemas
+  -o, --output <path>            Write JSON output to file instead of stdout
+  --pretty[=<true|false>]        Pretty-print JSON output (default: true)
+```
 
 ## Concepts
 

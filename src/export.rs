@@ -186,6 +186,45 @@ fn value_key(value: &Value) -> usize {
     std::ptr::from_ref(value) as usize
 }
 
+fn lookup_internal_ref<'a>(
+    resolver: &Resolver<'a>,
+    reference: &str,
+    source_pointers: &HashSet<usize>,
+) -> Result<(&'a Value, Resolver<'a>, Draft), ResolveError> {
+    match resolver.lookup(reference) {
+        Ok(resolved) => {
+            let (target, target_resolver, target_draft) = resolved.into_inner();
+            if !source_pointers.contains(&value_key(target)) {
+                return Err(export_error(format!(
+                    "reachable $ref {reference:?} resolves outside the supplied self-contained document"
+                )));
+            }
+            Ok((target, target_resolver, target_draft))
+        }
+        Err(error) => {
+            // `NoExternalResources` supplies a `true` placeholder so unreachable external
+            // declarations do not fail registry indexing. When a reachable external `$ref`
+            // carries a JSON Pointer fragment (e.g. `../ucp.json#/$defs/foo`), looking up
+            // the fragment fails against that placeholder; probe the base URI first so we
+            // report an external-reference error rather than a misleading pointer error.
+            let base_only = reference.split('#').next().unwrap_or("");
+            if !base_only.is_empty() {
+                if let Ok(base_resolved) = resolver.lookup(base_only) {
+                    let (base_target, _, _) = base_resolved.into_inner();
+                    if !source_pointers.contains(&value_key(base_target)) {
+                        return Err(export_error(format!(
+                            "reachable $ref {reference:?} resolves outside the supplied self-contained document"
+                        )));
+                    }
+                }
+            }
+            Err(export_error(format!(
+                "cannot resolve reachable $ref {reference:?}: {error}"
+            )))
+        }
+    }
+}
+
 fn index_source(root: &Value) -> HashSet<usize> {
     fn visit(value: &Value, pointers: &mut HashSet<usize>) {
         pointers.insert(value_key(value));
@@ -355,12 +394,8 @@ impl<'a> Discovery<'a> {
             let reference = reference
                 .as_str()
                 .ok_or_else(|| export_error("$ref must be a string"))?;
-            let resolved = resolver.lookup(reference).map_err(|error| {
-                export_error(format!(
-                    "cannot resolve reachable $ref {reference:?}: {error}"
-                ))
-            })?;
-            let (target, target_resolver, target_draft) = resolved.into_inner();
+            let (target, target_resolver, target_draft) =
+                lookup_internal_ref(&resolver, reference, self.source_pointers)?;
             self.visit(target, target_draft, &target_resolver, false)?;
         }
         for child in schema_children(schema, draft) {
@@ -547,21 +582,13 @@ impl<'a> Exporter<'a> {
         for (keyword, value) in object {
             match keyword.as_str() {
                 "$id" | "$anchor" | "$defs" | "definitions" => {}
+                "$schema" if key != self.root_key => {}
                 "$ref" => {
                     let reference = value
                         .as_str()
                         .ok_or_else(|| export_error("$ref must be a string"))?;
-                    let resolved = resolver.lookup(reference).map_err(|error| {
-                        export_error(format!(
-                            "cannot resolve reachable $ref {reference:?}: {error}"
-                        ))
-                    })?;
-                    let (target, target_resolver, target_draft) = resolved.into_inner();
-                    if !self.source_pointers.contains(&value_key(target)) {
-                        return Err(export_error(format!(
-                            "reachable $ref {reference:?} resolves outside the supplied self-contained document"
-                        )));
-                    }
+                    let (target, target_resolver, target_draft) =
+                        lookup_internal_ref(&resolver, reference, self.source_pointers)?;
                     let target_key = SchemaKey::new(target, &target_resolver);
                     let rewritten =
                         self.reference_to(target, target_draft, &target_resolver, target_key)?;

@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+#[cfg(feature = "remote")]
+use ucp_schema::is_url;
 use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
     detect_direction, export_schema, extract_capabilities, extract_capabilities_from_profile,
     extract_jsonrpc_payload, generate_layered_types, generate_mcp, generate_openapi,
-    generate_types, is_url, lint, load_schema, load_schema_auto, load_schema_str, resolve,
+    generate_types, lint, load_schema, load_schema_auto, load_schema_str, resolve,
     select_operation_schema, validate, write_layered_bundle, CodegenError, ComposeError,
     DetectedDirection, Direction, FileStatus, GenerateMcpOptions, GenerateOpenApiOptions,
     GenerateTypesOptions, ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
@@ -156,7 +158,7 @@ enum Commands {
         schema: PathBuf,
 
         /// Output file (stdout if not specified)
-        #[arg(long)]
+        #[arg(long, short = 'o')]
         output: Option<PathBuf>,
 
         /// Pretty-print JSON output
@@ -299,11 +301,11 @@ enum Commands {
         vertical: Option<String>,
 
         /// Local directory for offline URL resolution in --profile mode
-        #[arg(long)]
+        #[arg(long, requires = "profile", conflicts_with = "schema_dir")]
         schema_local_base: Option<PathBuf>,
 
         /// URL prefix to strip when mapping profile schema URLs onto --schema-local-base
-        #[arg(long)]
+        #[arg(long, requires = "schema_local_base")]
         schema_remote_base: Option<String>,
 
         /// Prune ambient protocol $defs not reachable from active capabilities and ErrorResponse
@@ -356,11 +358,11 @@ enum Commands {
         vertical: Option<String>,
 
         /// Local directory for offline URL resolution in --profile mode
-        #[arg(long)]
+        #[arg(long, requires = "profile", conflicts_with = "schema_dir")]
         schema_local_base: Option<PathBuf>,
 
         /// URL prefix to strip when mapping profile schema/service URLs onto --schema-local-base
-        #[arg(long)]
+        #[arg(long, requires = "schema_local_base")]
         schema_remote_base: Option<String>,
 
         /// Optional service FQDN filter when multiple REST services are present (e.g. dev.ucp.shopping)
@@ -425,11 +427,11 @@ enum Commands {
         extensions: Vec<String>,
 
         /// Local directory for offline URL resolution in --profile mode
-        #[arg(long)]
+        #[arg(long, requires = "profile", conflicts_with = "schema_dir")]
         schema_local_base: Option<PathBuf>,
 
         /// URL prefix to strip when mapping profile schema/service URLs onto --schema-local-base
-        #[arg(long)]
+        #[arg(long, requires = "schema_local_base")]
         schema_remote_base: Option<String>,
 
         /// Optional service FQDN filter when multiple MCP services are present (e.g. dev.ucp.shopping)
@@ -1071,7 +1073,10 @@ struct GenerateTypesArgs {
 
 fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
     if let (Some(dir), Some(out)) = (&args.schema_dir, &args.output) {
-        validate_output_outside_schema_dir(dir, out, false)?;
+        validate_output_outside_schema_dir(dir, out, OutputDirPolicy::Types)?;
+    }
+    if let (Some(dir), Some(out_dir)) = (&args.schema_dir, &args.out_dir) {
+        validate_output_outside_schema_dir(dir, out_dir, OutputDirPolicy::DisallowInside)?;
     }
     let mut options = GenerateTypesOptions::new()
         .capabilities(args.capabilities)
@@ -1096,17 +1101,22 @@ fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
     write_json_output(&bundle, args.output, args.pretty)
 }
 
+#[derive(Clone, Copy)]
+enum OutputDirPolicy {
+    Types,
+    OpenApi,
+    DisallowInside,
+}
+
 fn validate_output_outside_schema_dir(
     schema_dir: &Path,
     output: &Path,
-    openapi: bool,
+    policy: OutputDirPolicy,
 ) -> Result<(), u8> {
-    let allowed = |n: &str| {
-        if openapi {
-            n == "openapi.json" || n.ends_with(".openapi.json")
-        } else {
-            n.ends_with(".types.json")
-        }
+    let allowed = |n: &str| match policy {
+        OutputDirPolicy::OpenApi => n == "openapi.json" || n.ends_with(".openapi.json"),
+        OutputDirPolicy::Types => n.ends_with(".types.json"),
+        OutputDirPolicy::DisallowInside => false,
     };
     if output
         .file_name()
@@ -1115,18 +1125,23 @@ fn validate_output_outside_schema_dir(
     {
         return Ok(());
     }
-    let hint = if openapi {
-        ".openapi.json"
-    } else {
-        ".types.json"
-    };
     let resolved_dir = resolve_path_for_prefix_check(schema_dir);
     let resolved_out = resolve_path_for_prefix_check(output);
     if resolved_out.starts_with(&resolved_dir) {
-        eprintln!(
-            "Error: output file inside --schema-dir must end with '{hint}' so subsequent directory scans ignore it: {}",
-            output.display()
-        );
+        match policy {
+            OutputDirPolicy::OpenApi => eprintln!(
+                "Error: output file inside --schema-dir must end with '.openapi.json' so subsequent directory scans ignore it: {}",
+                output.display()
+            ),
+            OutputDirPolicy::Types => eprintln!(
+                "Error: output file inside --schema-dir must end with '.types.json' so subsequent directory scans ignore it: {}",
+                output.display()
+            ),
+            OutputDirPolicy::DisallowInside => eprintln!(
+                "Error: output path cannot be inside --schema-dir because subsequent directory scans would read generated files as source schemas: {}",
+                output.display()
+            ),
+        }
         return Err(2);
     }
     Ok(())
@@ -1138,24 +1153,28 @@ fn resolve_path_for_prefix_check(p: &Path) -> PathBuf {
     } else {
         std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
     };
-    let mut normalized = PathBuf::new();
+    // Walk component-by-component, canonicalizing whenever the accumulated prefix exists
+    // on disk so symlinks (e.g. `/work/alias -> /work/schemas`) are resolved BEFORE any
+    // nonexistent suffix segments or `..` components are evaluated.
+    let mut resolved = PathBuf::new();
     for comp in abs.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                normalized.pop();
+                if let Ok(canon) = resolved.canonicalize() {
+                    resolved = canon;
+                }
+                resolved.pop();
             }
-            c => normalized.push(c.as_os_str()),
+            c => {
+                resolved.push(c.as_os_str());
+                if let Ok(canon) = resolved.canonicalize() {
+                    resolved = canon;
+                }
+            }
         }
     }
-    normalized
-        .canonicalize()
-        .ok()
-        .or_else(|| {
-            let parent = normalized.parent()?.canonicalize().ok()?;
-            Some(parent.join(normalized.file_name()?))
-        })
-        .unwrap_or(normalized)
+    resolved
 }
 
 struct GenerateOpenapiArgs {
@@ -1172,7 +1191,7 @@ struct GenerateOpenapiArgs {
 
 fn run_generate_openapi(args: GenerateOpenapiArgs) -> Result<(), u8> {
     if let (Some(dir), Some(out)) = (&args.schema_dir, &args.output) {
-        validate_output_outside_schema_dir(dir, out, true)?;
+        validate_output_outside_schema_dir(dir, out, OutputDirPolicy::OpenApi)?;
     }
     let mut options = GenerateOpenApiOptions::default();
     options.profile = args.profile;
@@ -1207,6 +1226,9 @@ struct GenerateMcpArgs {
 }
 
 fn run_generate_mcp(args: GenerateMcpArgs) -> Result<(), u8> {
+    if let (Some(dir), Some(out)) = (&args.schema_dir, &args.output) {
+        validate_output_outside_schema_dir(dir, out, OutputDirPolicy::DisallowInside)?;
+    }
     let mut options = GenerateMcpOptions::default()
         .capabilities(args.capabilities)
         .extensions(args.extensions)

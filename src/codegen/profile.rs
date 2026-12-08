@@ -38,6 +38,7 @@ pub struct McpServiceBinding {
 /// Validated capabilities and service bindings extracted from a UCP discovery profile.
 #[derive(Debug, Clone)]
 pub struct ParsedProfile {
+    pub ucp_version: Option<String>,
     pub capabilities: Vec<Capability>,
     pub rest_services: Vec<RestServiceBinding>,
     pub mcp_services: Vec<McpServiceBinding>,
@@ -57,7 +58,21 @@ fn parse_profile_value(profile_val: &Value) -> Result<ParsedProfile, CodegenErro
     prune_orphaned_extensions(&mut capabilities)?;
     let rest_services = extract_rest_services(profile_val);
     let mcp_services = extract_mcp_services(profile_val);
+    let ucp_version = profile_val
+        .get("ucp")
+        .and_then(|u| u.get("version"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            capabilities
+                .first()
+                .map(|c| c.version.as_str())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        });
     Ok(ParsedProfile {
+        ucp_version,
         capabilities,
         rest_services,
         mcp_services,
@@ -323,10 +338,30 @@ pub(crate) fn load_and_compute_profile_closure(
         BTreeSet<usize>,
         BTreeSet<usize>,
         BTreeSet<String>,
+        Option<String>,
     ),
     CodegenError,
 > {
     let parsed = parse_profile_source(profile_source)?;
+    load_and_compute_profile_closure_from_parsed(profile_source, &parsed, base_config)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn load_and_compute_profile_closure_from_parsed(
+    profile_source: &str,
+    parsed: &ParsedProfile,
+    base_config: &SchemaBaseConfig<'_>,
+) -> Result<
+    (
+        Vec<LoadedSchema>,
+        BTreeSet<usize>,
+        BTreeSet<usize>,
+        BTreeSet<usize>,
+        BTreeSet<String>,
+        Option<String>,
+    ),
+    CodegenError,
+> {
     let mut crawler = ProfileCrawler::default();
     let mut raw_active_caps = BTreeSet::new();
     let mut raw_active_exts = BTreeSet::new();
@@ -369,6 +404,15 @@ pub(crate) fn load_and_compute_profile_closure(
         }
     }
 
+    let mut active_crawl_targets = active_capabilities.clone();
+    for &idx in &raw_active_exts {
+        let item = &crawler.items[idx];
+        active_crawl_targets.insert(item.stem.clone());
+        if let Some(name) = &item.name {
+            active_crawl_targets.insert(name.clone());
+        }
+    }
+
     let mut seeded_ucp_indices = BTreeSet::new();
     while let Some(idx) = crawler.queue.pop_front() {
         let base_source = crawler.sources[idx].clone();
@@ -390,7 +434,7 @@ pub(crate) fn load_and_compute_profile_closure(
         }
 
         let inactive_locals =
-            compute_inactive_local_defs(&crawler.items[idx], &active_capabilities);
+            compute_inactive_local_defs(&crawler.items[idx], &active_crawl_targets);
         let ext_refs = collect_active_external_refs(&crawler.items[idx], &inactive_locals);
         for ref_str in ext_refs {
             let file_part = ref_str.split('#').next().unwrap_or("");
@@ -453,6 +497,7 @@ pub(crate) fn load_and_compute_profile_closure(
         active_cap_indices,
         active_ext_indices,
         active_capabilities,
+        parsed.ucp_version.clone(),
     ))
 }
 

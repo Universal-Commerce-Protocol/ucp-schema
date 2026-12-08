@@ -651,3 +651,380 @@ fn discriminated_if_then_lowering_and_subset_factoring_are_lossless() {
         ],
     );
 }
+
+#[test]
+fn preserves_non_defs_deep_pointer_refs_without_breaking_hoisting() {
+    let raw = json!({
+        "type": "object",
+        "properties": {
+            "a": { "type": "string", "minLength": 2 },
+            "b": { "$ref": "#/properties/a" }
+        },
+        "allOf": [
+            { "required": ["a"] }
+        ]
+    });
+    let compacted = compact_mcp_schema(&raw, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &raw,
+        &compacted,
+        &[
+            json!({ "a": "ok", "b": "ok" }),
+            json!({ "a": "ok", "b": "x" }),
+            json!({ "b": "ok" }),
+            json!({ "a": "ok", "b": 42 }),
+        ],
+    );
+}
+
+#[test]
+fn preserves_root_id_and_defs_when_uri_self_ref_present() {
+    let raw = json!({
+        "$id": "https://example.test/root.json",
+        "type": "object",
+        "properties": {
+            "x": { "$ref": "https://example.test/root.json#/$defs/X" }
+        },
+        "$defs": {
+            "X": { "type": "string", "minLength": 3 }
+        }
+    });
+    let compacted = compact_mcp_schema(&raw, &CompactOptions::default()).unwrap();
+    assert_eq!(
+        compacted.get("$id").and_then(Value::as_str),
+        Some("https://example.test/root.json"),
+        "root $id must be preserved when URI-based $ref is present"
+    );
+    assert!(
+        compacted
+            .get("$defs")
+            .and_then(Value::as_object)
+            .is_some_and(|d| d.contains_key("X")),
+        "$defs/X must not be pruned when referenced via root $id URI"
+    );
+    assert_validation_equivalent(
+        &raw,
+        &compacted,
+        &[
+            json!({ "x": "abc" }),
+            json!({ "x": "ab" }),
+            json!({ "x": 123 }),
+        ],
+    );
+}
+
+#[test]
+fn does_not_unsoundly_lower_if_then_on_untyped_nullable_or_contradictory_disc() {
+    // Case 1: enclosing schema allows null or non-object values.
+    let nullable_raw = json!({
+        "type": ["object", "null"],
+        "allOf": [
+            {
+                "if": {
+                    "properties": { "kind": { "const": "a" } },
+                    "required": ["kind"]
+                },
+                "then": {
+                    "properties": { "x": { "type": "integer" } },
+                    "required": ["x"]
+                }
+            }
+        ]
+    });
+    let nullable_compacted = compact_mcp_schema(&nullable_raw, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &nullable_raw,
+        &nullable_compacted,
+        &[
+            json!(null),
+            json!({ "kind": "a", "x": 1 }),
+            json!({ "kind": "a" }),
+            json!({ "kind": "b" }),
+        ],
+    );
+
+    // Case 2: contradictory discriminator type (`const: "a"` + `type: "number"`) never matches
+    // in JSON Schema; lowering must NOT rewrite `type: "number"` to `type: "string"`.
+    let contradictory_raw = json!({
+        "type": "object",
+        "allOf": [
+            {
+                "if": {
+                    "properties": { "kind": { "const": "a", "type": "number" } },
+                    "required": ["kind"]
+                },
+                "then": {
+                    "properties": { "x": { "type": "integer" } },
+                    "required": ["x"]
+                }
+            }
+        ]
+    });
+    let contradictory_compacted =
+        compact_mcp_schema(&contradictory_raw, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &contradictory_raw,
+        &contradictory_compacted,
+        &[
+            json!({ "kind": "a" }),
+            json!({ "kind": "a", "x": "not-int" }),
+            json!({ "kind": 1 }),
+        ],
+    );
+
+    // Case 3: `if.type` is not `"object"` (e.g. `"array"`), so `if` is always false for objects.
+    let if_array_raw = json!({
+        "type": "object",
+        "allOf": [
+            {
+                "if": {
+                    "type": "array",
+                    "properties": { "kind": { "const": "a" } },
+                    "required": ["kind"]
+                },
+                "then": {
+                    "required": ["x"]
+                }
+            }
+        ]
+    });
+    let if_array_compacted = compact_mcp_schema(&if_array_raw, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &if_array_raw,
+        &if_array_compacted,
+        &[json!({ "kind": "a" }), json!({ "kind": "a", "x": 1 })],
+    );
+}
+
+#[test]
+fn subset_factoring_respects_untyped_schemas_annotations_and_unevaluated() {
+    // Untyped object-shaped schemas with ensure_object_type=false must NOT acquire `"type": "object"`.
+    let untyped = json!({
+        "type": "object",
+        "properties": {
+            "a": {
+                "properties": {
+                    "street_line_one": { "type": "string", "description": "Primary street address line." },
+                    "street_line_two": { "type": "string", "description": "Secondary street address line." },
+                    "locality_name": { "type": "string", "description": "City or town name." },
+                    "postal_code": { "type": "string", "description": "Postal or ZIP code." }
+                }
+            },
+            "b": {
+                "properties": {
+                    "street_line_one": { "type": "string", "description": "Primary street address line." },
+                    "street_line_two": { "type": "string", "description": "Secondary street address line." },
+                    "locality_name": { "type": "string", "description": "City or town name." },
+                    "postal_code": { "type": "string", "description": "Postal or ZIP code." },
+                    "extra_note": { "type": "string" }
+                }
+            }
+        }
+    });
+    let mut opts = CompactOptions::default();
+    opts.ensure_object_type = false;
+    let compacted_untyped = compact_mcp_schema(&untyped, &opts).unwrap();
+    assert_validation_equivalent(
+        &untyped,
+        &compacted_untyped,
+        &[
+            json!({ "a": "non-object-is-valid", "b": 42 }),
+            json!({ "a": { "postal_code": "10001" }, "b": { "postal_code": 1 } }),
+        ],
+    );
+
+    // Non-description annotations and `additionalProperties: true` are preserved when factoring runs.
+    let annotated = json!({
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "default": { "postal_code": "00000" },
+                "deprecated": true,
+                "additionalProperties": true,
+                "properties": {
+                    "street_line_one": { "type": "string", "description": "Primary street address line." },
+                    "street_line_two": { "type": "string", "description": "Secondary street address line." },
+                    "locality_name": { "type": "string", "description": "City or town name." },
+                    "postal_code": { "type": "string", "description": "Postal or ZIP code." }
+                }
+            },
+            "b": {
+                "type": "object",
+                "examples": [{ "postal_code": "10001", "extra_note": "hi" }],
+                "additionalProperties": true,
+                "properties": {
+                    "street_line_one": { "type": "string", "description": "Primary street address line." },
+                    "street_line_two": { "type": "string", "description": "Secondary street address line." },
+                    "locality_name": { "type": "string", "description": "City or town name." },
+                    "postal_code": { "type": "string", "description": "Postal or ZIP code." },
+                    "extra_note": { "type": "string" }
+                }
+            }
+        }
+    });
+    let mut keep_ap_opts = CompactOptions::default();
+    keep_ap_opts.strip_redundant_additional_properties = false;
+    let compacted_annotated = compact_mcp_schema(&annotated, &keep_ap_opts).unwrap();
+    let prop_a = &compacted_annotated["properties"]["a"];
+    let prop_b = &compacted_annotated["properties"]["b"];
+    assert_eq!(prop_a.get("deprecated"), Some(&json!(true)));
+    assert_eq!(
+        prop_a.get("default"),
+        Some(&json!({ "postal_code": "00000" }))
+    );
+    assert_eq!(prop_a.get("additionalProperties"), Some(&json!(true)));
+    assert!(prop_b.get("examples").is_some());
+    assert_eq!(prop_b.get("additionalProperties"), Some(&json!(true)));
+
+    // Under `unevaluatedProperties: false`, subset factoring must not drop `additionalProperties: true`
+    // or alter evaluated-property tracking.
+    let uneval = json!({
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "additionalProperties": true,
+                "unevaluatedProperties": false,
+                "properties": {
+                    "street_line_one": { "type": "string", "description": "Primary street address line." },
+                    "street_line_two": { "type": "string", "description": "Secondary street address line." },
+                    "locality_name": { "type": "string", "description": "City or town name." },
+                    "postal_code": { "type": "string", "description": "Postal or ZIP code." }
+                }
+            },
+            "b": {
+                "type": "object",
+                "properties": {
+                    "street_line_one": { "type": "string", "description": "Primary street address line." },
+                    "street_line_two": { "type": "string", "description": "Secondary street address line." },
+                    "locality_name": { "type": "string", "description": "City or town name." },
+                    "postal_code": { "type": "string", "description": "Postal or ZIP code." },
+                    "extra_note": { "type": "string" }
+                }
+            }
+        }
+    });
+    let compacted_uneval = compact_mcp_schema(&uneval, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &uneval,
+        &compacted_uneval,
+        &[
+            json!({ "a": { "postal_code": "10001", "other": 1 } }),
+            json!({ "b": { "postal_code": "10001", "extra_note": "ok" } }),
+        ],
+    );
+}
+
+#[test]
+fn preserves_deep_pointer_targets_legacy_definitions_percent_encoded_defs_and_uri_anchors() {
+    // 4A: Deep pointer targeting `additionalProperties: true` must not delete target.
+    let ap_ptr = json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/additionalProperties" } },
+        "additionalProperties": true
+    });
+    let ap_cmp = compact_mcp_schema(&ap_ptr, &CompactOptions::default()).unwrap();
+    assert_eq!(ap_cmp.get("additionalProperties"), Some(&json!(true)));
+    assert_validation_equivalent(&ap_ptr, &ap_cmp, &[json!({ "x": 1 }), json!({ "x": "a" })]);
+
+    // 4B: Legacy `definitions` referencing recursive `$defs/B` must not prune `B`.
+    let legacy_defs = json!({
+        "type": "object",
+        "$ref": "#/definitions/A",
+        "definitions": {
+            "A": { "$ref": "#/$defs/B", "minProperties": 1 }
+        },
+        "$defs": {
+            "B": {
+                "type": "object",
+                "properties": { "next": { "$ref": "#/$defs/B" } }
+            }
+        }
+    });
+    let legacy_cmp = compact_mcp_schema(&legacy_defs, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &legacy_defs,
+        &legacy_cmp,
+        &[json!({ "next": {} }), json!({})],
+    );
+
+    // 4C: Percent-encoded `$defs` token `#/$defs/a%20b` must match `$defs["a b"]`.
+    let pct_defs = json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/a%20b" } },
+        "$defs": { "a b": { "type": "integer", "minimum": 1 } }
+    });
+    let pct_cmp = compact_mcp_schema(&pct_defs, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &pct_defs,
+        &pct_cmp,
+        &[json!({ "x": 5 }), json!({ "x": 0 }), json!({ "x": "bad" })],
+    );
+
+    // 4D: URI anchor (`https://example.test/root.json#X`) and absolute `$dynamicRef`
+    // must preserve both root `$id` and `$anchor`.
+    let uri_anchor = json!({
+        "$id": "https://example.test/root.json",
+        "type": "object",
+        "properties": { "x": { "$ref": "https://example.test/root.json#X" } },
+        "$defs": {
+            "Target": { "$anchor": "X", "type": "string", "minLength": 2 }
+        }
+    });
+    let uri_anchor_cmp = compact_mcp_schema(&uri_anchor, &CompactOptions::default()).unwrap();
+    assert_eq!(
+        uri_anchor_cmp.get("$id").and_then(Value::as_str),
+        Some("https://example.test/root.json")
+    );
+    assert_eq!(
+        uri_anchor_cmp["$defs"]["Target"]
+            .get("$anchor")
+            .and_then(Value::as_str),
+        Some("X")
+    );
+    assert_validation_equivalent(
+        &uri_anchor,
+        &uri_anchor_cmp,
+        &[json!({ "x": "ok" }), json!({ "x": "a" })],
+    );
+
+    let abs_dyn = json!({
+        "$id": "https://example.test/root.json",
+        "type": "object",
+        "properties": { "n": { "$dynamicRef": "https://example.test/root.json#node" } },
+        "$defs": {
+            "Node": { "$dynamicAnchor": "node", "type": "integer" }
+        }
+    });
+    let abs_dyn_cmp = compact_mcp_schema(&abs_dyn, &CompactOptions::default()).unwrap();
+    assert_eq!(
+        abs_dyn_cmp.get("$id").and_then(Value::as_str),
+        Some("https://example.test/root.json")
+    );
+    assert_validation_equivalent(
+        &abs_dyn,
+        &abs_dyn_cmp,
+        &[json!({ "n": 42 }), json!({ "n": "bad" })],
+    );
+
+    // Percent-decoding MUST happen before JSON Pointer `/` segmentation per RFC 6901 §6:
+    // `#/$defs/Node%2Fproperties%2Fvalue` targets `Node.properties.value` (integer), NOT
+    // `$defs["Node/properties/value"]` (string).
+    let encoded_slash = json!({
+        "type": "object",
+        "properties": {
+            "x": { "$ref": "#/$defs/Node%2Fproperties%2Fvalue" }
+        },
+        "$defs": {
+            "Node": { "properties": { "value": { "type": "integer" } } },
+            "Node/properties/value": { "type": "string" }
+        }
+    });
+    let encoded_slash_cmp = compact_mcp_schema(&encoded_slash, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &encoded_slash,
+        &encoded_slash_cmp,
+        &[json!({ "x": 42 }), json!({ "x": "string-must-fail" })],
+    );
+}
