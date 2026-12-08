@@ -121,10 +121,13 @@ pub fn fixture_schemas_dir() -> PathBuf {
 
 fn require_ucp_dir(test_name: &str, rel: &str) -> Option<PathBuf> {
     let candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-    if candidate.exists() {
+    if candidate.is_dir() {
         return Some(candidate);
     }
-    if std::env::var_os("UCP_REQUIRE_CORPUS").is_some() {
+    let required = std::env::var("UCP_REQUIRE_CORPUS")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    if required {
         panic!(
             "{test_name}: UCP_REQUIRE_CORPUS is set, but sibling '{rel}' checkout was not found"
         );
