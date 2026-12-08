@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod openapi;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -139,4 +141,72 @@ pub fn require_ucp_source_dir(test_name: &str) -> Option<PathBuf> {
 
 pub fn require_ucp_schemas_dir(test_name: &str) -> Option<PathBuf> {
     require_ucp_dir(test_name, "../ucp/source/schemas")
+}
+
+/// Asserts that `schema["properties"]` is an object containing every name in `names`.
+#[track_caller]
+pub fn assert_has_props(schema: &Value, ctx: &str, names: &[&str]) {
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{ctx}: expected object 'properties', got {schema}"));
+    for &name in names {
+        assert!(
+            props.contains_key(name),
+            "{ctx}: expected property '{name}', present: {:?}",
+            props.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Asserts that `schema["properties"]` is an object and contains none of `names`.
+///
+/// Fails loudly if `"properties"` is absent or not an object so missing keys never
+/// pass vacuously.
+#[track_caller]
+pub fn assert_lacks_props(schema: &Value, ctx: &str, names: &[&str]) {
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{ctx}: expected object 'properties', got {schema}"));
+    for &name in names {
+        assert!(
+            !props.contains_key(name),
+            "{ctx}: expected property '{name}' to be absent, present: {:?}",
+            props.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Asserts that `schema["required"]` is an array containing every name in `names`.
+#[track_caller]
+pub fn assert_required(schema: &Value, ctx: &str, names: &[&str]) {
+    let reqs = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{ctx}: expected array 'required', got {schema}"));
+    for &name in names {
+        assert!(
+            reqs.iter().any(|v| v.as_str() == Some(name)),
+            "{ctx}: expected '{name}' in required, got {reqs:?}"
+        );
+    }
+}
+
+/// Asserts that `schema["required"]` is an array containing none of `names`.
+///
+/// Fails loudly if `"required"` is absent or not an array so missing arrays never
+/// pass vacuously.
+#[track_caller]
+pub fn assert_not_required(schema: &Value, ctx: &str, names: &[&str]) {
+    let reqs = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{ctx}: expected array 'required', got {schema}"));
+    for &name in names {
+        assert!(
+            !reqs.iter().any(|v| v.as_str() == Some(name)),
+            "{ctx}: expected '{name}' not in required, got {reqs:?}"
+        );
+    }
 }
