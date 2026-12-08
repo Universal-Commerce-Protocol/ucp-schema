@@ -1,32 +1,10 @@
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::collections::BTreeSet;
+
+use common::{fixture_schemas_dir, require_ucp_schemas_dir, visit_schema_objects, TempSchemaDir};
 use serde_json::Value;
 use ucp_schema::{compile_types, generate_types, CodegenError, GenerateTypesOptions};
-
-fn fixture_schemas_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compose/schemas")
-}
-
-fn ucp_schemas_dir() -> Option<PathBuf> {
-    let candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ucp/source/schemas");
-    candidate.exists().then_some(candidate)
-}
-
-fn visit_schema_objects(val: &Value, f: &mut impl FnMut(&serde_json::Map<String, Value>)) {
-    match val {
-        Value::Object(obj) => {
-            f(obj);
-            for (k, v) in obj {
-                if !["const", "enum", "default", "examples"].contains(&k.as_str()) {
-                    visit_schema_objects(v, f);
-                }
-            }
-        }
-        Value::Array(arr) => arr.iter().for_each(|v| visit_schema_objects(v, f)),
-        _ => {}
-    }
-}
 
 fn assert_bundle_invariants(defs: &std::collections::BTreeMap<String, Value>) {
     let known: BTreeSet<&str> = defs.keys().map(String::as_str).collect();
@@ -158,7 +136,9 @@ fn fixture_composes_extensions_and_slices_directionally() {
 
 #[test]
 fn ucp_corpus_checkout_with_discount_scoping_and_slicing() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) =
+        require_ucp_schemas_dir("ucp_corpus_checkout_with_discount_scoping_and_slicing")
+    else {
         return;
     };
 
@@ -237,7 +217,9 @@ fn ucp_corpus_checkout_with_discount_scoping_and_slicing() {
 
 #[test]
 fn ucp_corpus_multi_extension_and_container_composition() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) =
+        require_ucp_schemas_dir("ucp_corpus_multi_extension_and_container_composition")
+    else {
         return;
     };
 
@@ -352,7 +334,9 @@ fn ucp_corpus_multi_extension_and_container_composition() {
 
 #[test]
 fn ucp_corpus_full_compilation_has_zero_dangling_refs_or_annotations() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) = require_ucp_schemas_dir(
+        "ucp_corpus_full_compilation_has_zero_dangling_refs_or_annotations",
+    ) else {
         return;
     };
 
@@ -448,19 +432,24 @@ fn ucp_corpus_full_compilation_has_zero_dangling_refs_or_annotations() {
     );
     assert_eq!(
         bundle.defs["Policy"]["anyOf"][2]["$ref"],
+        "#/$defs/SubscriptionPolicy"
+    );
+    assert_eq!(
+        bundle.defs["Policy"]["anyOf"][3]["$ref"],
         "#/$defs/PolicyBase"
     );
 
-    let complete_ap2_allof = bundle.defs["CheckoutCompleteRequest"]["properties"]["ap2"]["allOf"]
+    let complete_ap2_allof = bundle.defs["UcpCheckoutCompleteRequest"]["properties"]["ap2"]
+        ["allOf"]
         .as_array()
-        .expect("CheckoutCompleteRequest.properties.ap2.allOf must be an array");
+        .expect("UcpCheckoutCompleteRequest.properties.ap2.allOf must be an array");
     assert_eq!(complete_ap2_allof.len(), 1);
     assert_eq!(
         complete_ap2_allof[0]["$ref"],
         "#/$defs/Ap2WithCheckoutMandateCompleteRequest"
     );
     assert_eq!(
-        bundle.defs["CheckoutCompleteRequest"]["required"],
+        bundle.defs["UcpCheckoutCompleteRequest"]["required"],
         serde_json::json!(["payment"])
     );
     assert_eq!(
@@ -471,7 +460,9 @@ fn ucp_corpus_full_compilation_has_zero_dangling_refs_or_annotations() {
 
 #[test]
 fn ucp_corpus_reclassification_and_cart_checkout_overlay() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) =
+        require_ucp_schemas_dir("ucp_corpus_reclassification_and_cart_checkout_overlay")
+    else {
         return;
     };
 
@@ -613,8 +604,8 @@ fn cli_generate_types_stdout_pretty_and_compact() {
 fn cli_generate_types_output_file_and_repeatable_flags() {
     let bin = env!("CARGO_BIN_EXE_ucp-schema");
     let schema_dir = fixture_schemas_dir();
-    let tmp = tempfile::tempdir().unwrap();
-    let output_path = tmp.path().join("bundle.types.json");
+    let tmp = TempSchemaDir::new();
+    let output_path = tmp.join("bundle.types.json");
 
     let out = std::process::Command::new(bin)
         .args([
@@ -720,46 +711,49 @@ fn cli_generate_types_error_exit_codes() {
 
 #[test]
 fn profile_mode_matches_directory_mode_closure_and_prunes_orphaned_extensions() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) = require_ucp_schemas_dir(
+        "profile_mode_matches_directory_mode_closure_and_prunes_orphaned_extensions",
+    ) else {
         return;
     };
 
-    let tmp = tempfile::tempdir().unwrap();
-    let profile_path = tmp.path().join("profile.json");
+    let tmp = TempSchemaDir::new();
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let profile_json = serde_json::json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://merchant.example.com/ucp",
-                    "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("shopping/checkout.json") }],
-                "dev.ucp.shopping.discount": [{
-                    "version": "2026-08-25",
-                    "schema": s("shopping/discount.json"),
-                    "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"]
-                }],
-                "dev.ucp.shopping.fulfillment": [{
-                    "version": "2026-08-25",
-                    "schema": s("shopping/fulfillment.json"),
-                    "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"]
-                }],
-                "dev.ucp.lodging.policy.cancellation": [{
-                    "version": "2026-08-25",
-                    "schema": s("lodging/policy_cancellation.json"),
-                    "extends": "dev.ucp.lodging.booking"
-                }]
+    let profile_path = tmp.write_json(
+        "profile.json",
+        &serde_json::json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://merchant.example.com/ucp",
+                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("shopping/checkout.json") }],
+                    "dev.ucp.shopping.discount": [{
+                        "version": "2026-08-25",
+                        "schema": s("shopping/discount.json"),
+                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"]
+                    }],
+                    "dev.ucp.shopping.fulfillment": [{
+                        "version": "2026-08-25",
+                        "schema": s("shopping/fulfillment.json"),
+                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"]
+                    }],
+                    "dev.ucp.lodging.policy.cancellation": [{
+                        "version": "2026-08-25",
+                        "schema": s("lodging/policy_cancellation.json"),
+                        "extends": "dev.ucp.lodging.booking"
+                    }]
+                }
             }
-        }
-    });
-    std::fs::write(&profile_path, profile_json.to_string()).unwrap();
+        }),
+    );
 
     let parsed = ucp_schema::parse_profile_source(profile_path.to_str().unwrap()).unwrap();
     assert_eq!(parsed.capabilities.len(), 3);
@@ -791,12 +785,13 @@ fn profile_mode_matches_directory_mode_closure_and_prunes_orphaned_extensions() 
 
 #[test]
 fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) =
+        require_ucp_schemas_dir("profile_mode_allbirds_multi_origin_shopify_catalog_extension")
+    else {
         return;
     };
 
-    let tmp = tempfile::tempdir().unwrap();
-    let shopify_catalog_path = tmp.path().join("shopify_catalog.json");
+    let tmp = TempSchemaDir::new();
     let ucp_url = |rel: &str| format!("https://ucp.dev/2026-08-25/schemas/{rel}");
 
     let shopify_catalog_schema = serde_json::json!({
@@ -973,48 +968,49 @@ fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
             }
         }
     });
-    std::fs::write(&shopify_catalog_path, shopify_catalog_schema.to_string()).unwrap();
+    let shopify_catalog_path = tmp.write_json("shopify_catalog.json", &shopify_catalog_schema);
 
-    let allbirds_profile_path = tmp.path().join("allbirds_profile.json");
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
-    let allbirds_profile = serde_json::json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "mcp",
-                    "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
-                    "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("shopping/checkout.json") }],
-                "dev.ucp.shopping.fulfillment": [{
-                    "version": "2026-08-25",
-                    "schema": s("shopping/fulfillment.json"),
-                    "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"]
-                }],
-                "dev.ucp.shopping.discount": [{
-                    "version": "2026-08-25",
-                    "schema": s("shopping/discount.json"),
-                    "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"]
-                }],
-                "dev.ucp.shopping.cart": [{ "version": "2026-08-25", "schema": s("shopping/cart.json") }],
-                "dev.ucp.shopping.order": [{ "version": "2026-08-25", "schema": s("shopping/order.json") }],
-                "dev.ucp.shopping.catalog.search": [{ "version": "2026-08-25", "schema": s("shopping/catalog_search.json") }],
-                "dev.ucp.shopping.catalog.lookup": [{ "version": "2026-08-25", "schema": s("shopping/catalog_lookup.json") }],
-                "dev.shopify.catalog": [{
-                    "version": "2026-08-25",
-                    "schema": shopify_catalog_path.to_str().unwrap(),
-                    "extends": ["dev.ucp.shopping.catalog.search", "dev.ucp.shopping.catalog.lookup"]
-                }],
-                "dev.ucp.common.identity_linking": [{ "version": "2026-08-25", "schema": s("common/identity_linking.json") }],
-                "dev.ucp.shopping.permalink": [{ "version": "2026-08-25", "schema": s("shopping/permalink.json") }]
+    let allbirds_profile_path = tmp.write_json(
+        "allbirds_profile.json",
+        &serde_json::json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "mcp",
+                        "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
+                        "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": s("shopping/checkout.json") }],
+                    "dev.ucp.shopping.fulfillment": [{
+                        "version": "2026-08-25",
+                        "schema": s("shopping/fulfillment.json"),
+                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.order"]
+                    }],
+                    "dev.ucp.shopping.discount": [{
+                        "version": "2026-08-25",
+                        "schema": s("shopping/discount.json"),
+                        "extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"]
+                    }],
+                    "dev.ucp.shopping.cart": [{ "version": "2026-08-25", "schema": s("shopping/cart.json") }],
+                    "dev.ucp.shopping.order": [{ "version": "2026-08-25", "schema": s("shopping/order.json") }],
+                    "dev.ucp.shopping.catalog.search": [{ "version": "2026-08-25", "schema": s("shopping/catalog_search.json") }],
+                    "dev.ucp.shopping.catalog.lookup": [{ "version": "2026-08-25", "schema": s("shopping/catalog_lookup.json") }],
+                    "dev.shopify.catalog": [{
+                        "version": "2026-08-25",
+                        "schema": shopify_catalog_path.to_str().unwrap(),
+                        "extends": ["dev.ucp.shopping.catalog.search", "dev.ucp.shopping.catalog.lookup"]
+                    }],
+                    "dev.ucp.common.identity_linking": [{ "version": "2026-08-25", "schema": s("common/identity_linking.json") }],
+                    "dev.ucp.shopping.permalink": [{ "version": "2026-08-25", "schema": s("shopping/permalink.json") }]
+                }
             }
-        }
-    });
-    std::fs::write(&allbirds_profile_path, allbirds_profile.to_string()).unwrap();
+        }),
+    );
 
     let bundle = generate_types(
         &GenerateTypesOptions::new().profile(allbirds_profile_path.to_str().unwrap()),
@@ -1036,8 +1032,8 @@ fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
             "CatalogGetProductRequest",
             "CatalogGetProductResponse",
             "StorefrontProduct",
+            "DetailStorefrontProduct",
             "StorefrontVariant",
-            "ShopifyProduct",
             "ShopifyVariant",
             "Collection",
             "SellingPlan",
@@ -1053,6 +1049,7 @@ fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
         &bundle.defs,
         &[
             "Booking",
+            "ShopifyProduct",
             "StorefrontSearchRequest",
             "ShopifySearchRequest",
             "StorefrontSearchResponse",
@@ -1086,7 +1083,7 @@ fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
     );
     assert_eq!(
         bundle.defs["CatalogGetProductResponse"]["properties"]["product"]["$ref"],
-        "#/$defs/StorefrontProduct"
+        "#/$defs/DetailStorefrontProduct"
     );
 }
 
@@ -1094,28 +1091,29 @@ fn profile_mode_allbirds_multi_origin_shopify_catalog_extension() {
 fn cli_generate_types_profile_mode_orphaned_warning_and_flag_conflicts() {
     let bin = env!("CARGO_BIN_EXE_ucp-schema");
     let schema_dir = fixture_schemas_dir();
-    let tmp = tempfile::tempdir().unwrap();
-    let profile_path = tmp.path().join("profile.json");
+    let tmp = TempSchemaDir::new();
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let profile_json = serde_json::json!({
-        "ucp": {
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
-                "dev.ucp.shopping.discount": [{
-                    "version": "2026-01-11",
-                    "schema": s("shopping/discount.json"),
-                    "extends": "dev.ucp.shopping.checkout"
-                }],
-                "dev.ucp.shopping.fulfillment": [{
-                    "version": "2026-01-11",
-                    "schema": s("shopping/fulfillment.json"),
-                    "extends": "dev.ucp.shopping.order"
-                }]
+    let profile_path = tmp.write_json(
+        "profile.json",
+        &serde_json::json!({
+            "ucp": {
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
+                    "dev.ucp.shopping.discount": [{
+                        "version": "2026-01-11",
+                        "schema": s("shopping/discount.json"),
+                        "extends": "dev.ucp.shopping.checkout"
+                    }],
+                    "dev.ucp.shopping.fulfillment": [{
+                        "version": "2026-01-11",
+                        "schema": s("shopping/fulfillment.json"),
+                        "extends": "dev.ucp.shopping.order"
+                    }]
+                }
             }
-        }
-    });
-    std::fs::write(&profile_path, profile_json.to_string()).unwrap();
+        }),
+    );
 
     // 1. Valid --profile execution emits orphaned extension warning to stderr and valid bundle to stdout
     let out = std::process::Command::new(bin)
@@ -1175,29 +1173,30 @@ fn cli_generate_types_profile_mode_orphaned_warning_and_flag_conflicts() {
 #[test]
 fn profile_mode_fixture_closure_and_declared_extends_scoping() {
     let schema_dir = fixture_schemas_dir();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = TempSchemaDir::new();
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
     // 1. Self-contained CI parity check: --profile vs --schema-dir with --capability/--extension
-    let parity_profile_path = tmp.path().join("parity_profile.json");
-    let parity_profile = serde_json::json!({
-        "ucp": {
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
-                "dev.ucp.shopping.discount": [{
-                    "version": "2026-01-11",
-                    "schema": s("shopping/discount.json"),
-                    "extends": "dev.ucp.shopping.checkout"
-                }],
-                "dev.ucp.shopping.fulfillment": [{
-                    "version": "2026-01-11",
-                    "schema": s("shopping/fulfillment.json"),
-                    "extends": "dev.ucp.shopping.checkout"
-                }]
+    let parity_profile_path = tmp.write_json(
+        "parity_profile.json",
+        &serde_json::json!({
+            "ucp": {
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
+                    "dev.ucp.shopping.discount": [{
+                        "version": "2026-01-11",
+                        "schema": s("shopping/discount.json"),
+                        "extends": "dev.ucp.shopping.checkout"
+                    }],
+                    "dev.ucp.shopping.fulfillment": [{
+                        "version": "2026-01-11",
+                        "schema": s("shopping/fulfillment.json"),
+                        "extends": "dev.ucp.shopping.checkout"
+                    }]
+                }
             }
-        }
-    });
-    std::fs::write(&parity_profile_path, parity_profile.to_string()).unwrap();
+        }),
+    );
 
     let profile_bundle =
         generate_types(&GenerateTypesOptions::new().profile(parity_profile_path.to_str().unwrap()))
@@ -1216,58 +1215,60 @@ fn profile_mode_fixture_closure_and_declared_extends_scoping() {
     // 2. Discriminating declared_extends test: two active root capabilities (checkout + cart)
     //    with an extension whose schema defines overlays for both, but whose profile entry
     //    declares `"extends": "dev.ucp.shopping.checkout"`.
-    let multi_ext_path = tmp.path().join("multi_ext.json");
-    let multi_ext_schema = serde_json::json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://ucp.dev/schemas/shopping/multi_ext.json",
-        "name": "dev.ucp.shopping.multi_ext",
-        "version": "2026-01-11",
-        "title": "Multi Target Extension",
-        "$defs": {
-            "checkout_perk": {
-                "title": "CheckoutPerk",
-                "type": "object",
-                "properties": { "code": { "type": "string" } }
-            },
-            "cart_perk": {
-                "title": "CartPerk",
-                "type": "object",
-                "properties": {
-                    "code": { "type": "string" },
-                    "extra": { "$ref": "missing_cart_only.json" }
-                }
-            },
-            "dev.ucp.shopping.checkout": {
-                "type": "object",
-                "properties": {
-                    "checkout_perk": { "$ref": "#/$defs/checkout_perk" }
-                }
-            },
-            "dev.ucp.shopping.cart": {
-                "type": "object",
-                "properties": {
-                    "cart_perk": { "$ref": "#/$defs/cart_perk" }
+    let multi_ext_path = tmp.write_json(
+        "multi_ext.json",
+        &serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://ucp.dev/schemas/shopping/multi_ext.json",
+            "name": "dev.ucp.shopping.multi_ext",
+            "version": "2026-01-11",
+            "title": "Multi Target Extension",
+            "$defs": {
+                "checkout_perk": {
+                    "title": "CheckoutPerk",
+                    "type": "object",
+                    "properties": { "code": { "type": "string" } }
+                },
+                "cart_perk": {
+                    "title": "CartPerk",
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string" },
+                        "extra": { "$ref": "missing_cart_only.json" }
+                    }
+                },
+                "dev.ucp.shopping.checkout": {
+                    "type": "object",
+                    "properties": {
+                        "checkout_perk": { "$ref": "#/$defs/checkout_perk" }
+                    }
+                },
+                "dev.ucp.shopping.cart": {
+                    "type": "object",
+                    "properties": {
+                        "cart_perk": { "$ref": "#/$defs/cart_perk" }
+                    }
                 }
             }
-        }
-    });
-    std::fs::write(&multi_ext_path, multi_ext_schema.to_string()).unwrap();
+        }),
+    );
 
-    let scoped_profile_path = tmp.path().join("scoped_profile.json");
-    let scoped_profile = serde_json::json!({
-        "ucp": {
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
-                "dev.ucp.shopping.cart": [{ "version": "2026-01-11", "schema": s("shopping/cart.json") }],
-                "dev.ucp.shopping.multi_ext": [{
-                    "version": "2026-01-11",
-                    "schema": multi_ext_path.to_str().unwrap(),
-                    "extends": "dev.ucp.shopping.checkout"
-                }]
+    let scoped_profile_path = tmp.write_json(
+        "scoped_profile.json",
+        &serde_json::json!({
+            "ucp": {
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{ "version": "2026-01-11", "schema": s("shopping/checkout.json") }],
+                    "dev.ucp.shopping.cart": [{ "version": "2026-01-11", "schema": s("shopping/cart.json") }],
+                    "dev.ucp.shopping.multi_ext": [{
+                        "version": "2026-01-11",
+                        "schema": multi_ext_path.to_str().unwrap(),
+                        "extends": "dev.ucp.shopping.checkout"
+                    }]
+                }
             }
-        }
-    });
-    std::fs::write(&scoped_profile_path, scoped_profile.to_string()).unwrap();
+        }),
+    );
 
     let scoped_bundle =
         generate_types(&GenerateTypesOptions::new().profile(scoped_profile_path.to_str().unwrap()))
@@ -1288,16 +1289,11 @@ fn profile_mode_fixture_closure_and_declared_extends_scoping() {
 
 #[test]
 fn profile_mode_multi_origin_relocates_only_matching_authority() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ucp_shopping = tmp.path().join("ucp_root/schemas/shopping");
-    let vendor_shopping = tmp.path().join("vendor_root/schemas/shopping");
-    std::fs::create_dir_all(&ucp_shopping).unwrap();
-    std::fs::create_dir_all(&vendor_shopping).unwrap();
+    let tmp = TempSchemaDir::new();
 
-    let ucp_checkout_path = ucp_shopping.join("checkout.json");
-    std::fs::write(
-        &ucp_checkout_path,
-        serde_json::json!({
+    let ucp_checkout_path = tmp.write_json(
+        "ucp_root/schemas/shopping/checkout.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/shopping/checkout.json",
             "name": "dev.ucp.shopping.checkout",
@@ -1305,55 +1301,46 @@ fn profile_mode_multi_origin_relocates_only_matching_authority() {
             "title": "Checkout",
             "type": "object",
             "properties": { "id": { "type": "string" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    std::fs::write(
-        ucp_shopping.join("ucp_reward.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "ucp_root/schemas/shopping/ucp_reward.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/shopping/ucp_reward.json",
             "title": "UcpReward",
             "type": "object",
             "properties": { "ucp_points": { "type": "integer" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     // Decoy at the same relative path under ucp_root/schemas; must NOT be loaded for vendor URLs
-    std::fs::write(
-        ucp_shopping.join("vendor_reward.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "ucp_root/schemas/shopping/vendor_reward.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/shopping/vendor_reward.json",
             "title": "VendorReward",
             "type": "object",
             "properties": { "wrong_origin_decoy": { "type": "boolean" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    std::fs::write(
-        vendor_shopping.join("vendor_reward.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "vendor_root/schemas/shopping/vendor_reward.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://vendor.example.com/schemas/shopping/vendor_reward.json",
             "title": "VendorReward",
             "type": "object",
             "properties": { "vendor_tier": { "type": "string" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let vendor_loyalty_path = vendor_shopping.join("loyalty.json");
-    std::fs::write(
-        &vendor_loyalty_path,
-        serde_json::json!({
+    let vendor_loyalty_path = tmp.write_json(
+        "vendor_root/schemas/shopping/loyalty.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://vendor.example.com/schemas/shopping/loyalty.json",
             "name": "com.example.vendor.loyalty",
@@ -1368,15 +1355,12 @@ fn profile_mode_multi_origin_relocates_only_matching_authority() {
                     }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let profile_path = tmp.path().join("profile.json");
-    std::fs::write(
-        &profile_path,
-        serde_json::json!({
+    let profile_path = tmp.write_json(
+        "profile.json",
+        &serde_json::json!({
             "ucp": {
                 "capabilities": {
                     "dev.ucp.shopping.checkout": [{
@@ -1390,10 +1374,8 @@ fn profile_mode_multi_origin_relocates_only_matching_authority() {
                     }]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let bundle =
         generate_types(&GenerateTypesOptions::new().profile(profile_path.to_str().unwrap()))
@@ -1416,20 +1398,12 @@ fn profile_mode_multi_origin_relocates_only_matching_authority() {
 
 #[test]
 fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ucp_types = tmp.path().join("ucp/schemas/common/types");
-    let ucp_shopping = tmp.path().join("ucp/schemas/shopping");
-    let vendor_types = tmp.path().join("acme/schemas/types");
-    let vendor_shopping = tmp.path().join("acme/schemas/shopping");
-    std::fs::create_dir_all(&ucp_types).unwrap();
-    std::fs::create_dir_all(&ucp_shopping).unwrap();
-    std::fs::create_dir_all(&vendor_types).unwrap();
-    std::fs::create_dir_all(&vendor_shopping).unwrap();
+    let tmp = TempSchemaDir::new();
 
     // UCP canonical Price type (`price.json`)
-    std::fs::write(
-        ucp_types.join("price.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "ucp/schemas/common/types/price.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/common/types/price.json",
             "title": "Price",
@@ -1439,15 +1413,12 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
                 "amount": { "type": "integer" },
                 "currency": { "type": "string" }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let ucp_checkout_path = ucp_shopping.join("checkout.json");
-    std::fs::write(
-        &ucp_checkout_path,
-        serde_json::json!({
+    let ucp_checkout_path = tmp.write_json(
+        "ucp/schemas/shopping/checkout.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/shopping/checkout.json",
             "name": "dev.ucp.shopping.checkout",
@@ -1458,15 +1429,13 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
                 "id": { "type": "string" },
                 "total_price": { "$ref": "../common/types/price.json" }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     // Vendor local file with the exact same filename (`price.json`)
-    std::fs::write(
-        vendor_types.join("price.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "acme/schemas/types/price.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://acme.example.com/schemas/types/price.json",
             "title": "Vendor Loyalty Price",
@@ -1476,15 +1445,12 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
                 "points_cost": { "type": "integer" },
                 "tier": { "type": "string" }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let vendor_loyalty_path = vendor_shopping.join("loyalty.json");
-    std::fs::write(
-        &vendor_loyalty_path,
-        serde_json::json!({
+    let vendor_loyalty_path = tmp.write_json(
+        "acme/schemas/shopping/loyalty.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://acme.example.com/schemas/shopping/loyalty.json",
             "name": "com.acme.loyalty",
@@ -1498,15 +1464,12 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
                     }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let profile_path = tmp.path().join("profile.json");
-    std::fs::write(
-        &profile_path,
-        serde_json::json!({
+    let profile_path = tmp.write_json(
+        "profile.json",
+        &serde_json::json!({
             "ucp": {
                 "capabilities": {
                     "dev.ucp.shopping.checkout": [{
@@ -1520,10 +1483,8 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
                     }]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let bundle =
         generate_types(&GenerateTypesOptions::new().profile(profile_path.to_str().unwrap()))
@@ -1550,46 +1511,33 @@ fn profile_mode_disambiguates_vendor_local_file_stem_colliding_with_ucp_type() {
 
 #[test]
 fn profile_mode_disambiguates_spoofed_ucp_id_and_prefix_starting_stems() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ucp_shopping = tmp.path().join("ucp/schemas/shopping");
-    let ucp_common_types = tmp.path().join("ucp/schemas/common/types");
-    let vendor_shopping = tmp.path().join("acme/schemas/shopping");
-    let vendor_types = tmp.path().join("acme/schemas/types");
-    std::fs::create_dir_all(&ucp_shopping).unwrap();
-    std::fs::create_dir_all(&ucp_common_types).unwrap();
-    std::fs::create_dir_all(&vendor_shopping).unwrap();
-    std::fs::create_dir_all(&vendor_types).unwrap();
+    let tmp = TempSchemaDir::new();
 
-    std::fs::write(
-        ucp_common_types.join("price.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "ucp/schemas/common/types/price.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/common/types/price.json",
             "title": "Price",
             "type": "object",
             "properties": { "amount": { "type": "integer" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    std::fs::write(
-        ucp_common_types.join("acme_item.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "ucp/schemas/common/types/acme_item.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/common/types/acme_item.json",
             "title": "Acme Item",
             "type": "object",
             "properties": { "sku": { "type": "string" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let ucp_checkout_path = ucp_shopping.join("checkout.json");
-    std::fs::write(
-        &ucp_checkout_path,
-        serde_json::json!({
+    let ucp_checkout_path = tmp.write_json(
+        "ucp/schemas/shopping/checkout.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/shopping/checkout.json",
             "name": "dev.ucp.shopping.checkout",
@@ -1601,43 +1549,36 @@ fn profile_mode_disambiguates_spoofed_ucp_id_and_prefix_starting_stems() {
                 "total_price": { "$ref": "../common/types/price.json" },
                 "base_item": { "$ref": "../common/types/acme_item.json" }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     // Vendor price.json with copy-pasted/spoofed https://ucp.dev/ $id
-    std::fs::write(
-        vendor_types.join("price.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "acme/schemas/types/price.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/common/types/price.json",
             "title": "Vendor Loyalty Price",
             "type": "object",
             "properties": { "points_cost": { "type": "integer" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     // Vendor acme_item.json whose PascalCase stem ("AcmeItem") already starts with vendor prefix ("Acme")
-    std::fs::write(
-        vendor_types.join("acme_item.json"),
-        serde_json::json!({
+    tmp.write_json(
+        "acme/schemas/types/acme_item.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://acme.com/schemas/types/acme_item.json",
             "title": "Vendor Acme Item",
             "type": "object",
             "properties": { "reward_code": { "type": "string" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let vendor_loyalty_path = vendor_shopping.join("loyalty.json");
-    std::fs::write(
-        &vendor_loyalty_path,
-        serde_json::json!({
+    let vendor_loyalty_path = tmp.write_json(
+        "acme/schemas/shopping/loyalty.json",
+        &serde_json::json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://acme.com/schemas/shopping/loyalty.json",
             "name": "com.acme.loyalty",
@@ -1653,15 +1594,12 @@ fn profile_mode_disambiguates_spoofed_ucp_id_and_prefix_starting_stems() {
                     }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let profile_path = tmp.path().join("profile.json");
-    std::fs::write(
-        &profile_path,
-        serde_json::json!({
+    let profile_path = tmp.write_json(
+        "profile.json",
+        &serde_json::json!({
             "ucp": {
                 "capabilities": {
                     "dev.ucp.shopping.checkout": [{
@@ -1675,10 +1613,8 @@ fn profile_mode_disambiguates_spoofed_ucp_id_and_prefix_starting_stems() {
                     }]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let bundle =
         generate_types(&GenerateTypesOptions::new().profile(profile_path.to_str().unwrap()))
@@ -1712,35 +1648,39 @@ fn profile_mode_disambiguates_spoofed_ucp_id_and_prefix_starting_stems() {
 
 #[test]
 fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) = require_ucp_schemas_dir(
+        "hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus",
+    ) else {
         return;
     };
 
     let bundle = generate_types(&GenerateTypesOptions::new().schema_dir(schema_dir)).unwrap();
     assert_bundle_invariants(&bundle.defs);
 
-    // 1. Pre-slicing inline variant hoisting on FulfillmentMethod -> ShippingMethod, PickupMethod
+    // 1. Pre-slicing inline variant hoisting on UcpFulfillmentMethod -> ShippingFulfillmentMethod, PickupFulfillmentMethod
     assert_has_defs(
         &bundle.defs,
         &[
-            "ShippingMethod",
-            "ShippingMethodCreateRequest",
-            "ShippingMethodUpdateRequest",
-            "PickupMethod",
-            "PickupMethodCreateRequest",
-            "PickupMethodUpdateRequest",
+            "ShippingFulfillmentMethod",
+            "ShippingFulfillmentMethodCreateRequest",
+            "ShippingFulfillmentMethodUpdateRequest",
+            "PickupFulfillmentMethod",
+            "PickupFulfillmentMethodCreateRequest",
+            "PickupFulfillmentMethodUpdateRequest",
+            "DeliveryFulfillmentMethod",
             "Oauth2Provider",
         ],
     );
     assert_eq!(
-        bundle.defs["ShippingMethodCreateRequest"]["properties"]["destinations"]["items"]["$ref"],
+        bundle.defs["ShippingFulfillmentMethodCreateRequest"]["properties"]["destinations"]
+            ["items"]["$ref"],
         "#/$defs/ShippingDestinationCreateRequest"
     );
     assert!(
-        bundle.defs["PickupMethodCreateRequest"]["properties"]
+        bundle.defs["PickupFulfillmentMethodCreateRequest"]["properties"]
             .get("destinations")
             .is_none(),
-        "PickupMethodCreateRequest must omit response-only destinations"
+        "PickupFulfillmentMethodCreateRequest must omit response-only destinations"
     );
     assert_eq!(
         bundle.defs["Oauth2Provider"]["properties"]["type"]["const"],
@@ -1766,23 +1706,27 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
             "OrderUpdateRequest",
         ],
     );
-    assert!(bundle.defs["ShippingMethodUpdateRequest"]["required"]
-        .as_array()
-        .unwrap()
-        .contains(&Value::String("type".to_string())));
-    assert!(bundle.defs["PickupMethodUpdateRequest"]["required"]
-        .as_array()
-        .unwrap()
-        .contains(&Value::String("type".to_string())));
+    assert!(
+        bundle.defs["ShippingFulfillmentMethodUpdateRequest"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String("type".to_string()))
+    );
+    assert!(
+        bundle.defs["PickupFulfillmentMethodUpdateRequest"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::String("type".to_string()))
+    );
     assert_eq!(
-        bundle.defs["FulfillmentMethodUpdateRequestBase"]["dependentRequired"],
+        bundle.defs["UcpFulfillmentMethodUpdateRequestBase"]["dependentRequired"],
         serde_json::json!({ "destinations": ["type"] })
     );
     assert_eq!(
-        bundle.defs["FulfillmentMethodBase"]["dependentRequired"],
+        bundle.defs["UcpFulfillmentMethodBase"]["dependentRequired"],
         serde_json::json!({ "destinations": ["type"] })
     );
-    assert!(bundle.defs["ShippingMethod"]
+    assert!(bundle.defs["ShippingFulfillmentMethod"]
         .get("dependentRequired")
         .is_none());
 
@@ -1890,11 +1834,12 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
         })
     );
 
-    // 6. Single-object allOf flattening on ShippingDestination, LocationDestination, CardPaymentInstrument, LookupLocation
+    // 6. Single-object allOf flattening on ShippingDestination, UcpLocationDestination, FoodLocationDestination, CardPaymentInstrument, LookupLocation
     for def_name in [
         "ShippingDestination",
         "ShippingDestinationCreateRequest",
-        "LocationDestination",
+        "UcpLocationDestination",
+        "FoodLocationDestination",
         "CardPaymentInstrument",
         "LookupLocation",
         "UcpPlatformSchema",
@@ -1925,7 +1870,9 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
 
 #[test]
 fn open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4() {
-    let Some(schema_dir) = ucp_schemas_dir() else {
+    let Some(schema_dir) =
+        require_ucp_schemas_dir("open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4")
+    else {
         return;
     };
 
@@ -1934,28 +1881,59 @@ fn open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4() {
 
     let expected_open_unions: &[(&str, &[(&str, &str)])] = &[
         (
-            "FulfillmentDestination",
+            "UcpFulfillmentDestination",
             &[
-                ("LocationDestination", "business_location"),
                 ("ShippingDestination", "shipping_address"),
+                ("UcpLocationDestination", "business_location"),
             ],
         ),
         (
-            "FulfillmentMethod",
-            &[("PickupMethod", "pickup"), ("ShippingMethod", "shipping")],
-        ),
-        (
-            "FulfillmentMethodCreateRequest",
+            "FoodFulfillmentDestination",
             &[
-                ("PickupMethodCreateRequest", "pickup"),
-                ("ShippingMethodCreateRequest", "shipping"),
+                ("DeliveryDestination", "delivery_address"),
+                ("FoodLocationDestination", "business_location"),
             ],
         ),
         (
-            "FulfillmentMethodUpdateRequest",
+            "UcpFulfillmentMethod",
             &[
-                ("PickupMethodUpdateRequest", "pickup"),
-                ("ShippingMethodUpdateRequest", "shipping"),
+                ("PickupFulfillmentMethod", "pickup"),
+                ("ShippingFulfillmentMethod", "shipping"),
+            ],
+        ),
+        (
+            "UcpFulfillmentMethodCreateRequest",
+            &[
+                ("PickupFulfillmentMethodCreateRequest", "pickup"),
+                ("ShippingFulfillmentMethodCreateRequest", "shipping"),
+            ],
+        ),
+        (
+            "UcpFulfillmentMethodUpdateRequest",
+            &[
+                ("PickupFulfillmentMethodUpdateRequest", "pickup"),
+                ("ShippingFulfillmentMethodUpdateRequest", "shipping"),
+            ],
+        ),
+        (
+            "FoodFulfillmentMethod",
+            &[
+                ("DeliveryFulfillmentMethod", "delivery"),
+                ("PickupFulfillmentMethod", "pickup"),
+            ],
+        ),
+        (
+            "FoodFulfillmentMethodCreateRequest",
+            &[
+                ("DeliveryFulfillmentMethodCreateRequest", "delivery"),
+                ("PickupFulfillmentMethodCreateRequest", "pickup"),
+            ],
+        ),
+        (
+            "FoodFulfillmentMethodUpdateRequest",
+            &[
+                ("DeliveryFulfillmentMethodUpdateRequest", "delivery"),
+                ("PickupFulfillmentMethodUpdateRequest", "pickup"),
             ],
         ),
         (
@@ -1973,6 +1951,7 @@ fn open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4() {
             &[
                 ("CancellationItem", "dev.ucp.lodging.policy.cancellation"),
                 ("ReturnPolicy", "dev.ucp.shopping.policy.return"),
+                ("SubscriptionPolicy", "dev.ucp.shopping.policy.subscription"),
             ],
         ),
     ];
@@ -2024,9 +2003,12 @@ fn open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4() {
         let base_def = &bundle.defs[&base_name];
         assert_eq!(base_def["type"], "object");
         assert_eq!(base_def["additionalProperties"], true);
-        let expected_tags: Vec<serde_json::Value> = variants
-            .iter()
-            .map(|(_, tag)| serde_json::Value::String((*tag).to_string()))
+        let mut expected_tags: Vec<String> =
+            variants.iter().map(|(_, tag)| (*tag).to_string()).collect();
+        expected_tags.sort();
+        let expected_tags: Vec<serde_json::Value> = expected_tags
+            .into_iter()
+            .map(serde_json::Value::String)
             .collect();
         assert_eq!(
             base_def["properties"]["type"]["not"]["enum"],
@@ -2056,16 +2038,10 @@ fn open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4() {
 
 #[test]
 fn extended_subtypes_discovery_and_registration() {
-    let dir = tempfile::tempdir().unwrap();
-    let shopping_dir = dir.path().join("shopping");
-    let types_dir = shopping_dir.join("types");
-    std::fs::create_dir_all(&types_dir).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &types_dir.join("shipping_destination.json"),
+    dir.write_json(
+        "shopping/types/shipping_destination.json",
         &serde_json::json!({
             "title": "Shipping Destination",
             "type": "object",
@@ -2077,8 +2053,8 @@ fn extended_subtypes_discovery_and_registration() {
             }
         }),
     );
-    write_json(
-        &types_dir.join("location_destination.json"),
+    dir.write_json(
+        "shopping/types/location_destination.json",
         &serde_json::json!({
             "title": "Location Destination",
             "type": "object",
@@ -2090,8 +2066,8 @@ fn extended_subtypes_discovery_and_registration() {
             }
         }),
     );
-    write_json(
-        &types_dir.join("fulfillment_destination.json"),
+    dir.write_json(
+        "shopping/types/fulfillment_destination.json",
         &serde_json::json!({
             "title": "Fulfillment Destination",
             "type": "object",
@@ -2112,8 +2088,8 @@ fn extended_subtypes_discovery_and_registration() {
             ]
         }),
     );
-    write_json(
-        &types_dir.join("locker_destination.json"),
+    dir.write_json(
+        "shopping/types/locker_destination.json",
         &serde_json::json!({
             "title": "Locker Destination",
             "allOf": [
@@ -2135,8 +2111,8 @@ fn extended_subtypes_discovery_and_registration() {
             ]
         }),
     );
-    write_json(
-        &shopping_dir.join("checkout.json"),
+    dir.write_json(
+        "shopping/checkout.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.checkout",
             "title": "Checkout",
@@ -2217,20 +2193,24 @@ fn extended_subtypes_discovery_and_registration() {
         serde_json::json!(["business_location", "shipping_address", "locker"])
     );
 
-    if let Some(schema_dir) = ucp_schemas_dir() {
+    if let Some(schema_dir) =
+        require_ucp_schemas_dir("extended_subtypes_discovery_and_registration")
+    {
         let corpus_bundle =
             generate_types(&GenerateTypesOptions::new().schema_dir(&schema_dir)).unwrap();
         assert_bundle_invariants(&corpus_bundle.defs);
         let policy_anyof = corpus_bundle.defs["Policy"]["anyOf"].as_array().unwrap();
-        assert_eq!(policy_anyof.len(), 3);
+        assert_eq!(policy_anyof.len(), 4);
         assert_eq!(policy_anyof[0]["$ref"], "#/$defs/CancellationItem");
         assert_eq!(policy_anyof[1]["$ref"], "#/$defs/ReturnPolicy");
-        assert_eq!(policy_anyof[2]["$ref"], "#/$defs/PolicyBase");
+        assert_eq!(policy_anyof[2]["$ref"], "#/$defs/SubscriptionPolicy");
+        assert_eq!(policy_anyof[3]["$ref"], "#/$defs/PolicyBase");
         assert_eq!(
             corpus_bundle.defs["PolicyBase"]["properties"]["type"]["not"]["enum"],
             serde_json::json!([
                 "dev.ucp.lodging.policy.cancellation",
-                "dev.ucp.shopping.policy.return"
+                "dev.ucp.shopping.policy.return",
+                "dev.ucp.shopping.policy.subscription"
             ])
         );
     }
@@ -2238,16 +2218,10 @@ fn extended_subtypes_discovery_and_registration() {
 
 #[test]
 fn extended_subtypes_preserves_non_variant_branches_on_closed_unions() {
-    let dir = tempfile::tempdir().unwrap();
-    let shopping_dir = dir.path().join("shopping");
-    let types_dir = shopping_dir.join("types");
-    std::fs::create_dir_all(&types_dir).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &types_dir.join("closed_variant_a.json"),
+    dir.write_json(
+        "shopping/types/closed_variant_a.json",
         &serde_json::json!({
             "title": "Closed Variant A",
             "type": "object",
@@ -2258,8 +2232,8 @@ fn extended_subtypes_preserves_non_variant_branches_on_closed_unions() {
             }
         }),
     );
-    write_json(
-        &types_dir.join("closed_union.json"),
+    dir.write_json(
+        "shopping/types/closed_union.json",
         &serde_json::json!({
             "title": "Closed Union",
             "type": "object",
@@ -2280,8 +2254,8 @@ fn extended_subtypes_preserves_non_variant_branches_on_closed_unions() {
             ]
         }),
     );
-    write_json(
-        &types_dir.join("extended_b.json"),
+    dir.write_json(
+        "shopping/types/extended_b.json",
         &serde_json::json!({
             "title": "Extended B",
             "allOf": [
@@ -2297,8 +2271,8 @@ fn extended_subtypes_preserves_non_variant_branches_on_closed_unions() {
             ]
         }),
     );
-    write_json(
-        &shopping_dir.join("service.json"),
+    dir.write_json(
+        "shopping/service.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.service",
             "title": "Service",
@@ -2331,16 +2305,10 @@ fn extended_subtypes_preserves_non_variant_branches_on_closed_unions() {
 
 #[test]
 fn request_sliced_subtypes_do_not_pollute_unsliced_parent_union() {
-    let dir = tempfile::tempdir().unwrap();
-    let shopping_dir = dir.path().join("shopping");
-    let types_dir = shopping_dir.join("types");
-    std::fs::create_dir_all(&types_dir).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &types_dir.join("base_policy.json"),
+    dir.write_json(
+        "shopping/types/base_policy.json",
         &serde_json::json!({
             "title": "Base Policy",
             "type": "object",
@@ -2357,8 +2325,8 @@ fn request_sliced_subtypes_do_not_pollute_unsliced_parent_union() {
             ]
         }),
     );
-    write_json(
-        &types_dir.join("return_policy.json"),
+    dir.write_json(
+        "shopping/types/return_policy.json",
         &serde_json::json!({
             "title": "Return Policy",
             "type": "object",
@@ -2369,8 +2337,8 @@ fn request_sliced_subtypes_do_not_pollute_unsliced_parent_union() {
             }
         }),
     );
-    write_json(
-        &types_dir.join("unreferenced_sliced_policy.json"),
+    dir.write_json(
+        "shopping/types/unreferenced_sliced_policy.json",
         &serde_json::json!({
             "title": "Unreferenced Sliced Policy",
             "allOf": [
@@ -2387,8 +2355,8 @@ fn request_sliced_subtypes_do_not_pollute_unsliced_parent_union() {
             ]
         }),
     );
-    write_json(
-        &types_dir.join("referenced_sliced_policy.json"),
+    dir.write_json(
+        "shopping/types/referenced_sliced_policy.json",
         &serde_json::json!({
             "title": "Referenced Sliced Policy",
             "allOf": [
@@ -2410,8 +2378,8 @@ fn request_sliced_subtypes_do_not_pollute_unsliced_parent_union() {
             ]
         }),
     );
-    write_json(
-        &shopping_dir.join("session.json"),
+    dir.write_json(
+        "shopping/session.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.session",
             "title": "Session",
@@ -2470,9 +2438,7 @@ fn request_sliced_subtypes_do_not_pollute_unsliced_parent_union() {
 
 #[test]
 fn dto_openness_and_non_string_format_normalization_preserves_validator_strictness() {
-    let dir = tempfile::tempdir().unwrap();
-    let shopping_dir = dir.path().join("shopping");
-    std::fs::create_dir_all(&shopping_dir).unwrap();
+    let dir = TempSchemaDir::new();
 
     let non_str = [
         "date-time",
@@ -2543,7 +2509,7 @@ fn dto_openness_and_non_string_format_normalization_preserves_validator_strictne
             }
         ]
     });
-    std::fs::write(shopping_dir.join("filter.json"), raw_schema.to_string()).unwrap();
+    dir.write_json("shopping/filter.json", &raw_schema);
 
     let bundle = generate_types(&GenerateTypesOptions::new().schema_dir(dir.path())).unwrap();
     assert_bundle_invariants(&bundle.defs);
@@ -2587,7 +2553,9 @@ fn dto_openness_and_non_string_format_normalization_preserves_validator_strictne
     assert!(ucp_schema::validate(&raw_schema, &bad_pattern, &opts).is_err());
     assert!(ucp_schema::validate(&raw_schema, &extra_prop, &opts).is_err());
 
-    if let Some(schema_dir) = ucp_schemas_dir() {
+    if let Some(schema_dir) = require_ucp_schemas_dir(
+        "dto_openness_and_non_string_format_normalization_preserves_validator_strictness",
+    ) {
         let corpus = generate_types(&GenerateTypesOptions::new().schema_dir(&schema_dir)).unwrap();
         let open_at =
             &corpus.defs["LocationFilter"]["properties"]["hours"]["properties"]["open_at"];
@@ -2616,19 +2584,10 @@ fn dto_openness_and_non_string_format_normalization_preserves_validator_strictne
 
 #[test]
 fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
-    let dir = tempfile::tempdir().unwrap();
-    let common_dir = dir.path().join("common");
-    let common_types = common_dir.join("types");
-    let shopping_dir = dir.path().join("shopping");
-    let shopping_types = shopping_dir.join("types");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping_types).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &dir.path().join("ucp.json"),
+    dir.write_json(
+        "ucp.json",
         &serde_json::json!({
             "$defs": {
                 "base": { "type": "object", "properties": { "version": { "type": "string" } } },
@@ -2637,8 +2596,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             }
         }),
     );
-    write_json(
-        &common_types.join("payment_credential.json"),
+    dir.write_json(
+        "common/types/payment_credential.json",
         &serde_json::json!({
             "title": "Payment Credential",
             "type": "object",
@@ -2646,16 +2605,16 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             "properties": { "type": { "type": "string" } }
         }),
     );
-    write_json(
-        &common_types.join("postal_address.json"),
+    dir.write_json(
+        "common/types/postal_address.json",
         &serde_json::json!({
             "title": "Postal Address",
             "type": "object",
             "properties": { "country": { "type": "string" } }
         }),
     );
-    write_json(
-        &common_types.join("payment_instrument.json"),
+    dir.write_json(
+        "common/types/payment_instrument.json",
         &serde_json::json!({
             "title": "Payment Instrument",
             "type": "object",
@@ -2684,8 +2643,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             }
         }),
     );
-    write_json(
-        &common_types.join("payment.json"),
+    dir.write_json(
+        "common/types/payment.json",
         &serde_json::json!({
             "title": "Payment",
             "type": "object",
@@ -2697,8 +2656,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             }
         }),
     );
-    write_json(
-        &common_dir.join("payment_split_payments.json"),
+    dir.write_json(
+        "common/payment_split_payments.json",
         &serde_json::json!({
             "name": "dev.ucp.common.payment.split_payments",
             "title": "Payment Split Payments Extension",
@@ -2741,8 +2700,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
     );
 
     // Self-reference and mutual $ref cycle OUTSIDE directional cone
-    write_json(
-        &shopping_types.join("node_a.json"),
+    dir.write_json(
+        "shopping/types/node_a.json",
         &serde_json::json!({
             "title": "Node A",
             "type": "object",
@@ -2752,8 +2711,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             }
         }),
     );
-    write_json(
-        &shopping_types.join("node_b.json"),
+    dir.write_json(
+        "shopping/types/node_b.json",
         &serde_json::json!({
             "title": "Node B",
             "type": "object",
@@ -2762,8 +2721,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
     );
 
     // Self-reference and mutual $ref cycle INSIDE directional cone (omitted on complete)
-    write_json(
-        &shopping_types.join("group_node.json"),
+    dir.write_json(
+        "shopping/types/group_node.json",
         &serde_json::json!({
             "title": "Group Node",
             "type": "object",
@@ -2774,8 +2733,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             }
         }),
     );
-    write_json(
-        &shopping_types.join("peer_node.json"),
+    dir.write_json(
+        "shopping/types/peer_node.json",
         &serde_json::json!({
             "title": "Peer Node",
             "type": "object",
@@ -2783,8 +2742,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
         }),
     );
 
-    write_json(
-        &shopping_dir.join("checkout.json"),
+    dir.write_json(
+        "shopping/checkout.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.checkout",
             "title": "Checkout",
@@ -2809,8 +2768,8 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
             }
         }),
     );
-    write_json(
-        &shopping_dir.join("order.json"),
+    dir.write_json(
+        "shopping/order.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.order",
             "title": "Order",
@@ -2926,17 +2885,10 @@ fn transitive_directional_slicing_across_hoisted_defs_overlays_and_cycles() {
 
 #[test]
 fn transitive_directional_slicing_emits_request_slices_for_array_and_map_schemas() {
-    let dir = tempfile::tempdir().unwrap();
-    let common_types = dir.path().join("common/types");
-    let shopping_types = dir.path().join("shopping/types");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping_types).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &common_types.join("thing.json"),
+    dir.write_json(
+        "common/types/thing.json",
         &serde_json::json!({
             "type": "object",
             "properties": {
@@ -2945,12 +2897,12 @@ fn transitive_directional_slicing_emits_request_slices_for_array_and_map_schemas
             }
         }),
     );
-    write_json(
-        &shopping_types.join("thing_list.json"),
+    dir.write_json(
+        "shopping/types/thing_list.json",
         &serde_json::json!({ "type": "array", "items": { "$ref": "../../common/types/thing.json" } }),
     );
-    write_json(
-        &dir.path().join("shopping/widget.json"),
+    dir.write_json(
+        "shopping/widget.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.widget",
             "type": "object",
@@ -3010,17 +2962,10 @@ fn transitive_directional_slicing_emits_request_slices_for_array_and_map_schemas
 
 #[test]
 fn transitive_directional_slicing_keeps_complete_requests_across_capabilities() {
-    let dir = tempfile::tempdir().unwrap();
-    let common_types = dir.path().join("common/types");
-    let shopping_dir = dir.path().join("shopping");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping_dir).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &common_types.join("thing.json"),
+    dir.write_json(
+        "common/types/thing.json",
         &serde_json::json!({
             "type": "object",
             "properties": {
@@ -3029,8 +2974,8 @@ fn transitive_directional_slicing_keeps_complete_requests_across_capabilities() 
             }
         }),
     );
-    write_json(
-        &shopping_dir.join("basket.json"),
+    dir.write_json(
+        "shopping/basket.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.basket",
             "type": "object",
@@ -3040,8 +2985,8 @@ fn transitive_directional_slicing_keeps_complete_requests_across_capabilities() 
             }
         }),
     );
-    write_json(
-        &shopping_dir.join("widget.json"),
+    dir.write_json(
+        "shopping/widget.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.widget",
             "type": "object",
@@ -3093,16 +3038,10 @@ fn transitive_directional_slicing_keeps_complete_requests_across_capabilities() 
 
 #[test]
 fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants() {
-    let dir = tempfile::tempdir().unwrap();
-    let shopping_dir = dir.path().join("shopping");
-    let types_dir = shopping_dir.join("types");
-    std::fs::create_dir_all(&types_dir).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &dir.path().join("ucp.json"),
+    dir.write_json(
+        "ucp.json",
         &serde_json::json!({
             "$defs": {
                 "base": { "type": "object", "properties": { "version": { "type": "string" } } },
@@ -3110,8 +3049,8 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
             }
         }),
     );
-    write_json(
-        &types_dir.join("locker_choice.json"),
+    dir.write_json(
+        "shopping/types/locker_choice.json",
         &serde_json::json!({
             "title": "Locker Choice",
             "type": "object",
@@ -3122,15 +3061,15 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
             }
         }),
     );
-    write_json(
-        &types_dir.join("curbside_choice.json"),
+    dir.write_json(
+        "shopping/types/curbside_choice.json",
         &serde_json::json!({
             "title": "Curbside Choice",
             "type": "object"
         }),
     );
-    write_json(
-        &types_dir.join("counter_choice.json"),
+    dir.write_json(
+        "shopping/types/counter_choice.json",
         &serde_json::json!({
             "title": "Counter Choice",
             "type": "object",
@@ -3139,8 +3078,8 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
             }
         }),
     );
-    write_json(
-        &types_dir.join("response_only_choice.json"),
+    dir.write_json(
+        "shopping/types/response_only_choice.json",
         &serde_json::json!({
             "title": "Response Only Choice",
             "type": "object",
@@ -3151,8 +3090,8 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
             }
         }),
     );
-    write_json(
-        &types_dir.join("fulfillment_choice.json"),
+    dir.write_json(
+        "shopping/types/fulfillment_choice.json",
         &serde_json::json!({
             "title": "Fulfillment Choice",
             "type": "object",
@@ -3187,8 +3126,8 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
             ]
         }),
     );
-    write_json(
-        &shopping_dir.join("checkout.json"),
+    dir.write_json(
+        "shopping/checkout.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.checkout",
             "title": "Checkout",
@@ -3199,8 +3138,8 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
             }
         }),
     );
-    write_json(
-        &shopping_dir.join("order.json"),
+    dir.write_json(
+        "shopping/order.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.order",
             "title": "Order",
@@ -3310,17 +3249,10 @@ fn directional_conditional_unions_slice_unannotated_and_marker_then_ref_variants
 
 #[test]
 fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
-    let dir = tempfile::tempdir().unwrap();
-    let common_types = dir.path().join("common/types");
-    let shopping_dir = dir.path().join("shopping");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping_dir).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &common_types.join("card_instrument.json"),
+    dir.write_json(
+        "common/types/card_instrument.json",
         &serde_json::json!({
             "title": "Card Instrument",
             "type": "object",
@@ -3331,8 +3263,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             }
         }),
     );
-    write_json(
-        &common_types.join("payment_instrument.json"),
+    dir.write_json(
+        "common/types/payment_instrument.json",
         &serde_json::json!({
             "title": "Payment Instrument",
             "type": "object",
@@ -3349,8 +3281,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             ]
         }),
     );
-    write_json(
-        &common_types.join("token_credential.json"),
+    dir.write_json(
+        "common/types/token_credential.json",
         &serde_json::json!({
             "title": "Token Credential",
             "type": "object",
@@ -3361,8 +3293,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             }
         }),
     );
-    write_json(
-        &common_types.join("token_instrument.json"),
+    dir.write_json(
+        "common/types/token_instrument.json",
         &serde_json::json!({
             "title": "Token Instrument",
             "allOf": [
@@ -3378,8 +3310,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             ]
         }),
     );
-    write_json(
-        &common_types.join("basic_auth.json"),
+    dir.write_json(
+        "common/types/basic_auth.json",
         &serde_json::json!({
             "title": "Basic Auth",
             "type": "object",
@@ -3390,8 +3322,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             }
         }),
     );
-    write_json(
-        &common_types.join("auth_method.json"),
+    dir.write_json(
+        "common/types/auth_method.json",
         &serde_json::json!({
             "title": "Auth Method",
             "anyOf": [
@@ -3410,8 +3342,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             }
         }),
     );
-    write_json(
-        &common_types.join("bearer_auth.json"),
+    dir.write_json(
+        "common/types/bearer_auth.json",
         &serde_json::json!({
             "title": "Bearer Auth",
             "allOf": [
@@ -3427,8 +3359,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             ]
         }),
     );
-    write_json(
-        &common_types.join("payment.json"),
+    dir.write_json(
+        "common/types/payment.json",
         &serde_json::json!({
             "title": "Payment",
             "type": "object",
@@ -3441,8 +3373,8 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
             }
         }),
     );
-    write_json(
-        &shopping_dir.join("checkout.json"),
+    dir.write_json(
+        "shopping/checkout.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.checkout",
             "title": "Checkout",
@@ -3557,17 +3489,10 @@ fn decentralized_open_union_subtypes_slice_parent_union_and_sibling_variants() {
 
 #[test]
 fn container_capabilities_seed_crud_and_complete_requests_with_directional_children() {
-    let dir = tempfile::tempdir().unwrap();
-    let common_types = dir.path().join("common/types");
-    let shopping_dir = dir.path().join("shopping");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping_dir).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let dir = TempSchemaDir::new();
 
-    write_json(
-        &common_types.join("flow_payload.json"),
+    dir.write_json(
+        "common/types/flow_payload.json",
         &serde_json::json!({
             "title": "Flow Payload",
             "type": "object",
@@ -3614,22 +3539,22 @@ fn container_capabilities_seed_crud_and_complete_requests_with_directional_child
         }
     });
 
-    write_json(
-        &shopping_dir.join("flow.json"),
+    dir.write_json(
+        "shopping/flow.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.flow",
             "$defs": container_defs
         }),
     );
-    write_json(
-        &shopping_dir.join("payment_flow.json"),
+    dir.write_json(
+        "shopping/payment_flow.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.payment.flow",
             "$defs": container_defs
         }),
     );
-    write_json(
-        &shopping_dir.join("cart.json"),
+    dir.write_json(
+        "shopping/cart.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.cart",
             "title": "Cart",
@@ -3734,20 +3659,9 @@ fn container_capabilities_seed_crud_and_complete_requests_with_directional_child
 
 #[test]
 fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_containers() {
-    let build_corpus = |dir: &Path, reverse_filenames: bool| {
-        let common_types = dir.join("common/types");
-        let shopping_dir = dir.join("shopping");
-        let shopping_types = shopping_dir.join("types");
-        let lodging_dir = dir.join("lodging");
-        std::fs::create_dir_all(&common_types).unwrap();
-        std::fs::create_dir_all(&shopping_types).unwrap();
-        std::fs::create_dir_all(&lodging_dir).unwrap();
-        let write_json = |path: &Path, val: &Value| {
-            std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-        };
-
-        write_json(
-            &dir.join("ucp.json"),
+    let build_corpus = |dir: &TempSchemaDir, reverse_filenames: bool| {
+        dir.write_json(
+            "ucp.json",
             &serde_json::json!({
                 "$defs": {
                     "base": { "type": "object", "properties": { "version": { "type": "string" } } },
@@ -3758,8 +3672,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &common_types.join("policy.json"),
+        dir.write_json(
+            "common/types/policy.json",
             &serde_json::json!({
                 "title": "Policy",
                 "type": "object",
@@ -3770,8 +3684,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_types.join("variant.json"),
+        dir.write_json(
+            "shopping/types/variant.json",
             &serde_json::json!({
                 "title": "Variant",
                 "type": "object",
@@ -3782,8 +3696,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_types.join("product.json"),
+        dir.write_json(
+            "shopping/types/product.json",
             &serde_json::json!({
                 "title": "Product",
                 "type": "object",
@@ -3802,8 +3716,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_types.join("line_item.json"),
+        dir.write_json(
+            "shopping/types/line_item.json",
             &serde_json::json!({
                 "title": "Line Item",
                 "type": "object",
@@ -3818,8 +3732,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_dir.join("checkout.json"),
+        dir.write_json(
+            "shopping/checkout.json",
             &serde_json::json!({
                 "name": "dev.ucp.shopping.checkout",
                 "title": "Checkout",
@@ -3844,8 +3758,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_dir.join("cart.json"),
+        dir.write_json(
+            "shopping/cart.json",
             &serde_json::json!({
                 "name": "dev.ucp.shopping.cart",
                 "title": "Cart",
@@ -3867,8 +3781,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_dir.join("order.json"),
+        dir.write_json(
+            "shopping/order.json",
             &serde_json::json!({
                 "name": "dev.ucp.shopping.order",
                 "title": "Order",
@@ -3885,8 +3799,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_dir.join("catalog_search.json"),
+        dir.write_json(
+            "shopping/catalog_search.json",
             &serde_json::json!({
                 "name": "dev.ucp.shopping.catalog.search",
                 "$defs": {
@@ -3903,8 +3817,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &shopping_dir.join("catalog_lookup.json"),
+        dir.write_json(
+            "shopping/catalog_lookup.json",
             &serde_json::json!({
                 "name": "dev.ucp.shopping.catalog.lookup",
                 "$defs": {
@@ -3970,8 +3884,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
             )
         };
 
-        write_json(
-            &shopping_dir.join(ret_file),
+        dir.write_json(
+            format!("shopping/{ret_file}"),
             &serde_json::json!({
                 "name": "dev.ucp.shopping.policy.return",
                 "$defs": {
@@ -4056,8 +3970,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
             }),
         );
 
-        write_json(
-            &shopping_dir.join(sub_file),
+        dir.write_json(
+            format!("shopping/{sub_file}"),
             &serde_json::json!({
                 "name": "dev.ucp.shopping.purchase_options",
                 "$defs": {
@@ -4216,8 +4130,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
             }),
         );
 
-        write_json(
-            &shopping_dir.join(inp_file),
+        dir.write_json(
+            format!("shopping/{inp_file}"),
             &serde_json::json!({
                 "name": "dev.ucp.shopping.item_inputs",
                 "$defs": {
@@ -4252,8 +4166,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
             }),
         );
 
-        write_json(
-            &shopping_dir.join(ful_file),
+        dir.write_json(
+            format!("shopping/{ful_file}"),
             &serde_json::json!({
                 "name": "dev.ucp.shopping.fulfillment",
                 "$defs": {
@@ -4316,8 +4230,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
             }),
         );
 
-        write_json(
-            &lodging_dir.join("booking.json"),
+        dir.write_json(
+            "lodging/booking.json",
             &serde_json::json!({
                 "name": "dev.ucp.lodging.booking",
                 "title": "Booking",
@@ -4329,8 +4243,8 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
                 }
             }),
         );
-        write_json(
-            &lodging_dir.join("policy_cancellation.json"),
+        dir.write_json(
+            "lodging/policy_cancellation.json",
             &serde_json::json!({
                 "name": "dev.ucp.lodging.policy.cancellation",
                 "$defs": {
@@ -4369,10 +4283,10 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
         );
     };
 
-    let dir_fwd = tempfile::tempdir().unwrap();
-    let dir_rev = tempfile::tempdir().unwrap();
-    build_corpus(dir_fwd.path(), false);
-    build_corpus(dir_rev.path(), true);
+    let dir_fwd = TempSchemaDir::new();
+    let dir_rev = TempSchemaDir::new();
+    build_corpus(&dir_fwd, false);
+    build_corpus(&dir_rev, true);
 
     let bundle_fwd = generate_types(
         &GenerateTypesOptions::new()
@@ -4544,27 +4458,18 @@ fn sibling_extension_wrappers_compose_across_capabilities_overlays_and_container
 
 #[test]
 fn generic_feed_defs_are_qualified_with_parent_stem() {
-    let dir = tempfile::tempdir().unwrap();
-    let common_dir = dir.path().join("common");
-    let shopping_dir = dir.path().join("shopping");
-    let types_dir = shopping_dir.join("types");
-    std::fs::create_dir_all(&common_dir).unwrap();
-    std::fs::create_dir_all(&types_dir).unwrap();
+    let dir = TempSchemaDir::new();
 
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
-
-    write_json(
-        &types_dir.join("product.json"),
+    dir.write_json(
+        "shopping/types/product.json",
         &serde_json::json!({
             "type": "object",
             "required": ["id"],
             "properties": { "id": { "type": "string" } }
         }),
     );
-    write_json(
-        &common_dir.join("feed.json"),
+    dir.write_json(
+        "common/feed.json",
         &serde_json::json!({
             "name": "dev.ucp.common.feed",
             "type": "object",
@@ -4593,8 +4498,8 @@ fn generic_feed_defs_are_qualified_with_parent_stem() {
             }
         }),
     );
-    write_json(
-        &shopping_dir.join("catalog_feed.json"),
+    dir.write_json(
+        "shopping/catalog_feed.json",
         &serde_json::json!({
             "name": "dev.ucp.shopping.catalog.feed",
             "$defs": {
