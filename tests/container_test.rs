@@ -14,25 +14,26 @@
 //!   5. Single-object capabilities (checkout) are unaffected.
 //!   6. An extension that does not mirror the container is rejected.
 
-use std::path::Path;
+mod common;
 
+use common::TempSchemaDir;
 use serde_json::{json, Value};
 use ucp_schema::{
     compose_from_payload, is_container_schema, select_operation_schema, validate, Direction,
-    ResolveOptions, SchemaBaseConfig, ValidateError,
+    ResolveOptions, ValidateError,
 };
 
-/// Write the fixture schema tree under `<dir>/schemas/shopping/` and return the
-/// schema base config that maps `https://ucp.dev/schemas/...` to it.
-fn write_fixtures(dir: &Path) {
-    let shopping = dir.join("schemas/shopping");
-    std::fs::create_dir_all(&shopping).unwrap();
+const REMOTE_BASE: &str = "https://ucp.dev/schemas";
+
+/// Create a temp fixture schema tree under `<dir>/schemas/shopping/`.
+fn write_fixtures() -> TempSchemaDir {
+    let dir = TempSchemaDir::new();
 
     // Base container capability: catalog.search. No object body at root; the
     // request/response shapes live under $defs. `search_response` references a
     // sibling helper def (`product`) to exercise sibling-ref handling.
-    std::fs::write(
-        shopping.join("catalog_search.json"),
+    dir.write_str(
+        "schemas/shopping/catalog_search.json",
         r##"{
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "$id": "https://ucp.dev/schemas/shopping/catalog_search.json",
@@ -61,14 +62,13 @@ fn write_fixtures(dir: &Path) {
             }
           }
         }"##,
-    )
-    .unwrap();
+    );
 
     // Extension capability: fulfillment. Mirrors the container per operation
     // under $defs[<capability>].$defs, re-$ref-ing the base op shape and adding
     // fields (the fulfillment-branch shape).
-    std::fs::write(
-        shopping.join("fulfillment.json"),
+    dir.write_str(
+        "schemas/shopping/fulfillment.json",
         r##"{
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "$id": "https://ucp.dev/schemas/shopping/fulfillment.json",
@@ -110,12 +110,11 @@ fn write_fixtures(dir: &Path) {
             }
           }
         }"##,
-    )
-    .unwrap();
+    );
 
     // Single-object capability: checkout. Root IS the validatable object.
-    std::fs::write(
-        shopping.join("checkout.json"),
+    dir.write_str(
+        "schemas/shopping/checkout.json",
         r##"{
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "$id": "https://ucp.dev/schemas/shopping/checkout.json",
@@ -124,13 +123,12 @@ fn write_fixtures(dir: &Path) {
           "required": ["id"],
           "properties": { "id": { "type": "string" } }
         }"##,
-    )
-    .unwrap();
+    );
 
     // Single-object capability with a sub-type under $defs (cart holds a
     // `checkout` def). Exercises explicit --def on a schema that HAS a root body.
-    std::fs::write(
-        shopping.join("cart.json"),
+    dir.write_str(
+        "schemas/shopping/cart.json",
         r##"{
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "$id": "https://ucp.dev/schemas/shopping/cart.json",
@@ -146,13 +144,12 @@ fn write_fixtures(dir: &Path) {
             }
           }
         }"##,
-    )
-    .unwrap();
+    );
 
     // Loyalty-style extension that does NOT mirror the container (direct allOf
     // onto the response shape instead of a nested $defs of operation keys).
-    std::fs::write(
-        shopping.join("loyalty.json"),
+    dir.write_str(
+        "schemas/shopping/loyalty.json",
         r##"{
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "$id": "https://ucp.dev/schemas/shopping/loyalty.json",
@@ -166,17 +163,9 @@ fn write_fixtures(dir: &Path) {
             }
           }
         }"##,
-    )
-    .unwrap();
-}
+    );
 
-fn config(dir: &Path) -> SchemaBaseConfig<'static> {
-    // Leak the base path so the borrow is 'static for test convenience.
-    let base: &'static Path = Box::leak(dir.join("schemas").into_boxed_path());
-    SchemaBaseConfig {
-        local_base: Some(base),
-        remote_base: Some("https://ucp.dev/schemas"),
-    }
+    dir
 }
 
 fn search_payload(products: Value) -> Value {
@@ -208,9 +197,8 @@ fn search_payload_with_fulfillment(products: Value) -> Value {
 
 #[test]
 fn base_container_bad_response_is_invalid() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     // Product missing required `title`: must be rejected by the search_response
     // body, not waved through against the body-less container root.
@@ -228,9 +216,8 @@ fn base_container_bad_response_is_invalid() {
 
 #[test]
 fn base_container_good_response_is_valid() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     let payload = search_payload(json!([{ "id": "p1", "title": "Widget" }]));
     let schema = compose_from_payload(&payload, &cfg).unwrap();
@@ -241,9 +228,8 @@ fn base_container_good_response_is_valid() {
 
 #[test]
 fn base_container_request_selects_request_shape() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     // A response-shaped payload validated as a REQUEST must fail: search_request
     // requires `query`, not `products`.
@@ -261,9 +247,8 @@ fn base_container_request_selects_request_shape() {
 
 #[test]
 fn missing_operation_shape_fails_loud() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     let payload = search_payload(json!([{ "id": "p1", "title": "Widget" }]));
     let schema = compose_from_payload(&payload, &cfg).unwrap();
@@ -287,9 +272,8 @@ fn missing_operation_shape_fails_loud() {
 
 #[test]
 fn extension_good_response_is_valid() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     let payload = search_payload_with_fulfillment(json!([{
         "id": "p1", "title": "Widget", "fulfillment_methods": ["shipping"]
@@ -305,9 +289,8 @@ fn extension_good_response_is_valid() {
 
 #[test]
 fn extension_base_constraint_still_applies() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     // Missing `title` (BASE constraint) even though fulfillment fields are fine.
     let payload = search_payload_with_fulfillment(json!([{
@@ -327,9 +310,8 @@ fn extension_base_constraint_still_applies() {
 
 #[test]
 fn extension_constraint_applies() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     // `fulfillment_methods` wrong type (EXTENSION constraint). Base fields valid.
     let payload = search_payload_with_fulfillment(json!([{
@@ -351,9 +333,8 @@ fn extension_constraint_applies() {
 
 #[test]
 fn single_object_capability_unchanged() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     let good = json!({
         "ucp": { "capabilities": { "dev.ucp.shopping.checkout": [
@@ -383,9 +364,8 @@ fn single_object_capability_unchanged() {
 
 #[test]
 fn non_mirroring_container_extension_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     let payload = json!({
         "ucp": { "capabilities": {
@@ -486,9 +466,8 @@ fn explicit_def_missing_is_loud() {
 
 #[test]
 fn explicit_def_validates_fragment_end_to_end() {
-    let dir = tempfile::tempdir().unwrap();
-    write_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
 
     let payload = json!({
         "ucp": { "capabilities": { "dev.ucp.shopping.cart": [
@@ -627,12 +606,11 @@ fn select_def_reserved_source_key_errors() {
 /// Write a container whose response body reaches a recursive schema in a
 /// sibling file. Bundling inlines that schema and keeps its `$id`, so its
 /// `$ref: "#"` recursion denotes the inlined schema, not the container.
-fn write_recursive_fixtures(dir: &Path) {
-    let shopping = dir.join("schemas/shopping");
-    std::fs::create_dir_all(&shopping).unwrap();
+fn write_recursive_fixtures() -> TempSchemaDir {
+    let dir = TempSchemaDir::new();
 
-    std::fs::write(
-        shopping.join("ask.json"),
+    dir.write_str(
+        "schemas/shopping/ask.json",
         r##"{
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "$id": "https://ucp.dev/schemas/shopping/ask.json",
@@ -648,11 +626,10 @@ fn write_recursive_fixtures(dir: &Path) {
             }
           }
         }"##,
-    )
-    .unwrap();
+    );
 
-    std::fs::write(
-        shopping.join("constraint_expression.json"),
+    dir.write_str(
+        "schemas/shopping/constraint_expression.json",
         r##"{
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "$id": "https://ucp.dev/schemas/shopping/constraint_expression.json",
@@ -663,8 +640,9 @@ fn write_recursive_fixtures(dir: &Path) {
           },
           "additionalProperties": false
         }"##,
-    )
-    .unwrap();
+    );
+
+    dir
 }
 
 fn ask_payload(constraints: Value) -> Value {
@@ -685,9 +663,8 @@ fn ask_payload(constraints: Value) -> Value {
 /// nested level accept anything and reject nothing.
 #[test]
 fn container_body_with_bundled_recursive_schema_validates_nested_levels() {
-    let dir = tempfile::tempdir().unwrap();
-    write_recursive_fixtures(dir.path());
-    let cfg = config(dir.path());
+    let dir = write_recursive_fixtures();
+    let cfg = dir.schema_base_config(REMOTE_BASE);
     let opts = ResolveOptions::new(Direction::Response, "ask");
 
     let valid = ask_payload(json!({

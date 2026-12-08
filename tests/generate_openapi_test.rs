@@ -1,42 +1,13 @@
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use common::{fixture_compose_dir, require_ucp_source_dir, visit_schema_objects, TempSchemaDir};
 use serde_json::{json, Value};
 use ucp_schema::{
     generate_openapi, generate_types, CodegenError, GenerateOpenApiOptions, GenerateTypesOptions,
 };
-
-fn fixture_compose_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compose")
-}
-
-fn ucp_source_dir() -> Option<PathBuf> {
-    let candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ucp/source");
-    candidate.exists().then_some(candidate)
-}
-
-fn require_ucp_source_dir(test_name: &str) -> Option<PathBuf> {
-    let dir = ucp_source_dir();
-    if dir.is_none() {
-        eprintln!("skipping {test_name}: sibling ../ucp/source checkout not found");
-    }
-    dir
-}
-
-fn visit_json_objects(val: &Value, f: &mut impl FnMut(&serde_json::Map<String, Value>)) {
-    match val {
-        Value::Object(obj) => {
-            f(obj);
-            for (k, v) in obj {
-                if !["const", "enum", "default", "examples"].contains(&k.as_str()) {
-                    visit_json_objects(v, f);
-                }
-            }
-        }
-        Value::Array(arr) => arr.iter().for_each(|v| visit_json_objects(v, f)),
-        _ => {}
-    }
-}
 
 fn validate_parameter_invariants(param: &Value) {
     let Some(param_obj) = param.as_object() else {
@@ -306,7 +277,7 @@ fn assert_openapi_invariants(spec: &Value) {
         );
     }
 
-    visit_json_objects(spec, &mut |obj| {
+    visit_schema_objects(spec, &mut |obj| {
         assert!(
             !obj.contains_key("discriminator"),
             "OpenAPI spec must not contain 'discriminator' keyword: {obj:?}"
@@ -364,33 +335,34 @@ fn generate_openapi_fixture_closure_and_template_merge() {
     let template_path = compose_dir.join("services/shopping/rest.openapi.json");
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let profile_path = tmp.path().join("profile.json");
-    let profile = json!({
-        "ucp": {
-            "version": "2026-01-11",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-01-11",
-                    "transport": "rest",
-                    "endpoint": "https://merchant.example.com/ucp",
-                    "schema": template_path.to_str().unwrap()
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [{
-                    "version": "2026-01-11",
-                    "schema": s("shopping/checkout.json")
-                }],
-                "dev.ucp.shopping.discount": [{
-                    "version": "2026-01-11",
-                    "schema": s("shopping/discount.json"),
-                    "extends": "dev.ucp.shopping.checkout"
-                }]
+    let tmp = TempSchemaDir::new();
+    let profile_path = tmp.write_json(
+        "profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-01-11",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-01-11",
+                        "transport": "rest",
+                        "endpoint": "https://merchant.example.com/ucp",
+                        "schema": template_path.to_str().unwrap()
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [{
+                        "version": "2026-01-11",
+                        "schema": s("shopping/checkout.json")
+                    }],
+                    "dev.ucp.shopping.discount": [{
+                        "version": "2026-01-11",
+                        "schema": s("shopping/discount.json"),
+                        "extends": "dev.ucp.shopping.checkout"
+                    }]
+                }
             }
-        }
-    });
-    std::fs::write(&profile_path, profile.to_string()).unwrap();
+        }),
+    );
 
     let opts = GenerateOpenApiOptions::new(profile_path.to_str().unwrap());
     let spec = generate_openapi(&opts).unwrap();
@@ -439,43 +411,44 @@ fn shopping_checkout_discount_fulfillment_prunes_routes_and_binds_directional_sc
     let schema_dir = source_dir.join("schemas");
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let profile_path = tmp.path().join("shopping_checkout_profile.json");
-    let profile = json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [
-                    {
-                        "version": "2026-08-25",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                    }
-                ]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [
-                    { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                ],
-                "dev.ucp.shopping.discount": [
-                    {
-                        "version": "2026-08-25",
-                        "schema": s("shopping/discount.json"),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }
-                ],
-                "dev.ucp.shopping.fulfillment": [
-                    {
-                        "version": "2026-08-25",
-                        "schema": s("shopping/fulfillment.json"),
-                        "extends": "dev.ucp.shopping.checkout"
-                    }
-                ]
+    let tmp = TempSchemaDir::new();
+    let profile_path = tmp.write_json(
+        "shopping_checkout_profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [
+                        {
+                            "version": "2026-08-25",
+                            "transport": "rest",
+                            "endpoint": "https://merchant.example.com/ucp",
+                            "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
+                        }
+                    ]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [
+                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
+                    ],
+                    "dev.ucp.shopping.discount": [
+                        {
+                            "version": "2026-08-25",
+                            "schema": s("shopping/discount.json"),
+                            "extends": "dev.ucp.shopping.checkout"
+                        }
+                    ],
+                    "dev.ucp.shopping.fulfillment": [
+                        {
+                            "version": "2026-08-25",
+                            "schema": s("shopping/fulfillment.json"),
+                            "extends": "dev.ucp.shopping.checkout"
+                        }
+                    ]
+                }
             }
-        }
-    });
-    std::fs::write(&profile_path, profile.to_string()).unwrap();
+        }),
+    );
 
     let opts = GenerateOpenApiOptions::new(profile_path.to_str().unwrap());
     let spec = generate_openapi(&opts).unwrap();
@@ -621,27 +594,28 @@ fn shopping_order_retains_orders_route_and_order_event_webhook() {
     let schema_dir = source_dir.join("schemas");
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let profile_path = tmp.path().join("shopping_order_profile.json");
-    let profile = json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://orders.example.com/ucp",
-                    "schema": source_dir.join("services/shopping/rest.openapi.json").to_str().unwrap()
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.order": [
-                    { "version": "2026-08-25", "schema": s("shopping/order.json") }
-                ]
+    let tmp = TempSchemaDir::new();
+    let profile_path = tmp.write_json(
+        "shopping_order_profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://orders.example.com/ucp",
+                        "schema": source_dir.join("services/shopping/rest.openapi.json").to_str().unwrap()
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.order": [
+                        { "version": "2026-08-25", "schema": s("shopping/order.json") }
+                    ]
+                }
             }
-        }
-    });
-    std::fs::write(&profile_path, profile.to_string()).unwrap();
+        }),
+    );
 
     let spec =
         generate_openapi(&GenerateOpenApiOptions::new(profile_path.to_str().unwrap())).unwrap();
@@ -700,54 +674,55 @@ fn container_capabilities_and_lodging_booking_bind_canonical_schemas() {
     let schema_dir = source_dir.join("schemas");
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let profile_path = tmp.path().join("containers_and_lodging_profile.json");
-    let profile = json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://commerce.example.com/shopping",
-                    "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                }],
-                "dev.ucp.common": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://commerce.example.com/common",
-                    "schema": "https://ucp.dev/2026-08-25/services/common/rest.openapi.json"
-                }],
-                "dev.ucp.lodging": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://commerce.example.com/lodging",
-                    "schema": "https://ucp.dev/2026-08-25/services/lodging/rest.openapi.json"
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.catalog.search": [
-                    { "version": "2026-08-25", "schema": s("shopping/catalog_search.json") }
-                ],
-                "dev.ucp.shopping.catalog.lookup": [
-                    { "version": "2026-08-25", "schema": s("shopping/catalog_lookup.json") }
-                ],
-                "dev.ucp.common.location.search": [
-                    { "version": "2026-08-25", "schema": s("common/location_search.json") }
-                ],
-                "dev.ucp.common.location.lookup": [
-                    { "version": "2026-08-25", "schema": s("common/location_lookup.json") }
-                ],
-                "dev.ucp.common.ask": [
-                    { "version": "2026-08-25", "schema": s("common/ask.json") }
-                ],
-                "dev.ucp.lodging.booking": [
-                    { "version": "2026-08-25", "schema": s("lodging/booking.json") }
-                ]
+    let tmp = TempSchemaDir::new();
+    let profile_path = tmp.write_json(
+        "containers_and_lodging_profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://commerce.example.com/shopping",
+                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
+                    }],
+                    "dev.ucp.common": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://commerce.example.com/common",
+                        "schema": "https://ucp.dev/2026-08-25/services/common/rest.openapi.json"
+                    }],
+                    "dev.ucp.lodging": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://commerce.example.com/lodging",
+                        "schema": "https://ucp.dev/2026-08-25/services/lodging/rest.openapi.json"
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.catalog.search": [
+                        { "version": "2026-08-25", "schema": s("shopping/catalog_search.json") }
+                    ],
+                    "dev.ucp.shopping.catalog.lookup": [
+                        { "version": "2026-08-25", "schema": s("shopping/catalog_lookup.json") }
+                    ],
+                    "dev.ucp.common.location.search": [
+                        { "version": "2026-08-25", "schema": s("common/location_search.json") }
+                    ],
+                    "dev.ucp.common.location.lookup": [
+                        { "version": "2026-08-25", "schema": s("common/location_lookup.json") }
+                    ],
+                    "dev.ucp.common.ask": [
+                        { "version": "2026-08-25", "schema": s("common/ask.json") }
+                    ],
+                    "dev.ucp.lodging.booking": [
+                        { "version": "2026-08-25", "schema": s("lodging/booking.json") }
+                    ]
+                }
             }
-        }
-    });
-    std::fs::write(&profile_path, profile.to_string()).unwrap();
+        }),
+    );
 
     // 1. Default multi-service merge includes shopping catalog, common location/ask, and lodging booking
     let merged_spec =
@@ -914,29 +889,30 @@ fn error_handling_and_cli_exit_codes_for_missing_rest_binding_and_schema() {
     let schema_dir = source_dir.join("schemas");
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = TempSchemaDir::new();
 
     // 1. MCP-only profile (like Allbirds) -> NoRestServiceBinding (exit code 2)
-    let mcp_profile_path = tmp.path().join("mcp_only_profile.json");
-    let mcp_profile = json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "mcp",
-                    "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
-                    "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [
-                    { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                ]
+    let mcp_profile_path = tmp.write_json(
+        "mcp_only_profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "mcp",
+                        "endpoint": "https://weareallbirds.myshopify.com/api/ucp/mcp",
+                        "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [
+                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
+                    ]
+                }
             }
-        }
-    });
-    std::fs::write(&mcp_profile_path, mcp_profile.to_string()).unwrap();
+        }),
+    );
 
     let err = generate_openapi(&GenerateOpenApiOptions::new(
         mcp_profile_path.to_str().unwrap(),
@@ -946,25 +922,26 @@ fn error_handling_and_cli_exit_codes_for_missing_rest_binding_and_schema() {
     assert_eq!(err.exit_code(), 2);
 
     // 2. REST binding missing "schema" URL -> MissingServiceSchema (exit code 2)
-    let missing_schema_path = tmp.path().join("missing_service_schema_profile.json");
-    let missing_schema_profile = json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://merchant.example.com/ucp"
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [
-                    { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                ]
+    let missing_schema_path = tmp.write_json(
+        "missing_service_schema_profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://merchant.example.com/ucp"
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [
+                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
+                    ]
+                }
             }
-        }
-    });
-    std::fs::write(&missing_schema_path, missing_schema_profile.to_string()).unwrap();
+        }),
+    );
 
     let err = generate_openapi(&GenerateOpenApiOptions::new(
         missing_schema_path.to_str().unwrap(),
@@ -974,26 +951,27 @@ fn error_handling_and_cli_exit_codes_for_missing_rest_binding_and_schema() {
     assert_eq!(err.exit_code(), 2);
 
     // 3. --service filter matching no REST service -> NoRestServiceBinding
-    let valid_profile_path = tmp.path().join("valid_rest_profile.json");
-    let valid_profile = json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://merchant.example.com/ucp",
-                    "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.checkout": [
-                    { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
-                ]
+    let valid_profile_path = tmp.write_json(
+        "valid_rest_profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://merchant.example.com/ucp",
+                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.checkout": [
+                        { "version": "2026-08-25", "schema": s("shopping/checkout.json") }
+                    ]
+                }
             }
-        }
-    });
-    std::fs::write(&valid_profile_path, valid_profile.to_string()).unwrap();
+        }),
+    );
 
     let err = generate_openapi(
         &GenerateOpenApiOptions::new(valid_profile_path.to_str().unwrap())
@@ -1068,27 +1046,28 @@ fn shopping_cart_retains_cart_routes_and_binds_directional_cart_schemas() {
     let schema_dir = source_dir.join("schemas");
     let s = |rel: &str| schema_dir.join(rel).to_string_lossy().into_owned();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let profile_path = tmp.path().join("shopping_cart_profile.json");
-    let profile = json!({
-        "ucp": {
-            "version": "2026-08-25",
-            "services": {
-                "dev.ucp.shopping": [{
-                    "version": "2026-08-25",
-                    "transport": "rest",
-                    "endpoint": "https://carts.example.com/ucp",
-                    "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-                }]
-            },
-            "capabilities": {
-                "dev.ucp.shopping.cart": [
-                    { "version": "2026-08-25", "schema": s("shopping/cart.json") }
-                ]
+    let tmp = TempSchemaDir::new();
+    let profile_path = tmp.write_json(
+        "shopping_cart_profile.json",
+        &json!({
+            "ucp": {
+                "version": "2026-08-25",
+                "services": {
+                    "dev.ucp.shopping": [{
+                        "version": "2026-08-25",
+                        "transport": "rest",
+                        "endpoint": "https://carts.example.com/ucp",
+                        "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
+                    }]
+                },
+                "capabilities": {
+                    "dev.ucp.shopping.cart": [
+                        { "version": "2026-08-25", "schema": s("shopping/cart.json") }
+                    ]
+                }
             }
-        }
-    });
-    std::fs::write(&profile_path, profile.to_string()).unwrap();
+        }),
+    );
 
     let spec = generate_openapi(&GenerateOpenApiOptions::from_profile(
         profile_path.to_str().unwrap(),
@@ -1151,13 +1130,10 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
         .to_string_lossy()
         .into_owned();
 
-    let tmp = tempfile::tempdir().unwrap();
-    let checkout_tpl_path = tmp.path().join("checkout_service.openapi.json");
-    let cart_tpl_path = tmp.path().join("cart_service.openapi.json");
-
-    std::fs::write(
-        &checkout_tpl_path,
-        json!({
+    let tmp = TempSchemaDir::new();
+    let checkout_tpl_path = tmp.write_json(
+        "checkout_service.openapi.json",
+        &json!({
             "openapi": "3.1.0",
             "info": { "title": "UCP Shopping Service" },
             "paths": {
@@ -1182,14 +1158,12 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
                     "checkout": { "$ref": checkout_schema }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    std::fs::write(
-        &cart_tpl_path,
-        json!({
+    let cart_tpl_path = tmp.write_json(
+        "cart_service.openapi.json",
+        &json!({
             "openapi": "3.1.0",
             "info": { "title": "UCP Cart Service" },
             "paths": {
@@ -1218,16 +1192,13 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
                     "cart": { "$ref": cart_schema }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     // 1. Heterogeneous endpoints -> per-path servers + omitted root servers
-    let hetero_profile_path = tmp.path().join("hetero_profile.json");
-    std::fs::write(
-        &hetero_profile_path,
-        json!({
+    let hetero_profile_path = tmp.write_json(
+        "hetero_profile.json",
+        &json!({
             "ucp": {
                 "version": "2026-08-25",
                 "services": {
@@ -1249,10 +1220,8 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
                     "dev.ucp.shopping.cart": [{ "version": "2026-08-25", "schema": cart_schema }]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let hetero_spec = generate_openapi(&GenerateOpenApiOptions::new(
         hetero_profile_path.to_str().unwrap(),
@@ -1270,10 +1239,9 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
     );
 
     // 2. Shared gateway endpoint across services -> single root servers, no per-path servers
-    let shared_profile_path = tmp.path().join("shared_gateway_profile.json");
-    std::fs::write(
-        &shared_profile_path,
-        json!({
+    let shared_profile_path = tmp.write_json(
+        "shared_gateway_profile.json",
+        &json!({
             "ucp": {
                 "version": "2026-08-25",
                 "services": {
@@ -1295,10 +1263,8 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
                     "dev.ucp.shopping.cart": [{ "version": "2026-08-25", "schema": cart_schema }]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let shared_spec = generate_openapi(&GenerateOpenApiOptions::new(
         shared_profile_path.to_str().unwrap(),
@@ -1315,10 +1281,9 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
     assert!(shared_spec["paths"]["/carts"].get("servers").is_none());
 
     // 3. Inactive leading service does not leak its endpoint, info, or parameters
-    let inactive_first_path = tmp.path().join("inactive_first_profile.json");
-    std::fs::write(
-        &inactive_first_path,
-        json!({
+    let inactive_first_path = tmp.write_json(
+        "inactive_first_profile.json",
+        &json!({
             "ucp": {
                 "version": "2026-08-25",
                 "services": {
@@ -1339,10 +1304,8 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
                     "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": checkout_schema }]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let pruned_spec = generate_openapi(&GenerateOpenApiOptions::new(
         inactive_first_path.to_str().unwrap(),
@@ -1357,10 +1320,9 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
     assert!(pruned_spec["paths"].get("/carts").is_none());
 
     // 4. Conflicting active path across distinct services -> ConflictingServicePath (exit code 2)
-    let collision_profile_path = tmp.path().join("collision_profile.json");
-    std::fs::write(
-        &collision_profile_path,
-        json!({
+    let collision_profile_path = tmp.write_json(
+        "collision_profile.json",
+        &json!({
             "ucp": {
                 "version": "2026-08-25",
                 "services": {
@@ -1381,10 +1343,8 @@ fn multi_service_fixture_per_path_servers_shared_gateway_inactive_pruning_and_co
                     "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": checkout_schema }]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let err = generate_openapi(&GenerateOpenApiOptions::new(
         collision_profile_path.to_str().unwrap(),
@@ -1402,7 +1362,7 @@ fn generate_openapi_template_info_with_non_string_title_or_version_falls_back() 
         &std::fs::read_to_string(compose_dir.join("services/shopping/rest.openapi.json")).unwrap(),
     )
     .unwrap();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = TempSchemaDir::new();
 
     for (i, (title, version)) in [
         (json!(null), json!(null)),
@@ -1415,30 +1375,30 @@ fn generate_openapi_template_info_with_non_string_title_or_version_falls_back() 
         let mut template = base.clone();
         template["info"]["title"] = title;
         template["info"]["version"] = version;
-        let template_path = tmp.path().join(format!("template_{i}.openapi.json"));
-        std::fs::write(&template_path, template.to_string()).unwrap();
+        let template_path = tmp.write_json(format!("template_{i}.openapi.json"), &template);
 
-        let profile_path = tmp.path().join(format!("profile_{i}.json"));
-        let profile = json!({
-            "ucp": {
-                "version": "2026-01-11",
-                "services": {
-                    "dev.ucp.shopping": [{
-                        "version": "2026-01-11",
-                        "transport": "rest",
-                        "endpoint": "https://merchant.example.com/ucp",
-                        "schema": template_path.to_str().unwrap()
-                    }]
-                },
-                "capabilities": {
-                    "dev.ucp.shopping.checkout": [{
-                        "version": "2026-01-11",
-                        "schema": checkout_schema.to_str().unwrap()
-                    }]
+        let profile_path = tmp.write_json(
+            format!("profile_{i}.json"),
+            &json!({
+                "ucp": {
+                    "version": "2026-01-11",
+                    "services": {
+                        "dev.ucp.shopping": [{
+                            "version": "2026-01-11",
+                            "transport": "rest",
+                            "endpoint": "https://merchant.example.com/ucp",
+                            "schema": template_path.to_str().unwrap()
+                        }]
+                    },
+                    "capabilities": {
+                        "dev.ucp.shopping.checkout": [{
+                            "version": "2026-01-11",
+                            "schema": checkout_schema.to_str().unwrap()
+                        }]
+                    }
                 }
-            }
-        });
-        std::fs::write(&profile_path, profile.to_string()).unwrap();
+            }),
+        );
 
         let spec =
             generate_openapi(&GenerateOpenApiOptions::new(profile_path.to_str().unwrap())).unwrap();
@@ -1473,35 +1433,31 @@ fn schema_dir_fixture_retains_full_catalog_and_validates_errors() {
     assert_types_bundle_parity(&fixture_schemas, "shopping", &auto_spec);
     assert!(auto_spec["components"]["parameters"]["unused_query"].is_null());
 
-    let tmp = tempfile::tempdir().unwrap();
-    let schemas = tmp.path().join("schemas");
-    let write = |rel: &str, v: Value| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, v.to_string()).unwrap();
-    };
-    let cp = |rel: &str| {
-        let dst = tmp.path().join(rel);
-        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-        std::fs::copy(compose_dir.join(rel), dst).unwrap();
-    };
-    cp("schemas/shopping/checkout.json");
-    cp("services/shopping/rest.openapi.json");
+    let tmp = TempSchemaDir::new();
+    let schemas = tmp.schemas_dir().to_path_buf();
+    tmp.copy_from(
+        compose_dir.join("schemas/shopping/checkout.json"),
+        "schemas/shopping/checkout.json",
+    );
+    tmp.copy_from(
+        compose_dir.join("services/shopping/rest.openapi.json"),
+        "services/shopping/rest.openapi.json",
+    );
     let prop = |k: &str| json!({ "type": "object", "properties": { k: { "type": "string" } } });
     let add_svc = |sub: &str, route: &str, k: &str, target: &str| {
         let r = json!({ "description": "OK", "content": { "application/json": { "schema": { "$ref": format!("#/components/schemas/{k}") } } } });
         let tpl = json!({ "openapi": "3.1.0", "info": { "title": sub }, "paths": { route: { "post": { "operationId": k, "responses": { "200": r } } } }, "components": { "schemas": { k: { "$ref": target } } } });
-        write(&format!("services/{sub}/rest.openapi.json"), tpl);
+        tmp.write_json(format!("services/{sub}/rest.openapi.json"), &tpl);
     };
     let ask_doc =
         json!({ "name": "dev.ucp.common.ask", "type": "object", "$defs": { "ask": prop("a") } });
-    write("schemas/common/ask.json", ask_doc);
-    write("schemas/transports/jsonrpc.json", prop("id"));
+    tmp.write_json("schemas/common/ask.json", &ask_doc);
+    tmp.write_json("schemas/transports/jsonrpc.json", &prop("id"));
     let b_doc = json!({ "name": "dev.ucp.lodging.booking", "type": "object" });
-    write("schemas/lodging/booking.json", b_doc);
+    tmp.write_json("schemas/lodging/booking.json", &b_doc);
     let m_doc = json!({ "name": "dev.ucp.food.menu", "type": "object" });
-    write("schemas/food/menu.json", m_doc);
-    write("isolated/schemas/shopping/checkout.json", prop("id"));
+    tmp.write_json("schemas/food/menu.json", &m_doc);
+    tmp.write_json("isolated/schemas/shopping/checkout.json", &prop("id"));
     let ask_ref = "../../schemas/common/ask.json#/$defs/ask";
     add_svc("common", "/ask", "ask", ask_ref);
     let b_ref = "../../schemas/lodging/booking.json";
@@ -1542,8 +1498,7 @@ fn schema_dir_fixture_retains_full_catalog_and_validates_errors() {
     assert!(svc_err.exit_code() == 2 && svc_err.to_string().contains("dev.ucp.shopping"));
 
     let mcp_doc = json!({ "ucp": { "version": "2026-08-25", "services": { "dev.ucp.shopping": [{ "version": "2026-08-25", "transport": "mcp", "endpoint": url, "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json" }] }, "capabilities": { "dev.ucp.shopping.checkout": [{ "version": "2026-08-25", "schema": "/nonexistent/shopping/checkout.json" }] } }});
-    write("mcp.json", mcp_doc);
-    let mcp_p = tmp.path().join("mcp.json");
+    let mcp_p = tmp.write_json("mcp.json", &mcp_doc);
     let mcp_opts = GenerateOpenApiOptions::new(mcp_p.to_str().unwrap());
     let mcp_err = generate_openapi(&mcp_opts).unwrap_err();
     assert!(matches!(mcp_err, CodegenError::NoRestServiceBinding { .. }));
@@ -1562,7 +1517,7 @@ fn schema_dir_fixture_retains_full_catalog_and_validates_errors() {
     }
 
     let leak = json!({ "name": "dev.ucp.shopping.leak", "type": "object", "properties": { "b": { "$ref": "../lodging/booking.json" } } });
-    write("schemas/shopping/leak.json", leak);
+    tmp.write_json("schemas/shopping/leak.json", &leak);
     let mut t_shop = GenerateTypesOptions::new().schema_dir(&schemas);
     t_shop = t_shop.vertical("shopping");
     assert_eq!(generate_types(&t_shop).unwrap_err().exit_code(), 2);
@@ -1663,13 +1618,8 @@ fn single_svc_profile(tpl: &str, cap_name: &str, cap_schema: &str) -> Value {
 
 #[test]
 fn profile_mode_merges_and_prunes_security_schemes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let write = |rel: &str, v: Value| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, v.to_string()).unwrap();
-        p.to_string_lossy().into_owned()
-    };
+    let tmp = TempSchemaDir::new();
+    let write = |rel: &str, v: Value| tmp.write_json(rel, &v).to_string_lossy().into_owned();
     let cap = |rel: &str, name: &str| {
         write(
             rel,
@@ -1815,13 +1765,8 @@ fn profile_mode_merges_and_prunes_security_schemes() {
 
 #[test]
 fn profile_mode_drops_uninherited_root_security_and_preserves_explicit_empty_root() {
-    let tmp = tempfile::tempdir().unwrap();
-    let write = |rel: &str, v: Value| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, v.to_string()).unwrap();
-        p.to_string_lossy().into_owned()
-    };
+    let tmp = TempSchemaDir::new();
+    let write = |rel: &str, v: Value| tmp.write_json(rel, &v).to_string_lossy().into_owned();
     let item_schema = write(
         "schemas/alpha/item.json",
         json!({ "name": "dev.example.alpha.item", "type": "object", "properties": { "id": { "type": "string" } } }),
@@ -1913,30 +1858,25 @@ fn profile_mode_drops_uninherited_root_security_and_preserves_explicit_empty_roo
 
 #[test]
 fn schema_dir_vertical_mode_preserves_precedence_and_prunes_unreachable_security_schemes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let schemas = tmp.path().join("schemas");
-    let write = |rel: &str, v: Value| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, v.to_string()).unwrap();
-    };
+    let tmp = TempSchemaDir::new();
+    let schemas = tmp.schemas_dir();
 
-    write(
+    tmp.write_json(
         "schemas/alpha/item.json",
-        json!({ "name": "dev.example.alpha.item", "type": "object", "properties": { "id": { "type": "string" } } }),
+        &json!({ "name": "dev.example.alpha.item", "type": "object", "properties": { "id": { "type": "string" } } }),
     );
-    write(
+    tmp.write_json(
         "schemas/common/ping.json",
-        json!({ "name": "dev.example.common.ping", "type": "object", "$defs": { "ping": { "type": "object", "properties": { "ok": { "type": "boolean" } } } } }),
+        &json!({ "name": "dev.example.common.ping", "type": "object", "$defs": { "ping": { "type": "object", "properties": { "ok": { "type": "boolean" } } } } }),
     );
-    write(
+    tmp.write_json(
         "schemas/transports/envelope.json",
-        json!({ "type": "object", "properties": { "request_id": { "type": "string" } } }),
+        &json!({ "type": "object", "properties": { "request_id": { "type": "string" } } }),
     );
 
-    write(
+    tmp.write_json(
         "services/alpha/rest.openapi.json",
-        json!({
+        &json!({
             "openapi": "3.1.0",
             "info": { "title": "Alpha Catalog Service" },
             "security": [{}, { "bearer_token": [] }],
@@ -1957,9 +1897,9 @@ fn schema_dir_vertical_mode_preserves_precedence_and_prunes_unreachable_security
         }),
     );
 
-    write(
+    tmp.write_json(
         "services/common/rest.openapi.json",
-        json!({
+        &json!({
             "openapi": "3.1.0",
             "info": { "title": "Common Catalog Service" },
             "security": [{}, { "bearer_token": [] }, { "client_cert": [] }],
@@ -1975,10 +1915,10 @@ fn schema_dir_vertical_mode_preserves_precedence_and_prunes_unreachable_security
         }),
     );
 
-    let opts = GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("alpha");
+    let opts = GenerateOpenApiOptions::from_schema_dir(schemas).vertical("alpha");
     let spec = generate_openapi(&opts).unwrap();
     assert_openapi_invariants(&spec);
-    assert_types_bundle_parity(&schemas, "alpha", &spec);
+    assert_types_bundle_parity(schemas, "alpha", &spec);
     assert!(spec["components"]["schemas"].get("Envelope").is_some());
 
     assert_eq!(spec["security"], json!([{}, { "bearer_token": [] }]));
@@ -2000,13 +1940,8 @@ fn schema_dir_vertical_mode_preserves_precedence_and_prunes_unreachable_security
 
 #[test]
 fn multi_template_root_security_isolates_defaults_across_paths_and_webhooks() {
-    let tmp = tempfile::tempdir().unwrap();
-    let write = |rel: &str, v: Value| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, v.to_string()).unwrap();
-        p.to_string_lossy().into_owned()
-    };
+    let tmp = TempSchemaDir::new();
+    let write = |rel: &str, v: Value| tmp.write_json(rel, &v).to_string_lossy().into_owned();
 
     let alpha_schema = write(
         "schemas/alpha/item.json",
@@ -2190,13 +2125,8 @@ fn multi_template_root_security_isolates_defaults_across_paths_and_webhooks() {
 
 #[test]
 fn callback_operations_retain_schemes_preserve_inherited_root_and_pin_template_defaults() {
-    let tmp = tempfile::tempdir().unwrap();
-    let write = |rel: &str, v: Value| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, v.to_string()).unwrap();
-        p.to_string_lossy().into_owned()
-    };
+    let tmp = TempSchemaDir::new();
+    let write = |rel: &str, v: Value| tmp.write_json(rel, &v).to_string_lossy().into_owned();
 
     let item_schema = write(
         "schemas/alpha/item.json",
@@ -2364,20 +2294,10 @@ fn callback_operations_retain_schemes_preserve_inherited_root_and_pin_template_d
 
 #[test]
 fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let schemas = tmp.path().join("schemas");
-    let common_types = schemas.join("common/types");
-    let shopping = schemas.join("shopping");
-    let services_shopping = tmp.path().join("services/shopping");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping).unwrap();
-    std::fs::create_dir_all(&services_shopping).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let tmp = TempSchemaDir::new();
 
-    write_json(
-        &schemas.join("ucp.json"),
+    tmp.write_json(
+        "schemas/ucp.json",
         &json!({
             "$defs": {
                 "base": { "type": "object", "properties": { "version": { "type": "string" } } },
@@ -2385,16 +2305,16 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
             }
         }),
     );
-    write_json(
-        &common_types.join("error_response.json"),
+    tmp.write_json(
+        "schemas/common/types/error_response.json",
         &json!({
             "title": "Error Response",
             "type": "object",
             "properties": { "message": { "type": "string" } }
         }),
     );
-    write_json(
-        &common_types.join("payment_credential.json"),
+    tmp.write_json(
+        "schemas/common/types/payment_credential.json",
         &json!({
             "title": "Payment Credential",
             "type": "object",
@@ -2402,8 +2322,8 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
             "properties": { "type": { "type": "string" } }
         }),
     );
-    write_json(
-        &common_types.join("payment_instrument.json"),
+    tmp.write_json(
+        "schemas/common/types/payment_instrument.json",
         &json!({
             "title": "Payment Instrument",
             "type": "object",
@@ -2431,8 +2351,8 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
             }
         }),
     );
-    write_json(
-        &common_types.join("payment.json"),
+    tmp.write_json(
+        "schemas/common/types/payment.json",
         &json!({
             "title": "Payment",
             "type": "object",
@@ -2444,8 +2364,8 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
             }
         }),
     );
-    write_json(
-        &shopping.join("checkout.json"),
+    let checkout_path = tmp.write_json(
+        "schemas/shopping/checkout.json",
         &json!({
             "name": "dev.ucp.shopping.checkout",
             "title": "Checkout",
@@ -2465,9 +2385,8 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
         }),
     );
 
-    let tpl_path = services_shopping.join("rest.openapi.json");
-    write_json(
-        &tpl_path,
+    let tpl_path = tmp.write_json(
+        "services/shopping/rest.openapi.json",
         &json!({
             "openapi": "3.1.0",
             "info": { "title": "UCP Shopping Service", "version": "2026-08-25" },
@@ -2542,9 +2461,8 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
         }),
     );
 
-    let profile_path = tmp.path().join("profile.json");
-    write_json(
-        &profile_path,
+    let profile_path = tmp.write_json(
+        "profile.json",
         &json!({
             "ucp": {
                 "version": "2026-08-25",
@@ -2559,7 +2477,7 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
                 "capabilities": {
                     "dev.ucp.shopping.checkout": [{
                         "version": "2026-08-25",
-                        "schema": shopping.join("checkout.json").to_str().unwrap()
+                        "schema": checkout_path.to_str().unwrap()
                     }]
                 }
             }
@@ -2568,8 +2486,10 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
 
     for spec in [
         generate_openapi(&GenerateOpenApiOptions::new(profile_path.to_str().unwrap())).unwrap(),
-        generate_openapi(&GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("shopping"))
-            .unwrap(),
+        generate_openapi(
+            &GenerateOpenApiOptions::from_schema_dir(tmp.schemas_dir()).vertical("shopping"),
+        )
+        .unwrap(),
     ] {
         assert_openapi_invariants(&spec);
         let comp = &spec["components"]["schemas"];
@@ -2614,20 +2534,10 @@ fn generate_openapi_preserves_request_only_fields_across_transitive_refs() {
 
 #[test]
 fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_unions() {
-    let tmp = tempfile::tempdir().unwrap();
-    let schemas = tmp.path().join("schemas");
-    let common_types = schemas.join("common/types");
-    let shopping = schemas.join("shopping");
-    let services_shopping = tmp.path().join("services/shopping");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping).unwrap();
-    std::fs::create_dir_all(&services_shopping).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let tmp = TempSchemaDir::new();
 
-    write_json(
-        &schemas.join("ucp.json"),
+    tmp.write_json(
+        "schemas/ucp.json",
         &json!({
             "$defs": {
                 "base": { "type": "object", "properties": { "version": { "type": "string" } } },
@@ -2635,16 +2545,16 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
             }
         }),
     );
-    write_json(
-        &common_types.join("error_response.json"),
+    tmp.write_json(
+        "schemas/common/types/error_response.json",
         &json!({
             "title": "Error Response",
             "type": "object",
             "properties": { "message": { "type": "string" } }
         }),
     );
-    write_json(
-        &common_types.join("card_instrument.json"),
+    tmp.write_json(
+        "schemas/common/types/card_instrument.json",
         &json!({
             "title": "Card Instrument",
             "type": "object",
@@ -2655,8 +2565,8 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
             }
         }),
     );
-    write_json(
-        &common_types.join("payment_instrument.json"),
+    tmp.write_json(
+        "schemas/common/types/payment_instrument.json",
         &json!({
             "title": "Payment Instrument",
             "type": "object",
@@ -2674,8 +2584,8 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
             ]
         }),
     );
-    write_json(
-        &common_types.join("token_credential.json"),
+    tmp.write_json(
+        "schemas/common/types/token_credential.json",
         &json!({
             "title": "Token Credential",
             "type": "object",
@@ -2686,8 +2596,8 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
             }
         }),
     );
-    write_json(
-        &common_types.join("token_instrument.json"),
+    tmp.write_json(
+        "schemas/common/types/token_instrument.json",
         &json!({
             "title": "Token Instrument",
             "allOf": [
@@ -2703,8 +2613,8 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
             ]
         }),
     );
-    write_json(
-        &common_types.join("payment.json"),
+    tmp.write_json(
+        "schemas/common/types/payment.json",
         &json!({
             "title": "Payment",
             "type": "object",
@@ -2716,8 +2626,8 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
             }
         }),
     );
-    write_json(
-        &shopping.join("checkout.json"),
+    let checkout_path = tmp.write_json(
+        "schemas/shopping/checkout.json",
         &json!({
             "name": "dev.ucp.shopping.checkout",
             "title": "Checkout",
@@ -2739,9 +2649,8 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
         }),
     );
 
-    let tpl_path = services_shopping.join("rest.openapi.json");
-    write_json(
-        &tpl_path,
+    let tpl_path = tmp.write_json(
+        "services/shopping/rest.openapi.json",
         &json!({
             "openapi": "3.1.0",
             "info": { "title": "UCP Shopping Service", "version": "2026-08-25" },
@@ -2792,9 +2701,8 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
         }),
     );
 
-    let profile_path = tmp.path().join("profile.json");
-    write_json(
-        &profile_path,
+    let profile_path = tmp.write_json(
+        "profile.json",
         &json!({
             "ucp": {
                 "version": "2026-08-25",
@@ -2809,7 +2717,7 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
                 "capabilities": {
                     "dev.ucp.shopping.checkout": [{
                         "version": "2026-08-25",
-                        "schema": shopping.join("checkout.json").to_str().unwrap()
+                        "schema": checkout_path.to_str().unwrap()
                     }]
                 }
             }
@@ -2818,8 +2726,10 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
 
     for spec in [
         generate_openapi(&GenerateOpenApiOptions::new(profile_path.to_str().unwrap())).unwrap(),
-        generate_openapi(&GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("shopping"))
-            .unwrap(),
+        generate_openapi(
+            &GenerateOpenApiOptions::from_schema_dir(tmp.schemas_dir()).vertical("shopping"),
+        )
+        .unwrap(),
     ] {
         assert_openapi_invariants(&spec);
         let comp = &spec["components"]["schemas"];
@@ -2855,21 +2765,11 @@ fn generate_openapi_propagates_directional_slicing_across_conditional_and_open_u
 
 #[test]
 fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
-    let tmp = tempfile::tempdir().unwrap();
-    let schemas = tmp.path().join("schemas");
-    let common_types = schemas.join("common/types");
-    let shopping = schemas.join("shopping");
-    let shopping_types = shopping.join("types");
-    let services_shopping = tmp.path().join("services/shopping");
-    std::fs::create_dir_all(&common_types).unwrap();
-    std::fs::create_dir_all(&shopping_types).unwrap();
-    std::fs::create_dir_all(&services_shopping).unwrap();
-    let write_json = |path: &Path, val: &Value| {
-        std::fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
-    };
+    let tmp = TempSchemaDir::new();
+    let shopping = tmp.schemas_dir().join("shopping");
 
-    write_json(
-        &schemas.join("ucp.json"),
+    tmp.write_json(
+        "schemas/ucp.json",
         &json!({
             "$defs": {
                 "base": { "type": "object", "properties": { "version": { "type": "string" } } },
@@ -2878,16 +2778,16 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             }
         }),
     );
-    write_json(
-        &common_types.join("error_response.json"),
+    tmp.write_json(
+        "schemas/common/types/error_response.json",
         &json!({
             "title": "Error Response",
             "type": "object",
             "properties": { "message": { "type": "string" } }
         }),
     );
-    write_json(
-        &common_types.join("policy.json"),
+    tmp.write_json(
+        "schemas/common/types/policy.json",
         &json!({
             "title": "Policy",
             "type": "object",
@@ -2898,8 +2798,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             }
         }),
     );
-    write_json(
-        &shopping_types.join("line_item.json"),
+    tmp.write_json(
+        "schemas/shopping/types/line_item.json",
         &json!({
             "title": "Line Item",
             "type": "object",
@@ -2910,8 +2810,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             }
         }),
     );
-    write_json(
-        &shopping_types.join("product.json"),
+    tmp.write_json(
+        "schemas/shopping/types/product.json",
         &json!({
             "title": "Product",
             "type": "object",
@@ -2919,8 +2819,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             "properties": { "id": { "type": "string" } }
         }),
     );
-    write_json(
-        &shopping.join("checkout.json"),
+    tmp.write_json(
+        "schemas/shopping/checkout.json",
         &json!({
             "name": "dev.ucp.shopping.checkout",
             "title": "Checkout",
@@ -2942,8 +2842,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             }
         }),
     );
-    write_json(
-        &shopping.join("catalog_search.json"),
+    tmp.write_json(
+        "schemas/shopping/catalog_search.json",
         &json!({
             "name": "dev.ucp.shopping.catalog.search",
             "$defs": {
@@ -2960,8 +2860,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             }
         }),
     );
-    write_json(
-        &shopping.join("policy_return.json"),
+    tmp.write_json(
+        "schemas/shopping/policy_return.json",
         &json!({
             "name": "dev.ucp.shopping.policy.return",
             "$defs": {
@@ -3004,8 +2904,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             }
         }),
     );
-    write_json(
-        &shopping.join("purchase_options.json"),
+    tmp.write_json(
+        "schemas/shopping/purchase_options.json",
         &json!({
             "name": "dev.ucp.shopping.purchase_options",
             "$defs": {
@@ -3065,8 +2965,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
             }
         }),
     );
-    write_json(
-        &shopping.join("item_inputs.json"),
+    tmp.write_json(
+        "schemas/shopping/item_inputs.json",
         &json!({
             "name": "dev.ucp.shopping.item_inputs",
             "$defs": {
@@ -3097,9 +2997,8 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
         }),
     );
 
-    let tpl_path = services_shopping.join("rest.openapi.json");
-    write_json(
-        &tpl_path,
+    let tpl_path = tmp.write_json(
+        "services/shopping/rest.openapi.json",
         &json!({
             "openapi": "3.1.0",
             "info": { "title": "UCP Shopping Service", "version": "2026-08-25" },
@@ -3167,10 +3066,9 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
         }),
     );
 
-    let profile_path = tmp.path().join("profile.json");
     let s = |rel: &str| shopping.join(rel).to_string_lossy().into_owned();
-    write_json(
-        &profile_path,
+    let profile_path = tmp.write_json(
+        "profile.json",
         &json!({
             "ucp": {
                 "version": "2026-08-25",
@@ -3207,8 +3105,10 @@ fn generate_openapi_composes_sibling_policy_and_directional_item_wrappers() {
 
     for spec in [
         generate_openapi(&GenerateOpenApiOptions::new(profile_path.to_str().unwrap())).unwrap(),
-        generate_openapi(&GenerateOpenApiOptions::from_schema_dir(&schemas).vertical("shopping"))
-            .unwrap(),
+        generate_openapi(
+            &GenerateOpenApiOptions::from_schema_dir(tmp.schemas_dir()).vertical("shopping"),
+        )
+        .unwrap(),
     ] {
         assert_openapi_invariants(&spec);
         let comp = &spec["components"]["schemas"];
