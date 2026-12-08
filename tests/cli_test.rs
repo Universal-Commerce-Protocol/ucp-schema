@@ -1251,6 +1251,89 @@ mod bundle {
         let parsed: Result<serde_json::Value, _> = serde_json::from_str(&content);
         assert!(parsed.is_ok(), "Bundle output should be valid JSON");
     }
+
+    #[test]
+    fn bundle_deduplicates_recursive_resource_ids() {
+        let dir = TempDir::new().unwrap();
+
+        fs::write(
+            dir.path().join("expr.json"),
+            r##"{
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.test/expr.json",
+                "type": "object",
+                "properties": {
+                    "value": { "type": "string" },
+                    "all_of": { "type": "array", "items": { "$ref": "#" } }
+                },
+                "additionalProperties": false
+            }"##,
+        )
+        .unwrap();
+
+        let host = write_temp_file(
+            &dir,
+            "host.json",
+            r#"{
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.test/host.json",
+                "type": "object",
+                "properties": {
+                    "a": { "$ref": "expr.json", "description": "first" },
+                    "b": { "$ref": "expr.json", "minProperties": 1 }
+                }
+            }"#,
+        );
+
+        let output = cmd()
+            .args([
+                "resolve",
+                host.to_str().unwrap(),
+                "--response",
+                "--op",
+                "read",
+                "--bundle",
+                "--pretty",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            text.matches("\"https://example.test/expr.json\"").count(),
+            // 1 `$id` + 1 `$defs` key + 2 `$ref` sites; count `$id` lines directly below.
+            4
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut id_count = 0usize;
+        fn count_ids(v: &serde_json::Value, target: &str, n: &mut usize) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    if map.get("$id").and_then(serde_json::Value::as_str) == Some(target) {
+                        *n += 1;
+                    }
+                    map.values().for_each(|c| count_ids(c, target, n));
+                }
+                serde_json::Value::Array(arr) => arr.iter().for_each(|c| count_ids(c, target, n)),
+                _ => {}
+            }
+        }
+        count_ids(&parsed, "https://example.test/expr.json", &mut id_count);
+        assert_eq!(id_count, 1, "expected exactly one embedded $id, got {text}");
+
+        let validator = jsonschema::validator_for(&parsed).unwrap();
+        assert!(validator.is_valid(&serde_json::json!({
+            "a": { "all_of": [{ "value": "ok" }] },
+            "b": { "value": "ok" }
+        })));
+        assert!(!validator.is_valid(&serde_json::json!({ "a": {}, "b": {} })));
+        assert!(!validator.is_valid(&serde_json::json!({
+            "a": { "all_of": [{ "bogus": 1 }] }
+        })));
+    }
 }
 
 /// Remote schema loading tests — use local mock server (no external dependencies)

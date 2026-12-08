@@ -1018,10 +1018,11 @@ fn duplicate_canonical_id_claims_error() {
     );
 }
 
-/// The masking sentinel is reserved everywhere: a schema key with that name
-/// would otherwise be silently rewritten to `$ref` by the final unmask.
+/// Bundling traverses schema positions directly without sentinel renaming, so
+/// arbitrary property names (including the former masking sentinel) pass
+/// through unchanged alongside `$ref`-shaped instance data.
 #[test]
-fn sentinel_member_name_is_rejected_anywhere() {
+fn former_sentinel_member_name_bundles_cleanly() {
     let dir = TempDir::new().unwrap();
     fs::write(
         dir.path().join("schema.json"),
@@ -1035,10 +1036,15 @@ fn sentinel_member_name_is_rejected_anywhere() {
     )
     .unwrap();
 
-    let path = dir.path().join("schema.json");
-    let mut schema = load_schema(&path).unwrap();
-    let err = bundle_refs(&mut schema, path.parent().unwrap()).unwrap_err();
-    assert!(err.to_string().contains("reserved member name"));
+    let bundled = bundle(dir.path(), "schema.json");
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({ "__ucp_instance_ref__": "ok" })
+    ));
+    assert!(!oracle_is_valid(
+        &bundled,
+        &json!({ "__ucp_instance_ref__": 123 })
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,5 +1555,850 @@ fn self_root_ref_under_array_items_denotes_target_root() {
             &json!({ "anyOf": [{ "anyOf": [{ "required": ["x"] }] }] })
         ),
         "depth-2 legal nesting must still validate"
+    );
+}
+
+/// Return any `$id` string declared more than once anywhere in `value`.
+fn duplicate_ids(value: &Value) -> Vec<(String, usize)> {
+    fn walk(value: &Value, counts: &mut std::collections::BTreeMap<String, usize>) {
+        match value {
+            Value::Object(obj) => {
+                if let Some(id) = obj.get("$id").and_then(Value::as_str) {
+                    *counts.entry(id.to_string()).or_insert(0) += 1;
+                }
+                for (k, v) in obj {
+                    if !matches!(k.as_str(), "const" | "enum" | "default" | "examples") {
+                        walk(v, counts);
+                    }
+                }
+            }
+            Value::Array(arr) => arr.iter().for_each(|v| walk(v, counts)),
+            _ => {}
+        }
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    walk(value, &mut counts);
+    counts.into_iter().filter(|(_, n)| *n > 1).collect()
+}
+
+/// Issue #104: a recursive external resource referenced from multiple sites
+/// (with distinct Draft 2020-12 sibling keywords) is hoisted once into root
+/// `$defs` with a unique `$id`, never unrolled and never mutated by use-site
+/// siblings.
+#[test]
+fn recursive_resource_hoisted_once_with_unique_id_and_siblings() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("expr.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/expr.json",
+            "type": "object",
+            "properties": {
+                "value": { "type": "string" },
+                "all_of": { "type": "array", "items": { "$ref": "#" } }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("host.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/host.json",
+            "type": "object",
+            "properties": {
+                "a": { "$ref": "expr.json", "description": "first expr" },
+                "b": { "$ref": "expr.json", "minProperties": 1 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bundled = bundle(dir.path(), "host.json");
+    assert_eq!(
+        duplicate_ids(&bundled),
+        vec![],
+        "emitted bundle must have zero duplicate $ids: {bundled}"
+    );
+    assert_eq!(count_orphan_schema(&bundled, true), 0);
+    assert!(jsonschema::meta::validate(&bundled).is_ok());
+
+    // Reference sites retain their distinct sibling keywords and point to the
+    // single embedded resource URI without duplicating or mutating it.
+    assert_eq!(
+        bundled["properties"]["a"],
+        json!({ "$ref": "https://example.test/expr.json", "description": "first expr" })
+    );
+    assert_eq!(
+        bundled["properties"]["b"],
+        json!({ "$ref": "https://example.test/expr.json", "minProperties": 1 })
+    );
+    let hoisted = &bundled["$defs"]["https://example.test/expr.json"];
+    assert_eq!(hoisted["$id"], json!("https://example.test/expr.json"));
+    assert!(hoisted.get("description").is_none());
+    assert!(hoisted.get("minProperties").is_none());
+    assert_eq!(
+        hoisted["properties"]["all_of"]["items"],
+        json!({ "$ref": "#" })
+    );
+
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({ "a": {}, "b": { "value": "ok" } })
+    ));
+    assert!(
+        !oracle_is_valid(&bundled, &json!({ "a": {}, "b": {} })),
+        "b's minProperties: 1 sibling must be enforced without affecting a"
+    );
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({ "a": { "all_of": [{ "all_of": [{ "value": "deep" }] }] } })
+    ));
+    assert!(
+        !oracle_is_valid(
+            &bundled,
+            &json!({ "a": { "all_of": [{ "all_of": [{ "bogus": 1 }] }] } })
+        ),
+        "nested recursion must enforce expr.json's additionalProperties: false"
+    );
+}
+
+/// Bundling a self-recursive root schema directly (or a root whose `$defs`
+/// entry references `#`, like `payment_instrument.json`) must not inline root
+/// into itself or duplicate its `$id`.
+#[test]
+fn self_recursive_root_and_def_backref_emit_unique_ids() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("expr.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/expr.json",
+            "type": "object",
+            "properties": {
+                "value": { "type": "string" },
+                "anyOf": { "type": "array", "items": { "$ref": "#", "minProperties": 1 } }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("instrument.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/instrument.json",
+            "type": "object",
+            "required": ["id"],
+            "properties": { "id": { "type": "string" } },
+            "$defs": {
+                "selected": {
+                    "allOf": [
+                        { "$ref": "#" },
+                        { "type": "object", "properties": { "selected": { "type": "boolean" } } }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let expr_bundled = bundle(dir.path(), "expr.json");
+    assert_eq!(duplicate_ids(&expr_bundled), vec![]);
+    assert!(oracle_is_valid(
+        &expr_bundled,
+        &json!({ "anyOf": [{ "value": "x" }] })
+    ));
+    assert!(!oracle_is_valid(&expr_bundled, &json!({ "anyOf": [{}] })));
+
+    let inst_bundled = bundle(dir.path(), "instrument.json");
+    assert_eq!(duplicate_ids(&inst_bundled), vec![]);
+    assert!(oracle_is_valid(&inst_bundled, &json!({ "id": "i1" })));
+    assert!(!oracle_is_valid(&inst_bundled, &json!({})));
+}
+
+/// Internal `#/$defs/...` refs inside a hoisted embedded resource stay anchored
+/// to that resource's `$id` (even when the host defines a conflicting `$defs`
+/// entry of the same name), and relative external refs inside the hoisted
+/// resource pointing to a third acyclic file still resolve cleanly.
+#[test]
+fn hoisted_resource_keeps_internal_defs_anchored_and_bundles_external_leaf() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("leaf.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/leaf.json",
+            "type": "string",
+            "pattern": "^[a-z]+$"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("expr.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/expr.json",
+            "type": "object",
+            "properties": {
+                "tag": { "$ref": "leaf.json" },
+                "val": { "$ref": "#/$defs/val_constraint" },
+                "nested": { "$ref": "#", "minProperties": 1 }
+            },
+            "additionalProperties": false,
+            "$defs": {
+                "val_constraint": {
+                    "type": "object",
+                    "required": ["const"],
+                    "properties": { "const": { "type": "integer" } },
+                    "additionalProperties": false
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("host.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/host.json",
+            "type": "object",
+            "properties": {
+                "first": { "$ref": "expr.json" },
+                "second": { "$ref": "expr.json#/$defs/val_constraint" }
+            },
+            "$defs": {
+                // Deliberate name collision with expr.json#/$defs/val_constraint.
+                "val_constraint": { "type": "boolean" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bundled = bundle(dir.path(), "host.json");
+    assert_eq!(duplicate_ids(&bundled), vec![]);
+    assert_eq!(count_orphan_schema(&bundled, true), 0);
+    assert!(jsonschema::meta::validate(&bundled).is_ok());
+
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({
+            "first": { "tag": "abc", "val": { "const": 1 }, "nested": { "tag": "xyz" } },
+            "second": { "const": 2 }
+        })
+    ));
+    assert!(
+        !oracle_is_valid(&bundled, &json!({ "first": { "tag": "BAD" } })),
+        "relative leaf.json pattern inside hoisted resource must apply"
+    );
+    assert!(
+        !oracle_is_valid(&bundled, &json!({ "first": { "val": true } })),
+        "expr's #/$defs/val_constraint must not resolve to host's boolean def"
+    );
+    assert!(
+        !oracle_is_valid(&bundled, &json!({ "first": { "nested": {} } })),
+        "minProperties: 1 sibling on internal # ref must apply"
+    );
+}
+
+/// Mutual recursion across files (`A -> B -> A`) and back to an anonymous root
+/// (`root -> A -> root`) deduplicates `$id`s and never leaks `file://` URIs.
+#[test]
+fn mutual_recursion_with_and_without_ids_deduplicates_cleanly() {
+    let dir = TempDir::new().unwrap();
+    // Case 1: anonymous mutual recursion (no `$id` anywhere), referenced twice.
+    fs::write(
+        dir.path().join("a.json"),
+        json!({
+            "type": "object",
+            "properties": { "b": { "$ref": "b.json" } },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b.json"),
+        json!({
+            "type": "object",
+            "properties": { "a": { "$ref": "a.json" } },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("root.json"),
+        json!({
+            "type": "object",
+            "properties": {
+                "x": { "$ref": "a.json" },
+                "y": { "$ref": "b.json" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bundled = bundle(dir.path(), "root.json");
+    assert_eq!(duplicate_ids(&bundled), vec![]);
+    assert!(
+        !bundled.to_string().contains("file://"),
+        "anonymous hoisted resources must use synthetic URNs, not file:// paths: {bundled}"
+    );
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({ "x": { "b": { "a": {} } }, "y": { "a": { "b": {} } } })
+    ));
+    assert!(!oracle_is_valid(
+        &bundled,
+        &json!({ "x": { "b": { "a": { "bad": 1 } } } })
+    ));
+
+    // Case 2: anonymous root in mutual cycle with anonymous external file.
+    let dir2 = TempDir::new().unwrap();
+    fs::write(
+        dir2.path().join("loop_root.json"),
+        json!({
+            "type": "object",
+            "properties": { "child": { "$ref": "loop_child.json" } },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir2.path().join("loop_child.json"),
+        json!({
+            "type": "object",
+            "properties": { "parent": { "$ref": "loop_root.json" } },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bundled2 = bundle(dir2.path(), "loop_root.json");
+    assert_eq!(duplicate_ids(&bundled2), vec![]);
+    assert!(oracle_is_valid(
+        &bundled2,
+        &json!({ "child": { "parent": { "child": {} } } })
+    ));
+    assert!(!oracle_is_valid(
+        &bundled2,
+        &json!({ "child": { "parent": { "oops": 1 } } })
+    ));
+}
+
+/// Two distinct anonymous recursive files sharing the same basename in
+/// different subdirectories receive deterministic, distinct synthetic URNs.
+#[test]
+fn anonymous_recursive_files_with_same_basename_get_distinct_urns() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("d1")).unwrap();
+    fs::create_dir_all(dir.path().join("d2")).unwrap();
+    fs::write(
+        dir.path().join("d1/node.json"),
+        json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" },
+                "next": { "$ref": "#" }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("d2/node.json"),
+        json!({
+            "type": "object",
+            "properties": {
+                "b": { "type": "integer" },
+                "next": { "$ref": "#" }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("root.json"),
+        json!({
+            "type": "object",
+            "properties": {
+                "first": { "$ref": "d1/node.json" },
+                "second": { "$ref": "d2/node.json" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bundled = bundle(dir.path(), "root.json");
+    assert_eq!(duplicate_ids(&bundled), vec![]);
+    assert!(!bundled.to_string().contains("file://"));
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({
+            "first": { "a": "ok", "next": { "a": "ok2" } },
+            "second": { "b": 1, "next": { "b": 2 } }
+        })
+    ));
+    assert!(!oracle_is_valid(&bundled, &json!({ "first": { "b": 1 } })));
+    assert!(!oracle_is_valid(
+        &bundled,
+        &json!({ "second": { "a": "wrong" } })
+    ));
+}
+
+/// Hoisting into root `$defs` never overwrites an existing `$defs` entry whose
+/// key collides with the hoisted resource's URI.
+#[test]
+fn root_defs_key_collision_preserves_existing_def() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("expr.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/expr.json",
+            "type": "object",
+            "properties": {
+                "v": { "type": "integer" },
+                "child": { "$ref": "#" }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("root.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/root.json",
+            "type": "object",
+            "properties": {
+                "label": { "$ref": "#/$defs/https:~1~1example.test~1expr.json" },
+                "expr": { "$ref": "expr.json" }
+            },
+            "$defs": {
+                "https://example.test/expr.json": { "type": "string", "minLength": 2 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bundled = bundle(dir.path(), "root.json");
+    assert_eq!(duplicate_ids(&bundled), vec![]);
+    assert_eq!(
+        bundled["$defs"]["https://example.test/expr.json"],
+        json!({ "type": "string", "minLength": 2 })
+    );
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({ "label": "ok", "expr": { "v": 1, "child": { "v": 2 } } })
+    ));
+    assert!(!oracle_is_valid(&bundled, &json!({ "label": "x" })));
+    assert!(!oracle_is_valid(
+        &bundled,
+        &json!({ "expr": { "child": { "bad": true } } })
+    ));
+}
+
+/// URL-mapped local bundling (`bundle_refs_with_url_mapping`) and remote HTTP
+/// bundling (`bundle_refs_remote`) both deduplicate recursive resources into a
+/// single hoisted `$defs` entry.
+#[test]
+fn url_mapping_bundling_deduplicates_recursive_resource() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("types")).unwrap();
+    fs::write(
+        dir.path().join("types/expr.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/types/expr.json",
+            "type": "object",
+            "properties": {
+                "value": { "type": "string" },
+                "child": { "$ref": "#" }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let host_path = dir.path().join("host.json");
+    fs::write(
+        &host_path,
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/host.json",
+            "type": "object",
+            "properties": {
+                "a": { "$ref": "https://example.test/types/expr.json" },
+                "b": { "$ref": "https://example.test/types/expr.json", "minProperties": 1 }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut schema = load_schema(&host_path).unwrap();
+    ucp_schema::bundle_refs_with_url_mapping(
+        &mut schema,
+        host_path.parent().unwrap(),
+        dir.path(),
+        "https://example.test",
+    )
+    .unwrap();
+
+    assert_eq!(duplicate_ids(&schema), vec![]);
+    assert!(oracle_is_valid(
+        &schema,
+        &json!({ "a": {}, "b": { "child": { "value": "ok" } } })
+    ));
+    assert!(!oracle_is_valid(&schema, &json!({ "a": {}, "b": {} })));
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn remote_bundling_deduplicates_recursive_resource() {
+    let mut server = mockito::Server::new();
+    let expr = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": format!("{}/expr.json", server.url()),
+        "type": "object",
+        "properties": {
+            "value": { "type": "string" },
+            "child": { "$ref": "#" }
+        },
+        "additionalProperties": false
+    });
+    let mock = server
+        .mock("GET", "/expr.json")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(expr.to_string())
+        .expect(1)
+        .create();
+
+    let mut schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": format!("{}/host.json", server.url()),
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "expr.json" },
+            "b": { "$ref": "expr.json", "minProperties": 1 }
+        }
+    });
+    ucp_schema::bundle_refs_remote(&mut schema, &format!("{}/host.json", server.url())).unwrap();
+    mock.assert();
+
+    assert_eq!(duplicate_ids(&schema), vec![]);
+    assert!(oracle_is_valid(
+        &schema,
+        &json!({ "a": {}, "b": { "child": { "value": "ok" } } })
+    ));
+    assert!(!oracle_is_valid(&schema, &json!({ "a": {}, "b": {} })));
+}
+
+/// Composing multiple extensions that reach the same recursive external schema
+/// (including an extension with its own internal recursive helper) and
+/// `--def` selection with both `#` anchoring and a hoisted resource must emit
+/// zero duplicate `$id`s and zero dangling `$ref`s.
+#[test]
+fn compose_and_def_selection_deduplicate_hoisted_embedded_resources() {
+    let dir = TempDir::new().unwrap();
+    let schemas = dir.path().join("schemas/shopping");
+    fs::create_dir_all(&schemas).unwrap();
+
+    fs::write(
+        schemas.join("expr.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://ucp.dev/schemas/shopping/expr.json",
+            "type": "object",
+            "properties": {
+                "value": { "type": "string" },
+                "all_of": { "type": "array", "items": { "$ref": "#" } }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        schemas.join("base.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://ucp.dev/schemas/shopping/base.json",
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": { "type": "string" },
+                "constraints": { "$ref": "expr.json" }
+            },
+            "$defs": {
+                "selected": {
+                    "allOf": [
+                        { "$ref": "#" },
+                        { "type": "object", "properties": { "selected": { "type": "boolean" } } }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        schemas.join("ext1.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://ucp.dev/schemas/shopping/ext1.json",
+            "$defs": {
+                "dev.ucp.shopping.base": {
+                    "allOf": [
+                        { "$ref": "base.json" },
+                        {
+                            "type": "object",
+                            "properties": { "tree": { "$ref": "#/$defs/node" } }
+                        }
+                    ]
+                },
+                "node": {
+                    "type": "object",
+                    "properties": { "next": { "$ref": "#/$defs/node" } },
+                    "additionalProperties": false
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        schemas.join("ext2.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://ucp.dev/schemas/shopping/ext2.json",
+            "$defs": {
+                "dev.ucp.shopping.base": {
+                    "allOf": [
+                        { "$ref": "base.json" },
+                        {
+                            "type": "object",
+                            "properties": { "extra_expr": { "$ref": "expr.json" } }
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Composition across two extensions reaching the same recursive resource.
+    let payload = json!({
+        "ucp": {
+            "capabilities": {
+                "dev.ucp.shopping.base": [
+                    { "version": "2026-08-25", "schema": "https://ucp.dev/schemas/shopping/base.json" }
+                ],
+                "dev.ucp.shopping.ext1": [
+                    { "version": "2026-08-25", "schema": "https://ucp.dev/schemas/shopping/ext1.json", "extends": "dev.ucp.shopping.base" }
+                ],
+                "dev.ucp.shopping.ext2": [
+                    { "version": "2026-08-25", "schema": "https://ucp.dev/schemas/shopping/ext2.json", "extends": "dev.ucp.shopping.base" }
+                ]
+            }
+        },
+        "id": "b1",
+        "constraints": { "all_of": [{ "value": "ok" }] },
+        "extra_expr": { "all_of": [{ "value": "ok2" }] },
+        "tree": { "next": {} }
+    });
+    let cfg = ucp_schema::SchemaBaseConfig {
+        local_base: Some(dir.path()),
+        remote_base: Some("https://ucp.dev"),
+    };
+    let composed = ucp_schema::compose_from_payload(&payload, &cfg).unwrap();
+    assert_eq!(
+        duplicate_ids(&composed),
+        vec![],
+        "composed schema must not duplicate hoisted $ids: {composed}"
+    );
+    assert!(oracle_is_valid(&composed, &payload));
+    let mut bad = payload.clone();
+    bad["extra_expr"] = json!({ "all_of": [{ "bogus": 1 }] });
+    assert!(!oracle_is_valid(&composed, &bad));
+
+    // 2. `--def` selection when `anchor_to_source` fires alongside a hoisted resource.
+    let bundled_base = bundle(&schemas, "base.json");
+    let def_opts = ucp_schema::ResolveOptions::new(ucp_schema::Direction::Response, "read")
+        .def_name(Some("selected".to_string()));
+    let selected = ucp_schema::select_operation_schema(&bundled_base, &def_opts).unwrap();
+    assert_eq!(
+        duplicate_ids(&selected),
+        vec![],
+        "select_operation_schema must not duplicate hoisted $ids: {selected}"
+    );
+    assert!(oracle_is_valid(
+        &selected,
+        &json!({ "id": "b1", "selected": true, "constraints": { "all_of": [{ "value": "ok" }] } })
+    ));
+    assert!(!oracle_is_valid(
+        &selected,
+        &json!({ "id": "b1", "constraints": { "all_of": [{ "bogus": 1 }] } })
+    ));
+}
+
+/// Bundling an already-bundled compound schema is idempotent and needs no
+/// external files on disk.
+#[test]
+fn bundling_already_bundled_compound_schema_is_idempotent() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("expr.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/expr.json",
+            "type": "object",
+            "properties": {
+                "value": { "type": "string" },
+                "child": { "$ref": "#" }
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("host.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/host.json",
+            "type": "object",
+            "properties": {
+                "a": { "$ref": "expr.json" },
+                "b": { "$ref": "expr.json" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut bundled = bundle(dir.path(), "host.json");
+    let empty_dir = TempDir::new().unwrap();
+    bundle_refs(&mut bundled, empty_dir.path()).unwrap();
+
+    assert_eq!(duplicate_ids(&bundled), vec![]);
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({ "a": { "child": { "value": "ok" } }, "b": {} })
+    ));
+    assert!(!oracle_is_valid(
+        &bundled,
+        &json!({ "a": { "child": { "bogus": 1 } } })
+    ));
+}
+
+/// Property names that collide with JSON Schema keywords (`definitions`,
+/// `$defs`, `$id`, `$schema`, `default`) live inside the `properties` name map
+/// and must not be stripped or skipped when materializing an external schema.
+#[test]
+fn materialized_properties_named_after_keywords_are_preserved() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("leaf.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/leaf.json",
+            "type": "integer",
+            "minimum": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("glossary.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/glossary.json",
+            "type": "object",
+            "properties": {
+                "definitions": { "type": "array", "items": { "type": "string" } },
+                "$defs": { "type": "string" },
+                "$id": { "type": "string" },
+                "$schema": { "type": "string" },
+                "default": { "$ref": "leaf.json" },
+                "term": { "type": "string" }
+            },
+            "required": ["definitions"],
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("root.json"),
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/root.json",
+            "type": "object",
+            "properties": {
+                "g": { "$ref": "glossary.json" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bundled = bundle(dir.path(), "root.json");
+    assert_eq!(duplicate_ids(&bundled), vec![]);
+    assert_eq!(count_orphan_schema(&bundled, true), 0);
+    assert!(jsonschema::meta::validate(&bundled).is_ok());
+
+    let props = &bundled["properties"]["g"]["properties"];
+    for name in ["definitions", "$defs", "$id", "$schema", "default", "term"] {
+        assert!(
+            props.get(name).is_some(),
+            "property {name:?} must survive materialization: {bundled}"
+        );
+    }
+
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({
+            "g": {
+                "definitions": ["a"],
+                "$defs": "ok",
+                "$id": "ok",
+                "$schema": "ok",
+                "default": 2,
+                "term": "t"
+            }
+        })
+    ));
+    assert!(
+        !oracle_is_valid(&bundled, &json!({ "g": { "definitions": [123] } })),
+        "definitions property schema must still validate array of strings"
+    );
+    assert!(
+        !oracle_is_valid(
+            &bundled,
+            &json!({ "g": { "definitions": ["a"], "default": 0 } })
+        ),
+        "$ref inside property named `default` must still be bundled and enforced"
     );
 }
