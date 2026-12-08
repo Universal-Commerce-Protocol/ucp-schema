@@ -140,6 +140,48 @@ class VerifyGraderTests(unittest.TestCase):
         res_bool = verify.grade_one(c10, "json_schema", "generic", {"ok": True, "schema": bool_c10})
         self.assertEqual(res_bool.verdict, "FAIL_SILENT_MUTATION", res_bool.notes)
 
+    def test_nullable_anyof_hoisted_ref_branch_is_accepted(self) -> None:
+        c05 = self.fixtures["C05-nullable-anyof"]
+        hoisted = copy.deepcopy(c05["tool"]["inputSchema"])
+        hoisted["$defs"] = {"NoteText": {"type": "string"}}
+        hoisted["properties"]["note"]["anyOf"] = [{"$ref": "#/$defs/NoteText"}, {"type": "null"}]
+        res = verify.grade_one(c05, "json_schema", "generic", {"ok": True, "schema": hoisted})
+        self.assertEqual(res.verdict, "ACCEPT_ALLOWED_TRANSFORM", res.notes)
+
+    def test_anyof_branch_reordering_accepted_while_flattening_or_branch_mutation_fails(self) -> None:
+        c06 = self.fixtures["C06-nested-tagged-anyof"]
+
+        # Reordering `anyOf` branches is semantics-preserving.
+        reordered = copy.deepcopy(c06["tool"]["inputSchema"])
+        reordered["properties"]["channel"]["anyOf"].reverse()
+        res_ok = verify.grade_one(c06, "json_schema", "gemini", {"ok": True, "schema": reordered})
+        self.assertEqual(res_ok.verdict, "ACCEPT_ALLOWED_TRANSFORM", res_ok.notes)
+
+        # Flattening `anyOf` into one combined object must fail even in stdlib / gemini mode.
+        flattened = copy.deepcopy(c06["tool"]["inputSchema"])
+        flattened["properties"]["channel"] = {
+            "type": "object",
+            "description": "Delivery channel variant.",
+            "properties": {
+                "kind": {"type": "string", "enum": ["webhook", "email"]},
+                "webhook_url": {"type": "string"},
+                "email": {"type": "string"},
+            },
+        }
+        res_flat = verify.grade_one(c06, "json_schema", "gemini", {"ok": True, "schema": flattened})
+        self.assertEqual(res_flat.verdict, "FAIL_SILENT_MUTATION", res_flat.notes)
+
+        # Mutating a branch field's type or requiredness inside `anyOf` must fail even under --provider gemini.
+        mutated_branch = copy.deepcopy(c06["tool"]["inputSchema"])
+        mutated_branch["properties"]["channel"]["anyOf"][0]["properties"]["webhook_url"]["type"] = "integer"
+        res_mut = verify.grade_one(c06, "json_schema", "gemini", {"ok": True, "schema": mutated_branch})
+        self.assertEqual(res_mut.verdict, "FAIL_SILENT_MUTATION", res_mut.notes)
+
+        dropped_branch_req = copy.deepcopy(c06["tool"]["inputSchema"])
+        dropped_branch_req["properties"]["channel"]["anyOf"][1]["required"] = ["kind"]
+        res_req = verify.grade_one(c06, "json_schema", "gemini", {"ok": True, "schema": dropped_branch_req})
+        self.assertEqual(res_req.verdict, "FAIL_SILENT_MUTATION", res_req.notes)
+
     def test_budget_fixture_catches_partial_leaf_truncation(self) -> None:
         p14 = self.fixtures["P14-budget-deep-under-5kb"]
         truncated = copy.deepcopy(p14["tool"]["inputSchema"])

@@ -117,8 +117,9 @@ def _expected_keys(fix: dict[str, Any]) -> set[str]:
     return keys
 
 
-def _unwrap_nullable_type(node: dict[str, Any]) -> tuple[bool, Any]:
-    """Return `(is_nullable, non_null_core_type)` for any canonical or adapted nullable spelling."""
+def _unwrap_nullable_type(root: dict[str, Any], node: dict[str, Any]) -> tuple[bool, Any]:
+    """Return `(is_nullable, non_null_core_type)` for any canonical or adapted nullable spelling,
+    dereferencing local `$ref`s inside `anyOf` branches."""
     t = node.get("type")
     if node.get("nullable") is True:
         return True, t
@@ -126,12 +127,74 @@ def _unwrap_nullable_type(node: dict[str, Any]) -> tuple[bool, Any]:
         non_null = [x for x in t if x != "null"]
         return True, non_null[0] if len(non_null) == 1 else sorted(str(x) for x in non_null)
     any_of = node.get("anyOf")
-    if isinstance(any_of, list) and any(isinstance(b, dict) and b.get("type") == "null" for b in any_of):
-        non_null_branches = [b for b in any_of if not (isinstance(b, dict) and b.get("type") == "null")]
-        if len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
-            return True, non_null_branches[0].get("type")
-        return True, None
+    if isinstance(any_of, list):
+        deref_branches = [deref_node(root, b) for b in any_of]
+        if any(isinstance(b, dict) and b.get("type") == "null" for b in deref_branches):
+            non_null_branches = [b for b in deref_branches if not (isinstance(b, dict) and b.get("type") == "null")]
+            if len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
+                return True, non_null_branches[0].get("type")
+            return True, None
     return False, t
+
+
+def _match_anyof_branches(
+    raw_root: dict[str, Any],
+    got_root: dict[str, Any],
+    r_branches: list[Any],
+    g_branches: list[Any],
+    path: str,
+    depth: int,
+) -> tuple[bool, list[str], list[str]]:
+    """Order-independent structural matching of `anyOf` branches.
+
+    Returns `(matched, omissions, mutations)`. When no exact bijection exists, returns the
+    minimum-error branch diagnostics so callers see actionable failures.
+    """
+    n = len(r_branches)
+    # Build pairwise error table; branch counts in tool schemas are tiny (typically 2-5).
+    pair_errs: list[list[tuple[list[str], list[str]]]] = []
+    for i, r_br in enumerate(r_branches):
+        row: list[tuple[list[str], list[str]]] = []
+        for g_br in g_branches:
+            b_om: list[str] = []
+            b_mut: list[str] = []
+            _compare_core_structure(raw_root, got_root, r_br, g_br, f"{path}/anyOf/{i}", b_om, b_mut, depth + 1)
+            row.append((b_om, b_mut))
+        pair_errs.append(row)
+
+    used: set[int] = set()
+
+    def backtrack(idx: int) -> bool:
+        if idx == n:
+            return True
+        for j in range(n):
+            if j in used:
+                continue
+            b_om, b_mut = pair_errs[idx][j]
+            if not b_om and not b_mut:
+                used.add(j)
+                if backtrack(idx + 1):
+                    return True
+                used.remove(j)
+        return False
+
+    if n <= 8 and backtrack(0):
+        return True, [], []
+
+    # Fallback: report best-effort greedy match errors for actionable diagnostics.
+    agg_om: list[str] = []
+    agg_mut: list[str] = []
+    taken: set[int] = set()
+    for i in range(n):
+        best_j = min(
+            (j for j in range(n) if j not in taken),
+            key=lambda j: len(pair_errs[i][j][0]) + len(pair_errs[i][j][1]),
+        )
+        taken.add(best_j)
+        b_om, b_mut = pair_errs[i][best_j]
+        agg_om.extend(b_om)
+        agg_mut.extend(b_mut)
+    return (not agg_om and not agg_mut), agg_om, agg_mut
 
 
 def _effective_object_openness(node: dict[str, Any]) -> bool:
@@ -166,8 +229,8 @@ def _compare_core_structure(
         return
 
     # Compare type + nullability
-    r_null, r_type = _unwrap_nullable_type(r)
-    g_null, g_type = _unwrap_nullable_type(g)
+    r_null, r_type = _unwrap_nullable_type(raw_root, r)
+    g_null, g_type = _unwrap_nullable_type(got_root, g)
     if r_type is not None and g_type != r_type:
         # Allow `const` -> `enum` on untyped literal nodes where type was added, otherwise flag mismatch.
         if not ("const" in r and "type" not in r):
@@ -176,6 +239,18 @@ def _compare_core_structure(
         mutations.append(f"lost nullability at `{loc}`")
     if not r_null and g_null:
         mutations.append(f"added unexpected nullability at `{loc}`")
+
+    # Compare typed enum sets when declared on source node (also discriminates tagged anyOf branches)
+    if isinstance(r.get("enum"), list):
+        g_enum = g.get("enum")
+        if not isinstance(g_enum, list):
+            if not (len(r["enum"]) == 1 and "const" in g and json_strict_eq(r["enum"][0], g["const"])):
+                mutations.append(f"dropped/mutated `enum` at `{loc}` (got {g_enum!r})")
+        else:
+            r_ms = _scalar_multiset(r["enum"])
+            g_ms = _scalar_multiset(g_enum)
+            if r_ms is None or g_ms is None or g_ms != r_ms:
+                mutations.append(f"mutated `enum` at `{loc}`: expected {r['enum']!r}, got {g_enum!r}")
 
     # Compare `required` membership exactly (both removals and unexpected additions!)
     if isinstance(r.get("properties"), dict) or isinstance(r.get("required"), list):
@@ -227,6 +302,21 @@ def _compare_core_structure(
             _compare_core_structure(raw_root, got_root, r["items"], g["items"], f"{path}/items", omissions, mutations, depth + 1)
         else:
             omissions.append(f"dropped `items` schema at `{loc}`")
+
+    # Recurse into non-nullable `anyOf` unions (order-independent branch matching)
+    if not r_null and isinstance(r.get("anyOf"), list):
+        g_anyof = g.get("anyOf")
+        if not isinstance(g_anyof, list):
+            mutations.append(f"flattened or dropped `anyOf` union at `{loc}`")
+        elif len(g_anyof) != len(r["anyOf"]):
+            mutations.append(
+                f"mutated `anyOf` branch count at `{loc}`: expected {len(r['anyOf'])}, got {len(g_anyof)}"
+            )
+        else:
+            matched, b_om, b_mut = _match_anyof_branches(raw_root, got_root, r["anyOf"], g_anyof, path, depth)
+            if not matched:
+                omissions.extend(b_om)
+                mutations.extend(b_mut)
 
 
 def _check_provider_rules(provider: str, schema: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -403,7 +493,7 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
         if not isinstance(node, dict):
             omissions.append(f"missing nullable node `{ptr}`")
             continue
-        is_null, _ = _unwrap_nullable_type(node)
+        is_null, _ = _unwrap_nullable_type(schema, node)
         if not is_null:
             mutations.append(f"lost nullability at `{ptr}`")
         elif node.get("nullable") is True:
