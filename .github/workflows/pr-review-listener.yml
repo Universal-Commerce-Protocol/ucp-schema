@@ -3,10 +3,14 @@ on:
   pull_request_review:
     types: [submitted, dismissed]
 
+permissions: {}
+
 jobs:
   signal:
     runs-on: ubuntu-latest
     steps:
       - name: Signal success
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          echo "PR ${{ github.event.pull_request.number }} review state changed."
+          echo "PR ${PR_NUMBER} review state changed."
