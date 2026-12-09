@@ -297,11 +297,10 @@ fn check_closed_keywords_rec(
             | "unevaluatedProperties"
             | "unevaluatedItems"
             | "contains"
-            | "not"
-            | "if"
             | "then"
             | "else"
-            | "propertyNames" => {
+            | "propertyNames"
+            | "contentSchema" => {
                 check_closed_keywords_rec(v, file, &child_path, diagnostics);
             }
             _ => {}

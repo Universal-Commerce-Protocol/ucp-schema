@@ -163,8 +163,9 @@ pub fn compact_mcp_schema(schema: &Value, options: &CompactOptions) -> Result<Va
     let can_touch_defs = !features.has_non_root_id
         && !features.has_anchor_ref
         && !features.has_external_or_uri_ref
-        && !features.has_legacy_definitions;
-    let can_restructure = can_touch_defs && !features.has_deep_pointer_ref;
+        && !features.has_legacy_definitions
+        && !features.has_deep_pointer_ref;
+    let can_restructure = can_touch_defs;
 
     strip_schema_metadata(&mut doc, true, options, &features);
 
@@ -265,7 +266,8 @@ fn for_each_child_schema(
             | "if"
             | "then"
             | "else"
-            | "propertyNames" => f(v, false),
+            | "propertyNames"
+            | "contentSchema" => f(v, false),
             _ => {}
         }
     }
@@ -310,7 +312,8 @@ fn for_each_child_schema_mut(
             | "if"
             | "then"
             | "else"
-            | "propertyNames" => f(v, false),
+            | "propertyNames"
+            | "contentSchema" => f(v, false),
             _ => {}
         }
     }
@@ -320,7 +323,7 @@ fn parse_simple_local_def_ref(ref_str: &str) -> Option<String> {
     let frag = ref_str.strip_prefix('#')?;
     let decoded_frag = percent_decode_fragment(frag);
     let rest = decoded_frag.strip_prefix("/$defs/")?;
-    if rest.is_empty() || rest.contains('/') {
+    if rest.contains('/') {
         return None;
     }
     Some(unescape_pointer_token(rest))
@@ -388,6 +391,12 @@ fn analyze_rec(val: &Value, is_root: bool, out: &mut SchemaFeatures) {
         if !dyn_ref.starts_with('#') {
             out.has_external_or_uri_ref = true;
         }
+        if let Some((_, frag)) = dyn_ref.split_once('#') {
+            let decoded_frag = percent_decode_fragment(frag);
+            if decoded_frag.is_empty() || decoded_frag.starts_with('/') {
+                out.has_deep_pointer_ref = true;
+            }
+        }
     }
     if let Some(r) = obj.get("$ref").and_then(Value::as_str) {
         if let Some(frag) = r.strip_prefix('#') {
@@ -408,7 +417,10 @@ fn analyze_rec(val: &Value, is_root: bool, out: &mut SchemaFeatures) {
         } else {
             out.has_external_or_uri_ref = true;
             if let Some((_, frag)) = r.split_once('#') {
-                if !frag.is_empty() && !frag.starts_with('/') {
+                let decoded_frag = percent_decode_fragment(frag);
+                if decoded_frag.is_empty() || decoded_frag.starts_with('/') {
+                    out.has_deep_pointer_ref = true;
+                } else {
                     out.has_anchor_ref = true;
                 }
             }
@@ -418,6 +430,10 @@ fn analyze_rec(val: &Value, is_root: bool, out: &mut SchemaFeatures) {
 }
 
 pub(crate) fn collect_local_def_refs(val: &Value, queue: &mut VecDeque<String>) {
+    collect_local_def_refs_inner(val, true, queue);
+}
+
+fn collect_local_def_refs_inner(val: &Value, is_root: bool, queue: &mut VecDeque<String>) {
     let Some(obj) = val.as_object() else {
         return;
     };
@@ -428,8 +444,11 @@ pub(crate) fn collect_local_def_refs(val: &Value, queue: &mut VecDeque<String>) 
     {
         queue.push_back(name);
     }
-    for_each_child_schema(obj, false, &mut |child, _| {
-        collect_local_def_refs(child, queue)
+    // Skip root `$defs` (handled separately by the caller's BFS reachability loop), but
+    // descend into nested `$defs` inside subschemas so pointers into nested `$defs` remain
+    // visible to reachability analysis.
+    for_each_child_schema(obj, !is_root, &mut |child, _| {
+        collect_local_def_refs_inner(child, false, queue)
     });
 }
 
@@ -681,7 +700,8 @@ fn strip_annotations_clone(val: &Value) -> Value {
             | "if"
             | "then"
             | "else"
-            | "propertyNames" => {
+            | "propertyNames"
+            | "contentSchema" => {
                 out.insert(k.clone(), strip_annotations_clone(v));
             }
             _ => {
@@ -1424,7 +1444,8 @@ fn hoist_composition_siblings(value: &mut Value, pointer: &str) -> Result<(), Re
                 | "if"
                 | "then"
                 | "else"
-                | "propertyNames" => {
+                | "propertyNames"
+                | "contentSchema" => {
                     hoist_composition_siblings(child, &format!("{pointer}/{k}"))?;
                 }
                 _ => {}

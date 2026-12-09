@@ -32,8 +32,8 @@ use crate::codegen::{CodegenError, GenerateTypesOptions};
 use crate::compose::{Capability, SchemaBaseConfig};
 use crate::error::ResolveError;
 use crate::loader::{
-    bundle_refs, bundle_refs_with_url_mapping, for_each_schema_object_mut, is_url,
-    load_schema_auto, INSTANCE_DATA_KEYWORDS, SCHEMA_MAP_KEYWORDS,
+    bundle_refs_contained, for_each_schema_object_mut, is_url, load_schema_auto,
+    INSTANCE_DATA_KEYWORDS, SCHEMA_MAP_KEYWORDS,
 };
 use crate::resolver::resolve;
 use crate::types::{Direction, ResolveOptions};
@@ -346,10 +346,11 @@ impl CapabilityActivation {
             }
         }
 
+        for ext_fqdn in bundle.manifest.extensions.keys() {
+            active_fqdns.insert(ext_fqdn.clone());
+        }
+
         for cap in capabilities {
-            if cap.extends.is_some() {
-                continue;
-            }
             active_fqdns.insert(cap.name.clone());
             active_sources.insert(cap.schema_url.clone());
             if let Some(local) = relocate_url_via_base_config(&cap.schema_url, base_config) {
@@ -508,6 +509,7 @@ pub fn generate_mcp(options: &GenerateMcpOptions) -> Result<McpToolsDoc, Codegen
                 component_schemas,
                 template_path,
                 &base_config,
+                &activation,
                 &bundle,
                 &active_exts,
                 options,
@@ -525,6 +527,7 @@ pub fn generate_mcp(options: &GenerateMcpOptions) -> Result<McpToolsDoc, Codegen
                     component_schemas,
                     template_path,
                     &base_config,
+                    &activation,
                     &bundle,
                     &active_exts,
                 )? {
@@ -563,7 +566,10 @@ fn discover_directory_mcp_services(
     schema_dir: &Path,
     vertical: &str,
 ) -> Result<Vec<McpServiceBinding>, CodegenError> {
-    let Some(services_dir) = schema_dir.parent().map(|p| p.join("services")) else {
+    let abs_schema_dir = schema_dir
+        .canonicalize()
+        .unwrap_or_else(|_| schema_dir.to_path_buf());
+    let Some(services_dir) = abs_schema_dir.parent().map(|p| p.join("services")) else {
         return Err(CodegenError::NoMcpServiceTemplate {
             schema_dir: schema_dir.to_path_buf(),
             vertical: vertical.to_string(),
@@ -744,30 +750,98 @@ fn resolve_template_ref_source(
     base_config: &SchemaBaseConfig<'_>,
 ) -> Option<String> {
     if is_url(file_part) {
+        let parsed = url::Url::parse(file_part).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
         if let Some(mapped) = relocate_url_via_base_config(file_part, base_config) {
             return Some(mapped);
         }
         return Some(file_part.to_string());
     }
+    // Reject non-HTTP(S) URI schemes (e.g. `file:///etc/passwd`) in external `$ref`s.
+    if file_part.contains("://") || file_part.starts_with("file:") {
+        return None;
+    }
     if is_url(template_source) {
         let joined = url::Url::parse(template_source)
             .ok()?
             .join(file_part)
-            .ok()?
-            .to_string();
-        if let Some(mapped) = relocate_url_via_base_config(&joined, base_config) {
+            .ok()?;
+        if !matches!(joined.scheme(), "http" | "https") {
+            return None;
+        }
+        let joined_str = joined.to_string();
+        if let Some(mapped) = relocate_url_via_base_config(&joined_str, base_config) {
             return Some(mapped);
         }
-        return Some(joined);
+        return Some(joined_str);
+    }
+    // Reject absolute local paths (`Path::join("/...")` replaces parent) and enforce
+    // `--schema-local-base` containment when configured so `..` traversal cannot escape.
+    if Path::new(file_part).is_absolute()
+        || file_part.starts_with('/')
+        || file_part.starts_with('\\')
+    {
+        return None;
     }
     let parent = Path::new(template_source)
         .parent()
         .unwrap_or(Path::new("."));
-    Some(
-        normalize_lexical_path(&parent.join(file_part))
-            .to_string_lossy()
-            .into_owned(),
-    )
+    let candidate = absolutize_lexical(&parent.join(file_part));
+    if let Some(local_base) = base_config.local_base {
+        let abs_base = absolutize_lexical(local_base);
+        let canon_base = abs_base.canonicalize().unwrap_or_else(|_| abs_base.clone());
+        let canon_cand = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+        if !canon_cand.starts_with(&canon_base) && !candidate.starts_with(&abs_base) {
+            return None;
+        }
+        if candidate.canonicalize().is_ok() && !canon_cand.starts_with(&canon_base) {
+            return None;
+        }
+    }
+    Some(candidate.to_string_lossy().into_owned())
+}
+
+fn absolutize_lexical(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
+    };
+    normalize_lexical_path(&abs)
+}
+
+/// Resolve an OpenRPC `#/components/schemas/...` JSON Pointer per RFC 6901 §6:
+/// percent-decode the full fragment BEFORE splitting on `/`, then unescape `~1`/`~0` per token.
+/// Returns `(canonical_def_key, target_schema_ref)` when found.
+fn resolve_component_ref<'a>(
+    ref_str: &str,
+    component_schemas: &'a Map<String, Value>,
+) -> Option<(String, &'a Value)> {
+    let frag = ref_str.strip_prefix('#')?;
+    let decoded_frag = compact::percent_decode_fragment(frag);
+    let rest = decoded_frag.strip_prefix("/components/schemas/")?;
+    let mut tokens = rest.split('/').map(compact::unescape_pointer_token);
+    let comp_key = tokens.next()?;
+    let mut cur = component_schemas.get(&comp_key)?;
+    let escape_tok = |s: &str| s.replace('~', "~0").replace('/', "~1");
+    let mut cache_parts = vec![escape_tok(&comp_key)];
+    for tok in tokens {
+        cache_parts.push(escape_tok(&tok));
+        cur = match cur {
+            Value::Object(m) => m.get(&tok)?,
+            Value::Array(arr) => {
+                let idx: usize = tok.parse().ok()?;
+                arr.get(idx)?
+            }
+            _ => return None,
+        };
+    }
+    let cache_key = cache_parts.join("/");
+    Some((cache_key, cur))
 }
 
 fn collect_external_refs(
@@ -779,16 +853,9 @@ fn collect_external_refs(
     match val {
         Value::Object(obj) => {
             if let Some(r) = obj.get("$ref").and_then(Value::as_str) {
-                if let Some(comp_key) = r.strip_prefix("#/components/schemas/") {
-                    if seen_components.insert(comp_key.to_string()) {
-                        if let Some(comp_val) = component_schemas.get(comp_key) {
-                            collect_external_refs(
-                                comp_val,
-                                component_schemas,
-                                seen_components,
-                                out,
-                            );
-                        }
+                if let Some((comp_key, comp_val)) = resolve_component_ref(r, component_schemas) {
+                    if seen_components.insert(comp_key) {
+                        collect_external_refs(comp_val, component_schemas, seen_components, out);
                     }
                 } else if !r.starts_with('#') {
                     out.push(r.to_string());
@@ -850,7 +917,7 @@ impl ToolDefTable {
     /// any conflicting helper def whose schema differs from an already-registered def of the
     /// same name (never silently dropping definitions via first-wins insertion).
     fn insert_composed_op(&mut self, preferred_op_name: &str, mut op_schema: Value) -> String {
-        let mut op_sub_defs = op_schema
+        let op_sub_defs = op_schema
             .as_object_mut()
             .and_then(|o| o.remove("$defs"))
             .and_then(|v| match v {
@@ -859,100 +926,96 @@ impl ToolDefTable {
             })
             .unwrap_or_default();
 
-        // Allocate the op root's target key first (reusing `preferred_op_name` if structurally
-        // equal after relocating root self-references `"$ref": "#"` to `#/$defs/<op_key>`).
-        let mut candidate_root_name = preferred_op_name.to_string();
-        let mut op_with_pref = op_schema.clone();
-        let mut sub_defs_with_pref = op_sub_defs.clone();
-        rewrite_root_self_refs(&mut op_with_pref, &candidate_root_name);
-        for dv in sub_defs_with_pref.values_mut() {
-            rewrite_root_self_refs(dv, &candidate_root_name);
-        }
-
-        let reuse_preferred = self.defs.get(preferred_op_name).is_some_and(|existing| {
-            // Check whether relocating root self-refs to `preferred_op_name` makes the op
-            // identical (with its sub-defs remapped) to the already-registered definition.
-            let mut probe = op_with_pref.clone();
-            let mut probe_map: BTreeMap<String, String> = sub_defs_with_pref
-                .keys()
-                .map(|dk| (dk.clone(), dk.clone()))
-                .collect();
-            let mut probe_reserved: BTreeSet<String> = self.defs.keys().cloned().collect();
-            for dk in sub_defs_with_pref.keys() {
-                probe_reserved.insert(dk.clone());
+        // Always remap colliding helper `$defs` (including helpers named `target_root_name`)
+        // BEFORE relocating root self-references (`"$ref": "#"`) so a root self-ref never gets
+        // rewritten onto a renamed colliding helper (`Root2`).
+        let (pref_op, pref_subs) =
+            prepare_op_for_root_name(&self.defs, &op_schema, &op_sub_defs, preferred_op_name);
+        if self.defs.get(preferred_op_name) == Some(&pref_op) {
+            for (target_key, dv) in pref_subs {
+                self.defs.entry(target_key).or_insert(dv);
             }
-            resolve_def_rename_fixpoint(
-                &self.defs,
-                &sub_defs_with_pref,
-                &mut probe_map,
-                &mut probe_reserved,
-            );
-            if probe_map.iter().any(|(k, v)| k != v) {
-                remap_local_defs_refs(&mut probe, &probe_map);
-            }
-            existing == &probe
-        });
-
-        let (mut op_schema, op_sub_defs) = if reuse_preferred {
-            (op_with_pref, sub_defs_with_pref)
-        } else {
-            candidate_root_name = self.allocate_name(preferred_op_name);
-            rewrite_root_self_refs(&mut op_schema, &candidate_root_name);
-            for dv in op_sub_defs.values_mut() {
-                rewrite_root_self_refs(dv, &candidate_root_name);
-            }
-            (op_schema, op_sub_defs)
-        };
-
-        // Build collision-free rename table for `op_sub_defs` against existing `self.defs`
-        // (and reserve `candidate_root_name` so no helper def collides with the op root).
-        let mut rename_map: BTreeMap<String, String> = op_sub_defs
-            .keys()
-            .map(|dk| (dk.clone(), dk.clone()))
-            .collect();
-        let mut reserved: BTreeSet<String> = self.defs.keys().cloned().collect();
-        reserved.insert(candidate_root_name.clone());
-        for dk in op_sub_defs.keys() {
-            if dk == &candidate_root_name {
-                let mut n = 2usize;
-                let fresh = loop {
-                    let cand = format!("{dk}{n}");
-                    if !reserved.contains(&cand) {
-                        break cand;
-                    }
-                    n += 1;
-                };
-                reserved.insert(fresh.clone());
-                rename_map.insert(dk.clone(), fresh);
-            } else {
-                reserved.insert(dk.clone());
-            }
-        }
-        resolve_def_rename_fixpoint(&self.defs, &op_sub_defs, &mut rename_map, &mut reserved);
-
-        let needs_rewrite = rename_map.iter().any(|(k, v)| k != v);
-        if needs_rewrite {
-            remap_local_defs_refs(&mut op_schema, &rename_map);
-        }
-        for (dk, mut dv) in op_sub_defs {
-            if needs_rewrite {
-                remap_local_defs_refs(&mut dv, &rename_map);
-            }
-            let target_key = rename_map[&dk].clone();
-            self.defs.entry(target_key).or_insert(dv);
-        }
-
-        if reuse_preferred {
             return preferred_op_name.to_string();
         }
-        self.defs.insert(candidate_root_name.clone(), op_schema);
-        candidate_root_name
+
+        let op_key = self.allocate_name(preferred_op_name);
+        let (final_op, final_subs) = if op_key == preferred_op_name {
+            (pref_op, pref_subs)
+        } else {
+            prepare_op_for_root_name(&self.defs, &op_schema, &op_sub_defs, &op_key)
+        };
+        for (target_key, dv) in final_subs {
+            self.defs.entry(target_key).or_insert(dv);
+        }
+        self.defs.insert(op_key.clone(), final_op);
+        op_key
     }
+}
+
+/// Remap `op_sub_defs` against `existing_defs` (reserving `target_root_name`) and apply
+/// `remap_local_defs_refs` BEFORE `rewrite_root_self_refs`, returning the prepared root schema
+/// and `(target_key, prepared_def)` entries.
+fn prepare_op_for_root_name(
+    existing_defs: &Map<String, Value>,
+    op_schema: &Value,
+    op_sub_defs: &Map<String, Value>,
+    target_root_name: &str,
+) -> (Value, Vec<(String, Value)>) {
+    let mut rename_map: BTreeMap<String, String> = op_sub_defs
+        .keys()
+        .map(|dk| (dk.clone(), dk.clone()))
+        .collect();
+    // Reserve EVERY existing key, `target_root_name`, AND every incoming `op_sub_defs` key up
+    // front so renaming a colliding helper (e.g. `Checkout` -> `Checkout2`) can never clobber
+    // another incoming helper already named `Checkout2`.
+    let mut reserved: BTreeSet<String> = existing_defs.keys().cloned().collect();
+    reserved.insert(target_root_name.to_string());
+    reserved.extend(op_sub_defs.keys().cloned());
+    for dk in op_sub_defs.keys() {
+        if dk == target_root_name {
+            let mut n = 2usize;
+            let fresh = loop {
+                let cand = format!("{dk}{n}");
+                if !reserved.contains(&cand) {
+                    break cand;
+                }
+                n += 1;
+            };
+            reserved.insert(fresh.clone());
+            rename_map.insert(dk.clone(), fresh);
+        }
+    }
+    resolve_def_rename_fixpoint(
+        existing_defs,
+        op_sub_defs,
+        target_root_name,
+        &mut rename_map,
+        &mut reserved,
+    );
+
+    let needs_rewrite = rename_map.iter().any(|(k, v)| k != v);
+    let mut prepared_op = op_schema.clone();
+    if needs_rewrite {
+        remap_local_defs_refs(&mut prepared_op, &rename_map);
+    }
+    rewrite_root_self_refs(&mut prepared_op, target_root_name);
+
+    let mut prepared_subs = Vec::with_capacity(op_sub_defs.len());
+    for (dk, dv) in op_sub_defs {
+        let mut cloned = dv.clone();
+        if needs_rewrite {
+            remap_local_defs_refs(&mut cloned, &rename_map);
+        }
+        rewrite_root_self_refs(&mut cloned, target_root_name);
+        prepared_subs.push((rename_map[dk].clone(), cloned));
+    }
+    (prepared_op, prepared_subs)
 }
 
 fn resolve_def_rename_fixpoint(
     existing_defs: &Map<String, Value>,
     op_sub_defs: &Map<String, Value>,
+    target_root_name: &str,
     rename_map: &mut BTreeMap<String, String>,
     reserved: &mut BTreeSet<String>,
 ) {
@@ -965,6 +1028,7 @@ fn resolve_def_rename_fixpoint(
             if let Some(existing) = existing_defs.get(dk) {
                 let mut candidate = dv.clone();
                 remap_local_defs_refs(&mut candidate, rename_map);
+                rewrite_root_self_refs(&mut candidate, target_root_name);
                 if existing != &candidate {
                     let mut n = 2usize;
                     let fresh = loop {
@@ -1094,6 +1158,7 @@ fn build_method_input_schema(
     component_schemas: &Map<String, Value>,
     template_source: &str,
     base_config: &SchemaBaseConfig<'_>,
+    activation: &CapabilityActivation,
     bundle: &LayeredTypesBundle,
     active_exts: &[&str],
     options: &GenerateMcpOptions,
@@ -1123,6 +1188,7 @@ fn build_method_input_schema(
                 component_schemas,
                 template_source,
                 base_config,
+                activation,
                 bundle,
                 active_exts,
                 req_suffix,
@@ -1156,6 +1222,7 @@ fn build_method_output_schema(
     component_schemas: &Map<String, Value>,
     template_source: &str,
     base_config: &SchemaBaseConfig<'_>,
+    activation: &CapabilityActivation,
     bundle: &LayeredTypesBundle,
     active_exts: &[&str],
 ) -> Result<Option<Value>, CodegenError> {
@@ -1169,6 +1236,7 @@ fn build_method_output_schema(
         component_schemas,
         template_source,
         base_config,
+        activation,
         bundle,
         active_exts,
         None,
@@ -1194,7 +1262,15 @@ fn build_method_output_schema(
             let only_ref_and_annotations = bound_obj.keys().all(|k| {
                 matches!(
                     k.as_str(),
-                    "$ref" | "description" | "title" | "default" | "examples" | "deprecated"
+                    "$ref"
+                        | "description"
+                        | "title"
+                        | "default"
+                        | "examples"
+                        | "deprecated"
+                        | "readOnly"
+                        | "writeOnly"
+                        | "$comment"
                 )
             });
             if !only_ref_and_annotations || visited_roots.contains(&root_ref_name) {
@@ -1219,6 +1295,51 @@ fn build_method_output_schema(
             }
         }
         bound = Value::Object(target_obj);
+    }
+
+    // If root STILL carries `$ref` alongside constraint siblings, lift `$ref` into `allOf`
+    // while keeping evaluation-sensitive closure keywords (`unevaluatedProperties`,
+    // `unevaluatedItems`, `additionalProperties`) at the root scope so they still observe
+    // properties evaluated by `$ref` and sibling `properties` per Draft 2020-12.
+    if let Some(bound_obj) = bound.as_object_mut() {
+        if let Some(ref_val) = bound_obj.remove("$ref") {
+            let mut branch_siblings = Map::new();
+            let mut existing_all_of: Option<Vec<Value>> = None;
+            let keys: Vec<String> = bound_obj.keys().cloned().collect();
+            for k in keys {
+                let keep_at_root = matches!(
+                    k.as_str(),
+                    "$defs"
+                        | "description"
+                        | "title"
+                        | "default"
+                        | "examples"
+                        | "deprecated"
+                        | "readOnly"
+                        | "writeOnly"
+                        | "$comment"
+                        | "unevaluatedProperties"
+                        | "unevaluatedItems"
+                );
+                if k == "allOf" {
+                    if let Some(Value::Array(arr)) = bound_obj.remove(&k) {
+                        existing_all_of = Some(arr);
+                    }
+                } else if !keep_at_root {
+                    if let Some(v) = bound_obj.remove(&k) {
+                        branch_siblings.insert(k, v);
+                    }
+                }
+            }
+            let mut branches = vec![json!({ "$ref": ref_val })];
+            if let Some(prev) = existing_all_of {
+                branches.extend(prev);
+            }
+            if !branch_siblings.is_empty() {
+                branches.push(Value::Object(branch_siblings));
+            }
+            bound_obj.insert("allOf".to_string(), Value::Array(branches));
+        }
     }
 
     if !unwrapped_roots.is_empty() {
@@ -1331,6 +1452,7 @@ fn bind_openrpc_child_value(
     component_schemas: &Map<String, Value>,
     template_source: &str,
     base_config: &SchemaBaseConfig<'_>,
+    activation: &CapabilityActivation,
     bundle: &LayeredTypesBundle,
     active_exts: &[&str],
     req_suffix: Option<&str>,
@@ -1349,6 +1471,7 @@ fn bind_openrpc_child_value(
                         component_schemas,
                         template_source,
                         base_config,
+                        activation,
                         bundle,
                         active_exts,
                         req_suffix,
@@ -1370,6 +1493,7 @@ fn bind_openrpc_child_value(
         component_schemas,
         template_source,
         base_config,
+        activation,
         bundle,
         active_exts,
         req_suffix,
@@ -1385,6 +1509,7 @@ fn bind_openrpc_schema(
     component_schemas: &Map<String, Value>,
     template_source: &str,
     base_config: &SchemaBaseConfig<'_>,
+    activation: &CapabilityActivation,
     bundle: &LayeredTypesBundle,
     active_exts: &[&str],
     req_suffix: Option<&str>,
@@ -1395,8 +1520,16 @@ fn bind_openrpc_schema(
     match val {
         Value::Object(obj) => {
             if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
-                if let Some(comp_key) = ref_str.strip_prefix("#/components/schemas/") {
-                    let Some(comp_val) = component_schemas.get(comp_key) else {
+                let decoded_frag = ref_str
+                    .strip_prefix('#')
+                    .map(compact::percent_decode_fragment);
+                if decoded_frag
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("/components/schemas/"))
+                {
+                    let Some((comp_key, comp_val)) =
+                        resolve_component_ref(ref_str, component_schemas)
+                    else {
                         return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
                             message: format!(
                                 "OpenRPC template '{template_source}' references missing component schema '{ref_str}'"
@@ -1406,14 +1539,12 @@ fn bind_openrpc_schema(
                     // Register component def name BEFORE descending so recursive component schemas
                     // produce a valid local `#/$defs/<name>` cycle and all sibling keywords beside
                     // `$ref` (e.g. `required`, `description`) are preserved!
-                    let def_name = if let Some(existing) = table.component_names.get(comp_key) {
+                    let def_name = if let Some(existing) = table.component_names.get(&comp_key) {
                         existing.clone()
                     } else {
-                        let desired = format!("Component{}", to_pascal_case(comp_key));
+                        let desired = format!("Component{}", to_pascal_case(&comp_key));
                         let name = table.allocate_name(&desired);
-                        table
-                            .component_names
-                            .insert(comp_key.to_string(), name.clone());
+                        table.component_names.insert(comp_key.clone(), name.clone());
                         // Reserve slot during recursion
                         table.defs.insert(name.clone(), Value::Null);
                         let bound_comp = bind_openrpc_schema(
@@ -1421,6 +1552,7 @@ fn bind_openrpc_schema(
                             component_schemas,
                             template_source,
                             base_config,
+                            activation,
                             bundle,
                             active_exts,
                             req_suffix,
@@ -1449,6 +1581,7 @@ fn bind_openrpc_schema(
                                     component_schemas,
                                     template_source,
                                     base_config,
+                                    activation,
                                     bundle,
                                     active_exts,
                                     req_suffix,
@@ -1461,12 +1594,35 @@ fn bind_openrpc_schema(
                     }
                     return Ok(Value::Object(out));
                 } else if !ref_str.starts_with('#') {
-                    let op_name =
+                    let file_part = ref_str.split('#').next().unwrap_or("");
+                    let resolved_src =
+                        resolve_template_ref_source(template_source, file_part, base_config);
+                    let is_error_response =
+                        extract_file_stem(file_part).as_deref() == Some("error_response");
+                    let is_aux_path = is_auxiliary_type_ref(file_part, resolved_src.as_deref())
+                        && !is_error_response;
+                    let matches_active_cap = is_error_response
+                        || activation.active_sources.is_empty()
+                        || resolved_src
+                            .as_deref()
+                            .is_some_and(|s| activation.active_sources.contains(s))
+                        || activation.active_sources.contains(file_part);
+
+                    let bundle_op = if !is_aux_path && matches_active_cap {
+                        resolve_bundle_op_target(ref_str, req_suffix, &bundle.base.defs)
+                    } else {
+                        None
+                    };
+                    let fallback_name =
                         resolve_external_ref_target(ref_str, req_suffix, &bundle.base.defs);
-                    let registered_name = if let Some(composed) =
-                        compose_layered_op_schema(bundle, &op_name, active_exts)
+                    let registered_name = if let Some(composed) = bundle_op
+                        .as_deref()
+                        .and_then(|op| compose_layered_op_schema(bundle, op, active_exts))
                     {
-                        table.insert_composed_op(&op_name, composed)
+                        table.insert_composed_op(
+                            bundle_op.as_deref().unwrap_or(&fallback_name),
+                            composed,
+                        )
                     } else {
                         // Load auxiliary external ref (honoring SchemaBaseConfig & bundling its
                         // transitive refs), failing loudly if it cannot be resolved.
@@ -1477,7 +1633,7 @@ fn bind_openrpc_schema(
                             direction,
                             operation,
                         )?;
-                        table.insert_composed_op(&op_name, loaded_ref)
+                        table.insert_composed_op(&fallback_name, loaded_ref)
                     };
                     let mut out = Map::new();
                     out.insert(
@@ -1497,6 +1653,7 @@ fn bind_openrpc_schema(
                                     component_schemas,
                                     template_source,
                                     base_config,
+                                    activation,
                                     bundle,
                                     active_exts,
                                     req_suffix,
@@ -1521,6 +1678,7 @@ fn bind_openrpc_schema(
                         component_schemas,
                         template_source,
                         base_config,
+                        activation,
                         bundle,
                         active_exts,
                         req_suffix,
@@ -1540,6 +1698,7 @@ fn bind_openrpc_schema(
                     component_schemas,
                     template_source,
                     base_config,
+                    activation,
                     bundle,
                     active_exts,
                     req_suffix,
@@ -1586,13 +1745,13 @@ fn load_template_external_ref(
         crate::loader::bundle_refs_remote(&mut loaded, &resolved)?;
     } else {
         let base_dir = Path::new(&resolved).parent().unwrap_or(Path::new("."));
-        if let (Some(local_base), Some(remote_base)) =
-            (base_config.local_base, base_config.remote_base)
-        {
-            bundle_refs_with_url_mapping(&mut loaded, base_dir, local_base, remote_base)?;
-        } else {
-            bundle_refs(&mut loaded, base_dir)?;
-        }
+        let mapping = match (base_config.local_base, base_config.remote_base) {
+            (Some(local_base), Some(remote_base)) => {
+                Some((local_base.to_path_buf(), remote_base.to_string()))
+            }
+            _ => None,
+        };
+        bundle_refs_contained(&mut loaded, base_dir, base_config.local_base, mapping)?;
     }
 
     // Resolve UCP directional annotations over the full bundled resource BEFORE extracting
@@ -1634,7 +1793,9 @@ fn load_template_external_ref(
     let export_input = if let Some(frag_str) = frag {
         if let Some(doc_obj) = resolved_doc.as_object_mut() {
             let inner_id = match doc_obj.get("$id").and_then(Value::as_str) {
-                Some(existing) if url::Url::parse(existing).is_ok() => existing.to_string(),
+                Some(existing) if url::Url::parse(existing).is_ok() => {
+                    existing.strip_suffix('#').unwrap_or(existing).to_string()
+                }
                 _ => {
                     let synthetic = "https://ucp-schema.invalid/aux/resource.json".to_string();
                     doc_obj.insert("$id".to_string(), Value::String(synthetic.clone()));
@@ -1696,6 +1857,28 @@ fn method_directional_suffix(method_name: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Resolve an external `$ref` to a compiled layered bundle operation name ONLY when it has
+/// either no fragment or a simple top-level `#/$defs/<key>` / `#/definitions/<key>` fragment.
+/// Non-`$defs` fragments (such as `#/properties/currency` or `#/title`) return `None` so they
+/// delegate to `load_template_external_ref` (where `export_schema` extracts or fails closed).
+fn resolve_bundle_op_target(
+    ref_str: &str,
+    req_suffix: Option<&str>,
+    base_defs: &BTreeMap<String, Value>,
+) -> Option<String> {
+    if let Some((_, raw_frag)) = ref_str.split_once('#') {
+        let decoded = compact::percent_decode_fragment(raw_frag);
+        if !decoded.is_empty() {
+            let simple_def_key = decoded
+                .strip_prefix("/$defs/")
+                .or_else(|| decoded.strip_prefix("/definitions/"))
+                .filter(|k| !k.is_empty() && !k.contains('/'));
+            simple_def_key?;
+        }
+    }
+    Some(resolve_external_ref_target(ref_str, req_suffix, base_defs))
 }
 
 fn resolve_external_ref_target(
@@ -1846,5 +2029,60 @@ mod tests {
             "two": { "node": { "value": 1, "next": { "value": "bad" } }, "leaf": 3 }
         })));
         assert!(!validator.is_valid(&json!({ "two": { "leaf": "bad" } })));
+    }
+
+    #[test]
+    fn tool_def_table_keeps_root_self_ref_distinct_from_colliding_helper() {
+        let mut table = ToolDefTable::new();
+        let op = json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": {
+                "value": { "$ref": "#/$defs/Root" },
+                "next": { "$ref": "#" }
+            },
+            "$defs": {
+                "Root": { "type": "integer" }
+            }
+        });
+        let key = table.insert_composed_op("Root", op);
+        let root = json!({
+            "type": "object",
+            "properties": { "item": { "$ref": format!("#/$defs/{key}") } },
+            "$defs": table.defs
+        });
+        let validator = jsonschema::draft202012::new(&root).expect("schema must compile");
+        assert!(validator.is_valid(&json!({ "item": { "value": 1, "next": { "value": 2 } } })));
+        assert!(!validator.is_valid(&json!({ "item": { "value": 1, "next": 99 } })));
+        assert!(!validator.is_valid(&json!({ "item": { "value": "bad" } })));
+    }
+
+    #[test]
+    fn tool_def_table_reserves_all_incoming_helpers_before_renaming() {
+        let mut table = ToolDefTable::new();
+        let op = json!({
+            "type": "object",
+            "properties": {
+                "first": { "$ref": "#/$defs/Checkout" },
+                "second": { "$ref": "#/$defs/Checkout2" },
+                "next": { "$ref": "#" }
+            },
+            "$defs": {
+                "Checkout": { "type": "integer" },
+                "Checkout2": { "type": "string" }
+            }
+        });
+        let key = table.insert_composed_op("Checkout", op);
+        let root = json!({
+            "type": "object",
+            "properties": { "c": { "$ref": format!("#/$defs/{key}") } },
+            "$defs": table.defs
+        });
+        let v = jsonschema::draft202012::new(&root).expect("schema must compile");
+        assert!(v.is_valid(
+            &json!({ "c": { "first": 1, "second": "ok", "next": { "second": "ok2" } } })
+        ));
+        assert!(!v.is_valid(&json!({ "c": { "second": 42 } })));
+        assert!(!v.is_valid(&json!({ "c": { "first": "bad" } })));
     }
 }

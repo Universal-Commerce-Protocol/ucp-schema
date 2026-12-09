@@ -1272,3 +1272,240 @@ fn auxiliary_resource_identity_shadowed_defs_alias_chains_untyped_outputs_and_se
         "non-schema scalar fragment target must fail closed"
     );
 }
+
+#[test]
+fn mcp_guards_fragment_stem_misbinding_output_siblings_and_template_path_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let (schemas, profile) = write_synthetic_mcp_fixture(&mirror);
+    let types_dir = schemas.join("shopping/types");
+    std::fs::create_dir_all(&types_dir).unwrap();
+
+    // Outside files that MUST NOT be readable via `../../../...` escape from `--schema-local-base`.
+    let outside_types = tmp.path().join("types");
+    std::fs::create_dir_all(&outside_types).unwrap();
+    std::fs::write(
+        outside_types.join("outside.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": { "secret": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Auxiliary file colliding in filename stem with capability `checkout.json`.
+    std::fs::write(
+        types_dir.join("checkout.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["aux_tag"],
+            "properties": { "aux_tag": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let openrpc_path = mirror.join("services/shopping/mcp.openrpc.json");
+    let base_openrpc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&openrpc_path).unwrap()).unwrap();
+
+    // 1. Stem-colliding `types/checkout.json` binds to auxiliary schema (NOT capability Checkout),
+    //    and outputSchema with `$ref` + `readOnly`/`required` siblings emits root `type: "object"`.
+    let mut good_openrpc = base_openrpc.clone();
+    good_openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "probe_aux_and_siblings",
+        "params": [
+            { "name": "checkout", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json" } },
+            { "name": "aux_checkout", "required": true, "schema": { "$ref": "../../schemas/shopping/types/checkout.json" } }
+        ],
+        "result": {
+            "name": "result",
+            "schema": {
+                "$ref": "../../schemas/shopping/types/checkout.json",
+                "readOnly": true,
+                "required": ["extra_marker"],
+                "properties": { "extra_marker": { "type": "string" } },
+                "unevaluatedProperties": false
+            }
+        }
+    }));
+    // #8 + #9: RFC 6901 component pointer (`Foo%2Fproperties%2Fx` -> `Foo.properties.x` integer,
+    // NOT `"Foo/properties/x"` string) AND escaped component activation (`a~1b`).
+    good_openrpc["components"]["schemas"]["Foo"] = json!({
+        "type": "object",
+        "properties": { "x": { "type": "integer" } }
+    });
+    good_openrpc["components"]["schemas"]["Foo/properties/x"] = json!({
+        "type": "string"
+    });
+    good_openrpc["components"]["schemas"]["a/b"] = json!({
+        "$ref": "../../schemas/shopping/checkout.json"
+    });
+    good_openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "probe_component_pointers",
+        "params": [
+            { "name": "cap", "required": false, "schema": { "$ref": "#/components/schemas/a~1b" } },
+            { "name": "escaped_str", "required": false, "schema": { "$ref": "#/components/schemas/Foo~1properties~1x" } },
+            { "name": "val", "required": true, "schema": { "$ref": "#/components/schemas/Foo%2Fproperties%2Fx" } }
+        ],
+        "result": {
+            "name": "result",
+            "schema": {
+                "$ref": "../../schemas/shopping/types/checkout.json",
+                "properties": { "aux_tag": { "type": "string" }, "extra": { "type": "string" } },
+                "required": ["extra"],
+                "additionalProperties": false
+            }
+        }
+    }));
+    std::fs::write(
+        &openrpc_path,
+        serde_json::to_string_pretty(&good_openrpc).unwrap(),
+    )
+    .unwrap();
+
+    for compact in [true, false] {
+        let doc = generate_mcp(
+            &GenerateMcpOptions::from_profile(profile.to_str().unwrap())
+                .schema_local_base(&mirror)
+                .schema_remote_base("https://example.org/2026-08-25")
+                .include_output_schemas(true)
+                .compact(compact),
+        )
+        .unwrap();
+        let probe = doc
+            .tools
+            .iter()
+            .find(|t| t.name == "probe_aux_and_siblings")
+            .unwrap();
+        let v_in = jsonschema::draft202012::new(&probe.input_schema).unwrap();
+        assert!(v_in.is_valid(&json!({ "aux_checkout": { "aux_tag": "ok" } })));
+        assert!(
+            !v_in.is_valid(&json!({ "aux_checkout": { "currency": "USD" } })),
+            "types/checkout.json must NOT misbind to capability Checkout (compact={compact})"
+        );
+        let out = probe.output_schema.as_ref().unwrap();
+        assert!(
+            out.get("$ref").is_none(),
+            "outputSchema with constraint siblings must not leave bare root $ref (compact={compact}): {out}"
+        );
+        assert_eq!(out.get("type"), Some(&json!("object")));
+        let v_out = jsonschema::draft202012::new(out).unwrap();
+        assert!(
+            v_out.is_valid(&json!({ "aux_tag": "ok", "extra_marker": "x" })),
+            "unevaluatedProperties:false must see evaluated properties from $ref target (compact={compact}): {out}"
+        );
+        assert!(!v_out.is_valid(&json!({ "aux_tag": "ok", "extra_marker": "x", "unknown": 1 })));
+        assert!(!v_out.is_valid(&json!({ "aux_tag": "ok" })));
+
+        // #8 + #9: escaped component activates method and `%2F` navigates Foo.properties.x (integer).
+        let comp_probe = doc
+            .tools
+            .iter()
+            .find(|t| t.name == "probe_component_pointers")
+            .expect("escaped component #/components/schemas/a~1b must activate method");
+        let v_comp = jsonschema::draft202012::new(&comp_probe.input_schema).unwrap();
+        assert!(v_comp.is_valid(&json!({ "escaped_str": "hello", "val": 7 })));
+        assert!(
+            !v_comp.is_valid(&json!({ "escaped_str": "hello", "val": "string-must-fail" })),
+            "#/components/schemas/Foo%2Fproperties%2Fx must resolve to Foo.properties.x (integer) even when Foo~1properties~1x was bound first"
+        );
+        assert!(!v_comp.is_valid(&json!({ "escaped_str": 7, "val": 7 })));
+        let comp_out = comp_probe.output_schema.as_ref().unwrap();
+        let v_comp_out = jsonschema::draft202012::new(comp_out).unwrap();
+        assert!(
+            v_comp_out.is_valid(&json!({ "aux_tag": "ok", "extra": "x" })),
+            "additionalProperties:false beside properties must stay in same subschema (compact={compact}): {comp_out}"
+        );
+        assert!(!v_comp_out.is_valid(&json!({ "aux_tag": "ok", "extra": "x", "bad": 1 })));
+    }
+
+    // 4. Transitive `file://` reference inside an auxiliary schema escaping `--schema-local-base`
+    //    must be rejected at retrieval time!
+    let outside_url = url::Url::from_file_path(outside_types.join("outside.json"))
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        types_dir.join("transitive_escape.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": { "leaked": { "$ref": outside_url } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut trans_openrpc = base_openrpc.clone();
+    trans_openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "probe_transitive_escape",
+        "params": [
+            { "name": "checkout", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json" } },
+            { "name": "aux", "required": false, "schema": { "$ref": "../../schemas/shopping/types/transitive_escape.json" } }
+        ]
+    }));
+    std::fs::write(
+        &openrpc_path,
+        serde_json::to_string_pretty(&trans_openrpc).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        generate_mcp(
+            &GenerateMcpOptions::from_profile(profile.to_str().unwrap())
+                .schema_local_base(&mirror)
+                .schema_remote_base("https://example.org/2026-08-25")
+        )
+        .is_err(),
+        "transitive file:// ref escaping --schema-local-base must be rejected"
+    );
+
+    // 2. Non-$defs fragment `#/title` on capability `checkout.json` must fail closed (NOT bind Checkout).
+    let mut frag_openrpc = base_openrpc.clone();
+    frag_openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "probe_bad_cap_frag",
+        "params": [
+            { "name": "checkout", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json" } },
+            { "name": "bad", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json#/title" } }
+        ]
+    }));
+    std::fs::write(
+        &openrpc_path,
+        serde_json::to_string_pretty(&frag_openrpc).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        generate_mcp(
+            &GenerateMcpOptions::from_profile(profile.to_str().unwrap())
+                .schema_local_base(&mirror)
+                .schema_remote_base("https://example.org/2026-08-25")
+        )
+        .is_err(),
+        "checkout.json#/title must fail closed instead of binding Checkout"
+    );
+
+    // 3. Relative traversal escaping `--schema-local-base` (`../../../types/outside.json`) must be rejected.
+    let mut escape_openrpc = base_openrpc;
+    escape_openrpc["methods"].as_array_mut().unwrap().push(json!({
+        "name": "probe_escape",
+        "params": [
+            { "name": "checkout", "required": false, "schema": { "$ref": "../../schemas/shopping/checkout.json" } },
+            { "name": "esc", "required": false, "schema": { "$ref": "../../../types/outside.json" } }
+        ]
+    }));
+    std::fs::write(
+        &openrpc_path,
+        serde_json::to_string_pretty(&escape_openrpc).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        generate_mcp(
+            &GenerateMcpOptions::from_profile(profile.to_str().unwrap())
+                .schema_local_base(&mirror)
+                .schema_remote_base("https://example.org/2026-08-25")
+        )
+        .is_err(),
+        "relative $ref escaping --schema-local-base must be rejected"
+    );
+}

@@ -147,6 +147,14 @@ pub fn ref_to_def_name(ref_str: &str, parent_name: Option<&str>) -> String {
 /// Strip UCP-specific authoring keywords and root metadata from a schema AST while
 /// preserving instance-data payloads (`const`, `enum`, `default`, `examples`).
 pub fn strip_ucp_keywords(value: &mut Value) {
+    strip_ucp_keywords_inner(value, &BTreeSet::new(), false);
+}
+
+pub(crate) fn strip_ucp_keywords_for_delta(value: &mut Value, inherited_props: &BTreeSet<String>) {
+    strip_ucp_keywords_inner(value, inherited_props, true);
+}
+
+fn strip_ucp_keywords_inner(value: &mut Value, inherited_props: &BTreeSet<String>, is_delta: bool) {
     if let Some(root) = value.as_object_mut() {
         if root
             .get("version")
@@ -188,7 +196,13 @@ pub fn strip_ucp_keywords(value: &mut Value) {
 
     if let Some(root) = value.as_object_mut() {
         clean_vacuous_anyof(root);
-        prune_dangling_required(root, &BTreeSet::new(), false);
+        // On `1 + N` layered delta slices, `resolve()` has already removed any delta-omitted
+        // fields from `required`, while remaining non-local `required` entries (at root OR
+        // inside nested object/allOf/if-then overlays) target base-owned properties that live
+        // in `base/types.json`. Skip pruning non-local required names on delta slices.
+        if !is_delta {
+            prune_dangling_required(root, inherited_props, false);
+        }
     }
 }
 
@@ -437,8 +451,31 @@ pub fn normalize_dto_openness_and_formats(value: &mut Value) {
 /// `"additionalProperties": true` on object schemas that omit `"additionalProperties"`
 /// to preserve UCP's open-world property semantics.
 pub fn normalize_def_schema(schema: &Value, current_def: &str, parent_name: Option<&str>) -> Value {
+    normalize_def_schema_inner(schema, current_def, parent_name, &BTreeSet::new(), false)
+}
+
+pub(crate) fn normalize_def_schema_with_inherited_props(
+    schema: &Value,
+    current_def: &str,
+    parent_name: Option<&str>,
+    inherited_props: &BTreeSet<String>,
+) -> Value {
+    normalize_def_schema_inner(schema, current_def, parent_name, inherited_props, true)
+}
+
+fn normalize_def_schema_inner(
+    schema: &Value,
+    current_def: &str,
+    parent_name: Option<&str>,
+    inherited_props: &BTreeSet<String>,
+    is_delta: bool,
+) -> Value {
     let mut val = schema.clone();
-    strip_ucp_keywords(&mut val);
+    if is_delta {
+        strip_ucp_keywords_for_delta(&mut val, inherited_props);
+    } else {
+        strip_ucp_keywords(&mut val);
+    }
     normalize_dto_openness_and_formats(&mut val);
     distribute_properties_in_bare_anyof(&mut val);
     normalize_scalar_or_array_unions(&mut val);
@@ -531,9 +568,30 @@ pub(crate) fn slice_single_request_schema(
     suffix: &str,
     op: &str,
 ) -> Result<(String, Value), ResolveError> {
+    slice_single_request_schema_with_inherited_props(
+        raw_schema,
+        base_name,
+        suffix,
+        op,
+        &BTreeSet::new(),
+    )
+}
+
+fn slice_single_request_schema_with_inherited_props(
+    raw_schema: &Value,
+    base_name: &str,
+    suffix: &str,
+    op: &str,
+    inherited_props: &BTreeSet<String>,
+) -> Result<(String, Value), ResolveError> {
     let resolved = resolve(raw_schema, &ResolveOptions::new(Direction::Request, op))?;
     let slice_name = format!("{base_name}{suffix}");
-    let mut normalized = normalize_def_schema(&resolved, &slice_name, Some(base_name));
+    let mut normalized = normalize_def_schema_with_inherited_props(
+        &resolved,
+        &slice_name,
+        Some(base_name),
+        inherited_props,
+    );
     update_request_slice_metadata(&mut normalized, &slice_name, base_name, op);
     Ok((slice_name, normalized))
 }
@@ -562,6 +620,46 @@ pub(crate) fn slice_directional_schemas_with_complete(
         &ResolveOptions::new(Direction::Response, "read"),
     )?;
     let resp_normalized = normalize_def_schema(&resp_resolved, base_name, Some(base_name));
+    out.push((base_name.to_string(), resp_normalized));
+
+    Ok(out)
+}
+
+pub(crate) fn slice_delta_directional_schemas_with_complete(
+    raw_schema: &Value,
+    base_name: &str,
+    include_complete: bool,
+    base_props_by_slice: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<Vec<(String, Value)>, ResolveError> {
+    let empty_props = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut req_ops = vec![("CreateRequest", "create"), ("UpdateRequest", "update")];
+    if include_complete {
+        req_ops.push(("CompleteRequest", "complete"));
+    }
+
+    for (suffix, op) in req_ops {
+        let slice_key = format!("{base_name}{suffix}");
+        let inherited = base_props_by_slice.get(&slice_key).unwrap_or(&empty_props);
+        let (slice_name, normalized) = slice_single_request_schema_with_inherited_props(
+            raw_schema, base_name, suffix, op, inherited,
+        )?;
+        if is_non_empty_delta_slice(&normalized) {
+            out.push((slice_name, normalized));
+        }
+    }
+
+    let resp_resolved = resolve(
+        raw_schema,
+        &ResolveOptions::new(Direction::Response, "read"),
+    )?;
+    let resp_inherited = base_props_by_slice.get(base_name).unwrap_or(&empty_props);
+    let resp_normalized = normalize_def_schema_with_inherited_props(
+        &resp_resolved,
+        base_name,
+        Some(base_name),
+        resp_inherited,
+    );
     out.push((base_name.to_string(), resp_normalized));
 
     Ok(out)
@@ -612,6 +710,70 @@ fn is_non_empty_request_slice(val: &Value) -> bool {
         .iter()
         .any(|k| obj.get(*k).is_some_and(is_non_empty_request_slice));
     has_props || has_composition || has_ref || has_nested
+}
+
+/// For `1 + N` layered delta capability slices (where base-owned properties live in
+/// `base/types.json`), retain any slice carrying non-vacuous constraints — including
+/// `required`, `dependentRequired`, `if`/`then`, `not`, `minProperties`, or boolean `false`.
+fn is_non_empty_delta_slice(val: &Value) -> bool {
+    if val == &Value::Bool(false) {
+        return true;
+    }
+    if is_non_empty_request_slice(val) {
+        return true;
+    }
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let has_composition = ["allOf", "oneOf", "anyOf", "prefixItems"].iter().any(|k| {
+        obj.get(*k)
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(is_non_empty_delta_slice))
+    });
+    let has_nested = [
+        "additionalProperties",
+        "items",
+        "unevaluatedProperties",
+        "if",
+        "then",
+        "else",
+    ]
+    .iter()
+    .any(|k| obj.get(*k).is_some_and(is_non_empty_delta_slice));
+    // `not: {}` and `not: true` reject every instance; only `not: false` is vacuous.
+    let has_non_vacuous_not = obj.get("not").is_some_and(|v| v != &Value::Bool(false));
+    let has_object_constraints = has_non_vacuous_not
+        || obj
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty())
+        || obj
+            .get("dependentRequired")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || obj
+            .get("dependentSchemas")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || obj
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || [
+            "minProperties",
+            "maxProperties",
+            "propertyNames",
+            "enum",
+            "const",
+            "pattern",
+            "minimum",
+            "maximum",
+            "minItems",
+            "maxItems",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k));
+    has_composition || has_nested || has_object_constraints
 }
 
 pub(crate) fn update_request_slice_metadata(

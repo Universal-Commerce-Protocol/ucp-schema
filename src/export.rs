@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use referencing::{uri, Draft, Registry, Resolver, Retrieve, Uri};
 use serde_json::{Map, Value};
-use url::Url;
 
 use crate::error::ResolveError;
 
@@ -91,20 +90,25 @@ pub fn export_schema(schema: &Value) -> Result<Value, ResolveError> {
 }
 
 fn prepare_source(schema: &Value) -> Result<(Value, String), ResolveError> {
-    let fallback = Url::parse(EXPORT_BASE).expect("static export base URI is valid");
-    let mut root = match schema.get("$id").and_then(Value::as_str) {
-        Some(id) => Url::parse(id)
-            .or_else(|_| fallback.join(id))
+    let fallback = uri::from_str(EXPORT_BASE).expect("static export base URI is valid");
+    let root = match schema.get("$id").and_then(Value::as_str) {
+        Some(id) => uri::resolve_against(&fallback.borrow(), id)
             .map_err(|error| export_error(format!("invalid root $id {id:?}: {error}")))?,
         None => fallback,
     };
-    if root.fragment().is_some_and(|fragment| !fragment.is_empty()) {
+    if root
+        .fragment()
+        .is_some_and(|fragment| !fragment.as_str().is_empty())
+    {
         return Err(export_error(
             "a Draft 2020-12 $id cannot contain a fragment",
         ));
     }
-    root.set_fragment(None);
-    let root_uri = root.to_string();
+    let root_uri = root
+        .as_str()
+        .strip_suffix('#')
+        .unwrap_or(root.as_str())
+        .to_string();
 
     // The registry and emitted reference graph must agree on one absolute root
     // identity. This replacement is internal; every schema `$id` is removed
@@ -198,6 +202,13 @@ fn lookup_internal_ref<'a>(
                 return Err(export_error(format!(
                     "reachable $ref {reference:?} resolves outside the supplied self-contained document"
                 )));
+            }
+            // A root-relative JSON Pointer jumping into an embedded `$id` subresource can
+            // retain the outer draft while landing inside a non-2020-12 resource; check the
+            // enclosing resource root's `$schema` dialect explicitly.
+            if let Ok(enclosing) = target_resolver.lookup("#") {
+                let (enclosing_root, _, enclosing_draft) = enclosing.into_inner();
+                check_dialect(enclosing_root, enclosing_draft)?;
             }
             Ok((target, target_resolver, target_draft))
         }

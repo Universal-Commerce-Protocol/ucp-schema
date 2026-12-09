@@ -1027,4 +1027,88 @@ fn preserves_deep_pointer_targets_legacy_definitions_percent_encoded_defs_and_ur
         &encoded_slash_cmp,
         &[json!({ "x": 42 }), json!({ "x": "string-must-fail" })],
     );
+
+    // #6A: Deep pointer into non-schema container `#/components/schemas/Foo` referencing `#/$defs/Bar`.
+    let comp_ptr = json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/components/schemas/Foo" } },
+        "components": {
+            "schemas": {
+                "Foo": { "$ref": "#/$defs/Bar" }
+            }
+        },
+        "$defs": {
+            "Bar": { "type": "string", "minLength": 2 }
+        }
+    });
+    let comp_cmp = compact_mcp_schema(&comp_ptr, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &comp_ptr,
+        &comp_cmp,
+        &[json!({ "x": "ok" }), json!({ "x": "a" })],
+    );
+
+    // #6B: Deep pointer into nested `$defs` (`#/$defs/A/$defs/H`) referencing `#/$defs/Node`.
+    let nested_defs = json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/A/$defs/H" } },
+        "$defs": {
+            "A": {
+                "$defs": {
+                    "H": { "$ref": "#/$defs/Node" }
+                }
+            },
+            "Node": {
+                "type": "object",
+                "properties": { "next": { "$ref": "#/$defs/Node" } },
+                "required": ["next"]
+            }
+        }
+    });
+    let nested_cmp = compact_mcp_schema(&nested_defs, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(&nested_defs, &nested_cmp, &[json!({ "x": {} }), json!({})]);
+
+    // #6C: Empty `$defs` key `#/$defs/` must survive compaction.
+    let empty_def = json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/" } },
+        "$defs": { "": { "type": "integer", "minimum": 5 } }
+    });
+    let empty_def_cmp = compact_mcp_schema(&empty_def, &CompactOptions::default()).unwrap();
+    assert_validation_equivalent(
+        &empty_def,
+        &empty_def_cmp,
+        &[json!({ "x": 5 }), json!({ "x": 4 })],
+    );
+
+    // #7: URI `$ref` and `$dynamicRef` with JSON Pointer fragments targeting `additionalProperties: true`
+    // must preserve `additionalProperties: true`.
+    let uri_ap = json!({
+        "$id": "https://example.test/root.json",
+        "type": "object",
+        "properties": {
+            "x": { "$ref": "https://example.test/root.json#/additionalProperties" }
+        },
+        "additionalProperties": true
+    });
+    let uri_ap_cmp = compact_mcp_schema(&uri_ap, &CompactOptions::default()).unwrap();
+    assert_eq!(uri_ap_cmp.get("additionalProperties"), Some(&json!(true)));
+    assert_validation_equivalent(
+        &uri_ap,
+        &uri_ap_cmp,
+        &[json!({ "x": 1 }), json!({ "x": "a" })],
+    );
+
+    let dyn_ap = json!({
+        "type": "object",
+        "properties": { "x": { "$dynamicRef": "#/additionalProperties" } },
+        "additionalProperties": true
+    });
+    let dyn_ap_cmp = compact_mcp_schema(&dyn_ap, &CompactOptions::default()).unwrap();
+    assert_eq!(dyn_ap_cmp.get("additionalProperties"), Some(&json!(true)));
+    assert_validation_equivalent(
+        &dyn_ap,
+        &dyn_ap_cmp,
+        &[json!({ "x": 1 }), json!({ "x": "a" })],
+    );
 }

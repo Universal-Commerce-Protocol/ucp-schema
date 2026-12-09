@@ -1649,7 +1649,36 @@ fn generate_types_cli_rejects_layered_out_dir_inside_schema_dir() {
             ])
             .assert()
             .failure();
+
+        // #13: Dangling symlink pointing to a nonexistent subdirectory inside `--schema-dir` must fail.
+        let dangling = tmp.path().join("dangling_to_inside");
+        std::os::unix::fs::symlink(schemas_dir.join("future_dir"), &dangling).unwrap();
+        cargo_bin_cmd!("ucp-schema")
+            .args([
+                "generate-types",
+                "--schema-dir",
+                schemas_dir.to_str().unwrap(),
+                "--layered",
+                "--out-dir",
+                dangling.to_str().unwrap(),
+            ])
+            .assert()
+            .failure();
     }
+
+    // #13: Ancestor `--out-dir` (`tmp.path()` when `--schema-dir` is `tmp.path()/schemas`)
+    // would write into `tmp.path()/schemas/{base,extensions}` and must be rejected!
+    cargo_bin_cmd!("ucp-schema")
+        .args([
+            "generate-types",
+            "--schema-dir",
+            schemas_dir.to_str().unwrap(),
+            "--layered",
+            "--out-dir",
+            tmp.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
 }
 
 #[test]
@@ -1927,4 +1956,562 @@ fn profile_mode_crawls_helpers_under_parent_extension_keyed_blocks() {
         "profile crawler must load helper referenced inside parent-extension block; defs={:?}",
         vip.defs.keys().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn layered_preserves_base_required_constraint_only_deltas_mixins_siblings_and_exact_extends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas = tmp.path().join("schemas");
+    let shopping = schemas.join("shopping");
+    let types_dir = shopping.join("types");
+    let vendor_dir = schemas.join("vendor/types");
+    fs::create_dir_all(&types_dir).unwrap();
+    fs::create_dir_all(&vendor_dir).unwrap();
+
+    // Base shared Address (in base layer) vs vendor/types/address.json (basename collision).
+    fs::write(
+        types_dir.join("address.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["postal_code"],
+            "properties": { "postal_code": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        vendor_dir.join("address.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["vendor_zone"],
+            "properties": { "vendor_zone": { "type": "integer" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Two independent base capabilities: alpha (with buyer & address) and beta (unrelated).
+    fs::write(
+        shopping.join("alpha.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.alpha",
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "ucp_request": { "create": "omit", "update": "required" } },
+                "buyer": { "type": "string", "ucp_request": { "create": "optional", "update": "optional" } },
+                "addr": { "$ref": "types/address.json" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shopping.join("beta.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.beta",
+            "type": "object",
+            "properties": { "beta_id": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Ext 1: adds base-owned `buyer` to `required` alongside `promo`, references vendor/types/address.json,
+    // and uses a 2-hop local mixin (outer -> inner -> alpha.json).
+    fs::write(
+        shopping.join("ext_one.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.ext_one",
+            "$defs": {
+                "inner": {
+                    "allOf": [
+                        { "$ref": "alpha.json" },
+                        {
+                            "type": "object",
+                            "required": ["buyer", "promo"],
+                            "properties": {
+                                "promo": { "type": "string" },
+                                "vendor_addr": { "$ref": "../vendor/types/address.json" }
+                            }
+                        }
+                    ]
+                },
+                "outer": {
+                    "allOf": [{ "$ref": "#/$defs/inner" }]
+                },
+                "org.example.shopping.alpha": {
+                    "$ref": "#/$defs/outer"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Ext 2: constraint-only delta requiring base-owned `buyer` via Draft 2020-12 `$ref` sibling.
+    fs::write(
+        shopping.join("ext_two.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.ext_two",
+            "$defs": {
+                "org.example.shopping.ext_one": {
+                    "$ref": "alpha.json",
+                    "type": "object",
+                    "required": ["buyer"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Ext 3: 3-level chain (ext_three -> ext_two -> ext_one -> alpha), must NOT leak onto beta!
+    fs::write(
+        shopping.join("ext_three.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.ext_three",
+            "$defs": {
+                "org.example.shopping.ext_two": {
+                    "allOf": [
+                        { "$ref": "alpha.json" },
+                        { "type": "object", "properties": { "tier3": { "type": "boolean" } } }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = generate_layered_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(&schemas)
+            .capabilities(["org.example.shopping.alpha", "org.example.shopping.beta"])
+            .extensions([
+                "org.example.shopping.ext_one",
+                "org.example.shopping.ext_two",
+                "org.example.shopping.ext_three",
+            ]),
+    )
+    .unwrap();
+
+    // #3: Manifest `extends` must NOT over-report unrelated `beta`.
+    assert_eq!(
+        bundle.manifest.extensions["org.example.shopping.ext_one"].extends,
+        vec!["org.example.shopping.alpha".to_string()]
+    );
+    assert!(
+        !bundle.extensions["org.example.shopping.ext_three"]
+            .defs
+            .contains_key("Beta"),
+        "3-level extension chain must NOT leak onto unrelated capability beta"
+    );
+    assert!(
+        bundle.extensions["org.example.shopping.ext_three"]
+            .defs
+            .contains_key("Alpha"),
+        "3-level extension chain must resolve all the way to alpha in --schema-dir mode"
+    );
+
+    // #1 + #2 + #4 on ext_one: base-owned `buyer` stays required on Alpha & AlphaCreateRequest,
+    // zero direct self-cycle (`$ref: "#/$defs/Alpha"`), and vendor/types/address.json stays local
+    // (NOT redirected to `../base/types.json#/$defs/Address`).
+    let ext1 = &bundle.extensions["org.example.shopping.ext_one"];
+    for op in ["Alpha", "AlphaCreateRequest", "AlphaUpdateRequest"] {
+        let reqs = ext1.defs[op]["required"].as_array().unwrap();
+        assert!(
+            reqs.contains(&json!("buyer")) && reqs.contains(&json!("promo")),
+            "{op} must retain base-owned `buyer` in required: {reqs:?}"
+        );
+        let serialized = serde_json::to_string(&ext1.defs[op]).unwrap();
+        assert!(
+            !serialized.contains("\"#/$defs/Alpha\""),
+            "2-hop mixin must not leave direct self-cycle in {op}: {serialized}"
+        );
+    }
+    let ext1_ser = serde_json::to_string(&ext1).unwrap();
+    assert!(
+        ext1_ser.contains("vendor_zone"),
+        "vendor/types/address.json must be hoisted locally instead of redirecting to base Address: {ext1_ser}"
+    );
+    assert!(
+        !ext1_ser.contains("../base/types.json#/$defs/Address"),
+        "vendor/types/address.json must NOT redirect to base Address: {ext1_ser}"
+    );
+
+    // #1 + #2 on ext_two: constraint-only `$ref` sibling delta survives slicing and has no self-cycle.
+    let ext2 = &bundle.extensions["org.example.shopping.ext_two"];
+    for op in ["Alpha", "AlphaCreateRequest", "AlphaUpdateRequest"] {
+        let reqs = ext2.defs[op]["required"].as_array().unwrap();
+        assert!(
+            reqs.contains(&json!("buyer")),
+            "constraint-only delta must survive on {op}: {:?}",
+            ext2.defs[op]
+        );
+        let serialized = serde_json::to_string(&ext2.defs[op]).unwrap();
+        assert!(
+            !serialized.contains("\"#/$defs/Alpha\""),
+            "Draft 2020-12 $ref sibling must not emit direct self-cycle in {op}: {serialized}"
+        );
+    }
+
+    // #5: Stale-file cleanup must NOT delete files outside direct non-symlink `schemas/extensions/*.json`.
+    let out_dir = tmp.path().join("layered_out");
+    write_layered_bundle(&bundle, &out_dir, false).unwrap();
+    let victim = tmp.path().join("victim.json");
+    fs::write(&victim, "{}").unwrap();
+    #[cfg(unix)]
+    {
+        let sym_ext = out_dir.join("schemas/extensions/stale.sym.json");
+        std::os::unix::fs::symlink(&victim, &sym_ext).unwrap();
+        let mut fake_manifest: Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        fake_manifest["extensions"]["stale.sym"] = json!({
+            "path": "schemas/extensions/stale.sym.json",
+            "extends": [],
+            "requires": {},
+            "operations": {}
+        });
+        fake_manifest["extensions"]["stale.base"] = json!({
+            "path": "schemas/base/types.json",
+            "extends": [],
+            "requires": {},
+            "operations": {}
+        });
+        fs::write(
+            out_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&fake_manifest).unwrap(),
+        )
+        .unwrap();
+        write_layered_bundle(&bundle, &out_dir, false).unwrap();
+        assert!(
+            victim.exists(),
+            "stale cleanup must never delete symlink target"
+        );
+        assert!(
+            sym_ext.symlink_metadata().is_ok(),
+            "stale cleanup must skip symlinks in schemas/extensions"
+        );
+        assert!(
+            out_dir.join("schemas/base/types.json").exists(),
+            "stale cleanup must never delete schemas/base/types.json"
+        );
+    }
+}
+
+#[test]
+fn layered_shared_helper_across_bindings_and_cloned_parent_never_mutates_uncovered_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas = tmp.path().join("schemas");
+    let shopping = schemas.join("shopping");
+    let types_dir = shopping.join("types");
+    fs::create_dir_all(&types_dir).unwrap();
+
+    fs::write(
+        types_dir.join("leaf.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["code"],
+            "properties": { "code": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shopping.join("cap_a.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.cap_a",
+            "type": "object",
+            "properties": {
+                "wrapped": {
+                    "type": "object",
+                    "properties": { "leaf": { "$ref": "types/leaf.json" } }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        shopping.join("cap_b.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.cap_b",
+            "type": "object",
+            "properties": { "other": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `parent_helper` is used TWICE across capabilities: once under covered `cap_a.wrapped`,
+    // once under uncovered `cap_b.extra_wrapped`. `parent_helper` references `child_helper`
+    // (which has uses == 1 and extends `types/leaf.json`). Stripping `Leaf` on `cap_a` MUST
+    // clone BOTH `parent_helper` and `child_helper` so `cap_b.extra_wrapped.leaf` STILL
+    // enforces `../base/types.json#/$defs/Leaf` (requiring `code`)!
+    fs::write(
+        shopping.join("shared_ext.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.shared_ext",
+            "$defs": {
+                "child_helper": {
+                    "allOf": [
+                        { "$ref": "types/leaf.json" },
+                        { "type": "object", "properties": { "bonus": { "type": "string" } } }
+                    ]
+                },
+                "parent_helper": {
+                    "type": "object",
+                    "properties": {
+                        "leaf": { "$ref": "#/$defs/child_helper" }
+                    }
+                },
+                "org.example.shopping.cap_a": {
+                    "allOf": [
+                        { "$ref": "cap_a.json" },
+                        { "type": "object", "properties": { "wrapped": { "$ref": "#/$defs/parent_helper" } } }
+                    ]
+                },
+                "org.example.shopping.cap_b": {
+                    "allOf": [
+                        { "$ref": "cap_b.json" },
+                        { "type": "object", "properties": { "extra_wrapped": { "$ref": "#/$defs/parent_helper" } } }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = generate_layered_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(&schemas)
+            .capabilities(["org.example.shopping.cap_a", "org.example.shopping.cap_b"])
+            .extensions(["org.example.shopping.shared_ext"]),
+    )
+    .unwrap();
+
+    let ext = &bundle.extensions["org.example.shopping.shared_ext"];
+    let cap_b_ref = ext.defs["CapB"]["properties"]["extra_wrapped"]["$ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("#/$defs/")
+        .unwrap();
+    let child_ref = ext.defs[cap_b_ref]["properties"]["leaf"]["$ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("#/$defs/")
+        .unwrap();
+    let child_ser = serde_json::to_string(&ext.defs[child_ref]).unwrap();
+    assert!(
+        child_ser.contains("../base/types.json#/$defs/Leaf"),
+        "uncovered cap_b.extra_wrapped.leaf must keep its base Leaf $ref intact: {child_ser}"
+    );
+}
+
+#[test]
+fn layered_preserves_nested_required_not_deltas_mixin_siblings_vendor_pairs_and_rejects_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schemas = tmp.path().join("schemas");
+    let shopping = schemas.join("shopping");
+    let va = schemas.join("vendor_a/types");
+    let vb = schemas.join("vendor_b/types");
+    fs::create_dir_all(&shopping).unwrap();
+    fs::create_dir_all(&va).unwrap();
+    fs::create_dir_all(&vb).unwrap();
+
+    // Two distinct non-base vendor files sharing the exact same basename `address.json`.
+    fs::write(
+        va.join("address.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["a"],
+            "properties": { "a": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        vb.join("address.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["b"],
+            "properties": { "b": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        shopping.join("checkout.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.checkout",
+            "type": "object",
+            "properties": {
+                "buyer": { "type": "string", "ucp_request": { "create": "optional", "update": "optional" } },
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "buyer": { "type": "string" }
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Ext 1: nested required on base-owned `nested.buyer`, N-hop mixin with `$ref` sibling
+    // requiring root `buyer`, AND two non-base vendor files sharing basename `address.json`.
+    fs::write(
+        shopping.join("ext_nested.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.ext_nested",
+            "$defs": {
+                "inner": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "nested": {
+                                    "type": "object",
+                                    "required": ["buyer"],
+                                    "properties": { "promo": { "type": "string" } }
+                                },
+                                "va": { "$ref": "../vendor_a/types/address.json" },
+                                "vb": { "$ref": "../vendor_b/types/address.json" }
+                            }
+                        }
+                    ]
+                },
+                "outer": { "$ref": "#/$defs/inner" },
+                "org.example.shopping.checkout": {
+                    "$ref": "#/$defs/outer",
+                    "required": ["buyer"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Ext 2: `not: {}` constraint-only delta must survive request slicing!
+    fs::write(
+        shopping.join("ext_not.json"),
+        serde_json::to_string_pretty(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "name": "org.example.shopping.ext_not",
+            "$defs": {
+                "org.example.shopping.checkout": { "not": {} }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bundle = generate_layered_types(
+        &GenerateTypesOptions::new()
+            .schema_dir(&schemas)
+            .capabilities(["org.example.shopping.checkout"])
+            .extensions([
+                "org.example.shopping.ext_nested",
+                "org.example.shopping.ext_not",
+            ]),
+    )
+    .unwrap();
+
+    // Check `ext_nested` composed on CheckoutCreateRequest:
+    // - root `buyer` required (preserved from mixin `$ref` sibling!)
+    // - `nested.buyer` required (preserved at nested object level!)
+    // - `va` requires `a` and `vb` requires `b` (two non-base vendor `address.json` stay distinct!)
+    let composed_nested = ucp_schema::compose_layered_op_schema(
+        &bundle,
+        "CheckoutCreateRequest",
+        &["org.example.shopping.ext_nested"],
+    )
+    .unwrap();
+    let v_nested = jsonschema::draft202012::new(&composed_nested).unwrap();
+    assert!(v_nested.is_valid(&json!({
+        "buyer": "alice",
+        "nested": { "buyer": "bob", "promo": "X" },
+        "va": { "a": "1" },
+        "vb": { "b": "2" }
+    })));
+    assert!(
+        !v_nested.is_valid(&json!({ "nested": { "buyer": "bob", "promo": "X" } })),
+        "N-hop mixin $ref sibling `required: [buyer]` must survive"
+    );
+    assert!(
+        !v_nested.is_valid(&json!({ "buyer": "alice", "nested": { "promo": "X" } })),
+        "nested base-owned `required: [buyer]` must survive"
+    );
+    assert!(
+        !v_nested
+            .is_valid(&json!({ "buyer": "alice", "va": { "b": "wrong" }, "vb": { "b": "2" } })),
+        "vendor_a/address.json and vendor_b/address.json must not conflate"
+    );
+    assert!(
+        !v_nested
+            .is_valid(&json!({ "buyer": "alice", "va": { "a": "1" }, "vb": { "a": "wrong" } })),
+        "vendor_b/address.json must require `b`"
+    );
+
+    // Check `not: {}` survives CheckoutCreateRequest and rejects `{}`!
+    let composed_not = ucp_schema::compose_layered_op_schema(
+        &bundle,
+        "CheckoutCreateRequest",
+        &["org.example.shopping.ext_not"],
+    )
+    .unwrap();
+    let v_not = jsonschema::draft202012::new(&composed_not).unwrap();
+    assert!(
+        !v_not.is_valid(&json!({})),
+        "not: {{}} delta must survive CheckoutCreateRequest and reject all instances"
+    );
+
+    // Check Windows reserved extension name rejection (`con.example.ext`).
+    let mut bad_bundle = bundle.clone();
+    let doc = bad_bundle
+        .extensions
+        .remove("org.example.shopping.ext_not")
+        .unwrap();
+    bad_bundle
+        .extensions
+        .insert("con.example.ext".to_string(), doc);
+    assert!(
+        write_layered_bundle(&bad_bundle, &tmp.path().join("bad_win_out"), false).is_err(),
+        "Windows reserved device name `con.example.ext` must be rejected"
+    );
+
+    // Check pre-existing symlink at `schemas/base/types.json` fails closed without overwriting target.
+    #[cfg(unix)]
+    {
+        let out_dir = tmp.path().join("sym_file_out");
+        fs::create_dir_all(out_dir.join("schemas/base")).unwrap();
+        let target_file = tmp.path().join("do_not_overwrite.json");
+        fs::write(&target_file, "intact").unwrap();
+        std::os::unix::fs::symlink(&target_file, out_dir.join("schemas/base/types.json")).unwrap();
+        assert!(
+            write_layered_bundle(&bundle, &out_dir, false).is_err(),
+            "write_layered_bundle must refuse to write through existing symlink"
+        );
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "intact");
+    }
 }

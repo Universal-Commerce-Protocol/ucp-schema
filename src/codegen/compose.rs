@@ -732,26 +732,80 @@ pub(super) fn deref_local_mixin_refs(
     let Some(defs_obj) = source_schema.get("$defs").and_then(Value::as_object) else {
         return current;
     };
-    let mut inline_one = |node: &mut Value| {
-        let Some(ref_key) = local_def_ref(node) else {
-            return;
-        };
-        if let Some(target) = defs_obj.get(ref_key) {
-            inlined_mixin_defs.insert(qualify_def_name(parent_pascal, ref_key));
-            *node = target.clone();
-        } else if let Some(target) = defs_obj.iter().find_map(|(raw_key, val)| {
-            (!is_reverse_domain_name(raw_key)
-                && collision_qualified_name(parent_pascal, raw_key) == ref_key)
-                .then_some(val)
-        }) {
-            inlined_mixin_defs.insert(ref_key.to_string());
-            *node = target.clone();
+    fn expand(
+        node: &mut Value,
+        defs_obj: &serde_json::Map<String, Value>,
+        parent_pascal: &str,
+        inlined_mixin_defs: &mut BTreeSet<String>,
+        visiting: &mut BTreeSet<String>,
+    ) {
+        if let Some(ref_key) = local_def_ref(node).map(str::to_string) {
+            if visiting.contains(&ref_key) {
+                return;
+            }
+            let matched = if let Some(target) = defs_obj.get(&ref_key) {
+                inlined_mixin_defs.insert(qualify_def_name(parent_pascal, &ref_key));
+                Some(target.clone())
+            } else {
+                defs_obj.iter().find_map(|(raw_key, val)| {
+                    (!is_reverse_domain_name(raw_key)
+                        && collision_qualified_name(parent_pascal, raw_key) == ref_key)
+                        .then(|| {
+                            inlined_mixin_defs.insert(ref_key.clone());
+                            val.clone()
+                        })
+                })
+            };
+            if let Some(mut replacement) = matched {
+                visiting.insert(ref_key.clone());
+                expand(
+                    &mut replacement,
+                    defs_obj,
+                    parent_pascal,
+                    inlined_mixin_defs,
+                    visiting,
+                );
+                visiting.remove(&ref_key);
+                // Preserve any Draft 2020-12 sibling keywords (e.g. `required`, `properties`)
+                // on the referencing node conjunctively with the expanded mixin target.
+                let mut siblings = serde_json::Map::new();
+                if let Some(obj) = node.as_object() {
+                    for (k, v) in obj {
+                        if k != "$ref" {
+                            siblings.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if siblings.is_empty() {
+                    *node = replacement;
+                } else {
+                    *node = serde_json::json!({
+                        "allOf": [replacement, Value::Object(siblings)]
+                    });
+                }
+                return;
+            }
         }
-    };
-    inline_one(&mut current);
-    if let Some(arr) = current.get_mut("allOf").and_then(Value::as_array_mut) {
-        arr.iter_mut().for_each(&mut inline_one);
+        if let Some(arr) = node.get_mut("allOf").and_then(Value::as_array_mut) {
+            for branch in arr {
+                expand(
+                    branch,
+                    defs_obj,
+                    parent_pascal,
+                    inlined_mixin_defs,
+                    visiting,
+                );
+            }
+        }
     }
+    let mut visiting = BTreeSet::new();
+    expand(
+        &mut current,
+        defs_obj,
+        parent_pascal,
+        inlined_mixin_defs,
+        &mut visiting,
+    );
     current
 }
 

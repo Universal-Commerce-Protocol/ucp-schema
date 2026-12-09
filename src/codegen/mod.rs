@@ -868,11 +868,42 @@ fn is_empty_object_schema(val: &Value) -> bool {
     });
     let has_constraints = obj.get("$ref").is_some_and(Value::is_string)
         || obj
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty())
+        || obj
+            .get("dependentRequired")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || obj
+            .get("dependentSchemas")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || obj
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        || obj
             .get("additionalProperties")
-            .is_some_and(Value::is_object)
-        || ["propertyNames", "enum", "const", "pattern", "items"]
-            .iter()
-            .any(|k| obj.contains_key(*k));
+            .is_some_and(|v| v.is_object() || v == &Value::Bool(false))
+        || obj
+            .get("unevaluatedProperties")
+            .is_some_and(|v| v.is_object() || v == &Value::Bool(false))
+        || [
+            "propertyNames",
+            "minProperties",
+            "maxProperties",
+            "not",
+            "if",
+            "then",
+            "else",
+            "enum",
+            "const",
+            "pattern",
+            "items",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k));
 
     !(has_props || has_composition || has_constraints)
 }

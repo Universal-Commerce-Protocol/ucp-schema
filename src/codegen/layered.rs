@@ -20,9 +20,11 @@ use serde_json::{json, Map, Value};
 
 use crate::codegen::compose::{deref_local_mixin_refs, find_referenced_container_op};
 use crate::codegen::normalizer::{
-    flatten_object_allof, is_reverse_domain_name, normalize_def_schema, qualify_container_op_name,
-    qualify_def_name, qualify_inline_object_titles, ref_to_def_name, rewrite_refs_to_defs,
-    schema_supports_complete, slice_directional_schemas_with_complete, to_pascal_case,
+    flatten_object_allof, is_reverse_domain_name, normalize_def_schema,
+    normalize_def_schema_with_inherited_props, qualify_container_op_name, qualify_def_name,
+    qualify_inline_object_titles, ref_to_def_name, schema_supports_complete,
+    slice_delta_directional_schemas_with_complete, slice_directional_schemas_with_complete,
+    to_pascal_case,
 };
 use crate::codegen::profile::ParsedProfile;
 use crate::codegen::reachability::{
@@ -133,6 +135,11 @@ fn generate_layered_types_from_stage1(
 
     // 1. Compile the base layer with zero active extensions and ambient $defs pruned.
     let base_stage1 = build_base_only_stage1(&stage1);
+    let base_loaded_paths: BTreeSet<&Path> = base_stage1
+        .reachable_indices
+        .iter()
+        .map(|&i| stage1.loaded[i].path.as_path())
+        .collect();
     let base_compiled = compile_types_from_stage1(base_stage1, true)?;
     let base_def_names: BTreeSet<String> = base_compiled.defs.keys().cloned().collect();
 
@@ -247,6 +254,7 @@ fn generate_layered_types_from_stage1(
             &stage1,
             &base_compiled.defs,
             &base_def_names,
+            &base_loaded_paths,
             &all_external_stems,
             &base_supertypes,
             options.self_contained_extensions,
@@ -340,8 +348,14 @@ pub fn write_layered_bundle(
     // pruning stale files, or writing manifest/base documents.
     let mut ext_targets: Vec<(std::path::PathBuf, &ExtensionDeltaDoc)> =
         Vec::with_capacity(bundle.extensions.len());
+    let mut seen_lower_fqdns: BTreeSet<String> = BTreeSet::new();
     for (fqdn, ext_doc) in &bundle.extensions {
         validate_extension_filename_stem(fqdn)?;
+        if !seen_lower_fqdns.insert(fqdn.to_lowercase()) {
+            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                message: format!("case-insensitive collision on extension identifier '{fqdn}'"),
+            }));
+        }
         let file_path = ext_dir.join(format!("{fqdn}.json"));
         let norm_file = crate::codegen::reachability::normalize_lexical_path(&file_path);
         if !norm_file.starts_with(&norm_ext_dir)
@@ -356,6 +370,24 @@ pub fn write_layered_bundle(
         ext_targets.push((file_path, ext_doc));
     }
 
+    // Validate all final output paths (manifest, base, extensions) are not symlinks BEFORE
+    // mutating disk so a pre-existing symlink inside `out_dir` cannot overwrite external files.
+    let manifest_path = out_dir.join("manifest.json");
+    let base_types_path = base_dir.join("types.json");
+    for check_path in std::iter::once(&manifest_path)
+        .chain(std::iter::once(&base_types_path))
+        .chain(ext_targets.iter().map(|(p, _)| p))
+    {
+        if fs::symlink_metadata(check_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                message: format!(
+                    "refusing to overwrite existing symlink target '{}'",
+                    check_path.display()
+                ),
+            }));
+        }
+    }
+
     fs::create_dir_all(&base_dir).map_err(|source| ResolveError::ReadError {
         path: base_dir.clone(),
         source,
@@ -367,8 +399,8 @@ pub fn write_layered_bundle(
         })?;
     }
 
-    // Prune stale extension files recorded by a previous manifest in `out_dir`.
-    let manifest_path = out_dir.join("manifest.json");
+    // Prune stale extension files recorded by a previous manifest in `out_dir`, restricted
+    // strictly to direct, non-symlink `.json` children of `schemas/extensions/`.
     if manifest_path.is_file() {
         if let Ok(prev_text) = fs::read_to_string(&manifest_path) {
             if let Ok(prev_manifest) = serde_json::from_str::<LayerManifest>(&prev_text) {
@@ -378,15 +410,18 @@ pub fn write_layered_bundle(
                     .values()
                     .filter_map(|e| e.path.as_deref())
                     .collect();
-                let norm_schemas =
-                    crate::codegen::reachability::normalize_lexical_path(&schemas_dir);
                 for prev_ext in prev_manifest.extensions.values() {
                     if let Some(prev_rel) = prev_ext.path.as_deref() {
                         if !new_paths.contains(prev_rel) {
                             let candidate = crate::codegen::reachability::normalize_lexical_path(
                                 &out_dir.join(prev_rel),
                             );
-                            if candidate.starts_with(&norm_schemas) && candidate.is_file() {
+                            let is_direct_ext_json = candidate.parent()
+                                == Some(norm_ext_dir.as_path())
+                                && candidate.extension().and_then(|e| e.to_str()) == Some("json");
+                            let is_regular_non_symlink = fs::symlink_metadata(&candidate)
+                                .is_ok_and(|meta| meta.file_type().is_file());
+                            if is_direct_ext_json && is_regular_non_symlink {
                                 let _ = fs::remove_file(&candidate);
                             }
                         }
@@ -405,6 +440,32 @@ pub fn write_layered_bundle(
 }
 
 fn validate_extension_filename_stem(fqdn: &str) -> Result<(), CodegenError> {
+    let before_dot = fqdn.split('.').next().unwrap_or("");
+    let is_windows_reserved = matches!(
+        before_dot.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
     let invalid = fqdn.is_empty()
         || fqdn == "."
         || fqdn == ".."
@@ -412,7 +473,13 @@ fn validate_extension_filename_stem(fqdn: &str) -> Result<(), CodegenError> {
         || fqdn.contains('\\')
         || fqdn.contains("..")
         || fqdn.contains('\0')
-        || fqdn.starts_with('.');
+        || fqdn.starts_with('.')
+        || fqdn.ends_with('.')
+        || fqdn.ends_with(' ')
+        || is_windows_reserved
+        || fqdn
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'));
     if invalid {
         return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
             message: format!(
@@ -421,6 +488,21 @@ fn validate_extension_filename_stem(fqdn: &str) -> Result<(), CodegenError> {
         }));
     }
     Ok(())
+}
+
+fn allocate_unique_qualified_name(prefix: &str, raw_key: &str, taken: &BTreeSet<String>) -> String {
+    let base = collision_qualified_name(prefix, raw_key);
+    if !taken.contains(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}{n}");
+        if !taken.contains(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
 }
 
 /// Positively recognize a container-shaped capability schema/extension block:
@@ -533,10 +615,36 @@ pub fn resolve_extension_delta(
         .map(to_pascal_case)
         .unwrap_or_else(|| "Capability".to_string());
 
+    let base_defs = base_schema
+        .and_then(|b| b.get("$defs"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    // Index base `$defs` by BOTH original raw key (e.g. `snake_case`) and PascalCase so
+    // raw schemas with `#/$defs/line_item` and compiled schemas with `#/$defs/LineItem`
+    // both dereference and strip covered supertype `$ref`s cleanly.
+    let mut base_def_map: BTreeMap<String, Value> = BTreeMap::new();
+    for (k, v) in base_defs {
+        let pascal = to_pascal_case(&k);
+        base_def_map.insert(k, v.clone());
+        base_def_map.entry(pascal).or_insert(v);
+    }
+    let base_def_names: BTreeSet<String> = base_def_map.keys().cloned().collect();
+
+    // Disambiguate extension-local `$defs` names against `base_def_names` so a local helper
+    // sharing a base def name is never misidentified as a covered base supertype and stripped.
     let mut local_key_map = BTreeMap::new();
+    let mut taken_local = base_def_names.clone();
     for k in ext_defs_obj.keys() {
         if !is_reverse_domain_name(k) {
-            local_key_map.insert(k.clone(), qualify_def_name(&stem_pascal, k));
+            let candidate = qualify_def_name(&stem_pascal, k);
+            let chosen = if taken_local.contains(&candidate) {
+                allocate_unique_qualified_name(&stem_pascal, k, &taken_local)
+            } else {
+                candidate
+            };
+            taken_local.insert(chosen.clone());
+            local_key_map.insert(k.clone(), chosen);
         }
     }
     let mut local_defs = BTreeMap::new();
@@ -553,22 +661,6 @@ pub fn resolve_extension_delta(
     let mut prepared =
         deref_local_mixin_refs(ext_block, ext_schema, &stem_pascal, &mut inlined_mixins);
     rewrite_local_only_refs(&mut prepared, &local_key_map);
-
-    let base_defs = base_schema
-        .and_then(|b| b.get("$defs"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    // Index base `$defs` by BOTH original raw key (e.g. `snake_case`) and PascalCase so
-    // raw schemas with `#/$defs/line_item` and compiled schemas with `#/$defs/LineItem`
-    // both dereference and strip covered supertype `$ref`s cleanly.
-    let mut base_def_map: BTreeMap<String, Value> = BTreeMap::new();
-    for (k, v) in base_defs {
-        let pascal = to_pascal_case(&k);
-        base_def_map.insert(k, v.clone());
-        base_def_map.entry(pascal).or_insert(v);
-    }
-    let base_def_names: BTreeSet<String> = base_def_map.keys().cloned().collect();
 
     let mut stripped = strip_root_base_ref_matching(&prepared, |ref_str| {
         if let Some(op_k) = container_op_key {
@@ -594,6 +686,7 @@ pub fn resolve_extension_delta(
             &BTreeMap::new(),
             &mut ref_counts,
             &mut BTreeSet::new(),
+            false,
         );
     }
 
@@ -619,7 +712,7 @@ pub fn resolve_extension_delta(
         resolved_defs.insert(def_name, rdef);
     }
 
-    prune_vacuous_overlay_properties(&mut resolved, base_schema, &resolved_defs, &base_def_map);
+    prune_vacuous_overlay_properties(&mut resolved, effective_base, &resolved_defs, &base_def_map);
     if is_vacuous_delta_op_schema(&resolved) {
         return Ok(None);
     }
@@ -668,6 +761,14 @@ fn rewrite_local_only_refs(val: &mut Value, local_key_map: &BTreeMap<String, Str
 }
 
 fn write_json_file<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result<(), CodegenError> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+            message: format!(
+                "refusing to write generated schema through existing symlink '{}'",
+                path.display()
+            ),
+        }));
+    }
     let serialized = if pretty {
         serde_json::to_string_pretty(value)
     } else {
@@ -803,10 +904,18 @@ fn resolve_extension_targets(
     let ext_defs = ext_item.schema.get("$defs").and_then(Value::as_object);
 
     // 1. Direct active capabilities extended by this extension.
+    // In profile mode (`declared_extends.is_some()`), trust explicit profile `extends`; in
+    // `--schema-dir` mode (`declared_extends.is_none()`), only match capabilities actually
+    // augmented in this extension's `$defs` so unrelated capabilities aren't over-reported.
     for (cap_fqdn, &cap_idx) in active_cap_by_fqdn {
-        if ext_item.extends_capability(cap_fqdn) {
+        let has_cap_block = ext_defs.is_some_and(|d| d.contains_key(cap_fqdn));
+        let matches_cap = match &ext_item.declared_extends {
+            Some(declared) => declared.contains(cap_fqdn),
+            None => has_cap_block,
+        };
+        if matches_cap {
             extends_list.push(cap_fqdn.clone());
-            if ext_defs.is_some_and(|d| d.contains_key(cap_fqdn)) {
+            if has_cap_block {
                 bindings.push(ExtensionTargetBinding {
                     cap_idx,
                     ext_def_key: cap_fqdn.clone(),
@@ -883,8 +992,13 @@ fn trace_ancestor_capabilities(
             continue;
         }
         let item = &loaded[idx];
+        let item_defs = item.schema.get("$defs").and_then(Value::as_object);
         for (cap_fqdn, &cap_idx) in active_cap_by_fqdn {
-            if item.extends_capability(cap_fqdn) {
+            let matches_cap = match &item.declared_extends {
+                Some(declared) => declared.contains(cap_fqdn),
+                None => item_defs.is_some_and(|d| d.contains_key(cap_fqdn)),
+            };
+            if matches_cap {
                 caps.insert(cap_idx);
             }
         }
@@ -892,6 +1006,18 @@ fn trace_ancestor_capabilities(
             for parent_name in parents {
                 if let Some(&p_idx) = active_ext_by_fqdn.get(parent_name) {
                     queue.push_back(p_idx);
+                }
+            }
+        }
+        // In `--schema-dir` mode (or when `$defs` keys name parent extensions directly),
+        // traverse parent-extension `$defs` keys so 3+ level chains (`ext3 -> ext2 -> ext1 -> cap`)
+        // resolve all the way to the root capability.
+        if let Some(defs_map) = item_defs {
+            for def_key in defs_map.keys() {
+                if Some(def_key.as_str()) != item.name.as_deref() {
+                    if let Some(&p_idx) = active_ext_by_fqdn.get(def_key) {
+                        queue.push_back(p_idx);
+                    }
                 }
             }
         }
@@ -907,6 +1033,7 @@ fn compile_extension_delta(
     stage1: &Stage1Closure,
     base_defs: &BTreeMap<String, Value>,
     base_def_names: &BTreeSet<String>,
+    base_loaded_paths: &BTreeSet<&Path>,
     all_external_stems: &BTreeSet<String>,
     base_supertypes: &BTreeMap<String, BTreeSet<String>>,
     self_contained_extensions: bool,
@@ -914,29 +1041,43 @@ fn compile_extension_delta(
     let ext_item = &stage1.loaded[ext_idx];
     let ext_stem_pascal = &ext_item.stem_pascal;
 
-    // Step A: Hoist extension-local $defs with collision-safe names (never shadowing base defs
-    // or external file stems) and skip pure external re-exports (e.g. `fulfillment: { $ref: "types/fulfillment.json" }`)
-    // so Step B hoists the real target file and its transitive subgraph.
     let mut raw_local_defs: SchemaMap = BTreeMap::new();
     let mut local_key_map: BTreeMap<String, String> = BTreeMap::new();
     let mut pure_reexport_keys: BTreeSet<String> = BTreeSet::new();
 
+    // Step B (run file-override discovery FIRST so local `$defs` and target deltas rewrite
+    // refs to basename-colliding vendor files like `vendor/types/address.json` accurately).
+    let ext_file_overrides = hoist_extension_only_external_files(
+        ext_idx,
+        stage1,
+        base_def_names,
+        base_loaded_paths,
+        &mut raw_local_defs,
+    );
+
+    // Step A: Hoist extension-local $defs with collision-safe names (never shadowing base defs
+    // or external file stems) and skip pure external re-exports (e.g. `fulfillment: { $ref: "types/fulfillment.json" }`).
     if let Some(ext_defs_obj) = ext_item.schema.get("$defs").and_then(Value::as_object) {
+        let mut taken_names: BTreeSet<String> = all_external_stems.clone();
+        taken_names.extend(raw_local_defs.keys().cloned());
         for (raw_key, val) in ext_defs_obj {
             if is_reverse_domain_name(raw_key) {
                 continue;
             }
-            if let Some(reexport_target) = pure_external_reexport_target(val, ext_stem_pascal) {
+            if let Some(reexport_target) =
+                pure_external_reexport_target(val, ext_item, ext_stem_pascal, &ext_file_overrides)
+            {
                 local_key_map.insert(raw_key.clone(), reexport_target);
                 pure_reexport_keys.insert(raw_key.clone());
                 continue;
             }
             let base_candidate = qualify_def_name(ext_stem_pascal, raw_key);
-            let chosen_name = if all_external_stems.contains(&base_candidate) {
-                collision_qualified_name(ext_stem_pascal, raw_key)
+            let chosen_name = if taken_names.contains(&base_candidate) {
+                allocate_unique_qualified_name(ext_stem_pascal, raw_key, &taken_names)
             } else {
                 base_candidate
             };
+            taken_names.insert(chosen_name.clone());
             local_key_map.insert(raw_key.clone(), chosen_name);
         }
         for (raw_key, val) in ext_defs_obj {
@@ -947,18 +1088,24 @@ fn compile_extension_delta(
                 continue;
             };
             let mut cloned = val.clone();
-            rewrite_extension_refs(&mut cloned, ext_stem_pascal, &local_key_map);
+            rewrite_extension_refs(
+                &mut cloned,
+                ext_item,
+                ext_stem_pascal,
+                &local_key_map,
+                &ext_file_overrides,
+            );
             raw_local_defs.insert(chosen_name.clone(), cloned);
         }
     }
 
-    // Step B: Hoist extension-only external schema files (reachable from ext_idx, NOT in base_defs).
-    hoist_extension_only_external_files(ext_idx, stage1, base_def_names, &mut raw_local_defs);
-
     // Step C: Extract pure per-capability operation delta schemas (preserving required!).
+    // First prepare and strip root base refs across ALL target bindings so helper def use
+    // counts reflect EVERY binding simultaneously (preventing capability A from mutating in
+    // place a shared helper also used uncovered by capability B).
     let mut inlined_mixin_defs = BTreeSet::new();
-    let mut non_container_deltas: BTreeMap<String, (Value, bool)> = BTreeMap::new();
-    let mut container_op_deltas: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    let mut pending_container_ops: Vec<(String, String, Value)> = Vec::new();
+    let mut pending_non_containers: Vec<(String, Value, bool)> = Vec::new();
 
     for binding in target_bindings {
         let cap_item = &stage1.loaded[binding.cap_idx];
@@ -1016,30 +1163,15 @@ fn compile_extension_delta(
                         &[check_op],
                     )?;
                 }
-                rewrite_extension_refs(&mut prepared, ext_stem_pascal, &local_key_map);
-                let mut stripped = strip_root_base_ref(&prepared, &op_name);
-                if let Some(base_op) = base_defs.get(&op_name) {
-                    let mut ref_counts = count_local_def_uses(&stripped, &raw_local_defs);
-                    strip_covered_base_refs(
-                        &mut stripped,
-                        base_op,
-                        &mut raw_local_defs,
-                        base_defs,
-                        base_def_names,
-                        base_supertypes,
-                        &mut ref_counts,
-                        &mut BTreeSet::new(),
-                    );
-                }
-                match container_op_deltas.get_mut(&op_name) {
-                    Some((_, prev)) => {
-                        let prev_val = std::mem::replace(prev, Value::Null);
-                        *prev = json!({ "allOf": [prev_val, stripped] });
-                    }
-                    None => {
-                        container_op_deltas.insert(op_name, (op_key, stripped));
-                    }
-                }
+                rewrite_extension_refs(
+                    &mut prepared,
+                    ext_item,
+                    ext_stem_pascal,
+                    &local_key_map,
+                    &ext_file_overrides,
+                );
+                let stripped = strip_root_base_ref(&prepared, &op_name);
+                pending_container_ops.push((op_name, op_key, stripped));
             }
         } else {
             let cap_stem = &cap_item.stem_pascal;
@@ -1066,30 +1198,77 @@ fn compile_extension_delta(
                 &ops_to_check,
             )?;
 
-            rewrite_extension_refs(&mut prepared, ext_stem_pascal, &local_key_map);
-            let mut stripped = strip_root_base_ref(&prepared, cap_stem);
-            if let Some(base_cap) = base_defs.get(cap_stem) {
-                let mut ref_counts = count_local_def_uses(&stripped, &raw_local_defs);
-                strip_covered_base_refs(
-                    &mut stripped,
-                    base_cap,
-                    &mut raw_local_defs,
-                    base_defs,
-                    base_def_names,
-                    base_supertypes,
-                    &mut ref_counts,
-                    &mut BTreeSet::new(),
-                );
+            rewrite_extension_refs(
+                &mut prepared,
+                ext_item,
+                ext_stem_pascal,
+                &local_key_map,
+                &ext_file_overrides,
+            );
+            let stripped = strip_root_base_ref(&prepared, cap_stem);
+            pending_non_containers.push((cap_stem.clone(), stripped, supports_complete));
+        }
+    }
+
+    // Count helper `$defs` uses globally across ALL pending target bindings + `raw_local_defs`.
+    let mut global_ref_counts = count_local_def_uses_multi(
+        pending_container_ops
+            .iter()
+            .map(|(_, _, v)| v)
+            .chain(pending_non_containers.iter().map(|(_, v, _)| v)),
+        &raw_local_defs,
+    );
+    let mut stripped_defs = BTreeSet::new();
+    let mut non_container_deltas: BTreeMap<String, (Value, bool)> = BTreeMap::new();
+    let mut container_op_deltas: BTreeMap<String, (String, Value)> = BTreeMap::new();
+
+    for (op_name, op_key, mut stripped) in pending_container_ops {
+        if let Some(base_op) = base_defs.get(&op_name) {
+            strip_covered_base_refs(
+                &mut stripped,
+                base_op,
+                &mut raw_local_defs,
+                base_defs,
+                base_def_names,
+                base_supertypes,
+                &mut global_ref_counts,
+                &mut stripped_defs,
+                false,
+            );
+        }
+        match container_op_deltas.get_mut(&op_name) {
+            Some((_, prev)) => {
+                let prev_val = std::mem::replace(prev, Value::Null);
+                *prev = json!({ "allOf": [prev_val, stripped] });
             }
-            match non_container_deltas.get_mut(cap_stem) {
-                Some((prev, prev_complete)) => {
-                    let prev_val = std::mem::replace(prev, Value::Null);
-                    *prev = json!({ "allOf": [prev_val, stripped] });
-                    *prev_complete |= supports_complete;
-                }
-                None => {
-                    non_container_deltas.insert(cap_stem.clone(), (stripped, supports_complete));
-                }
+            None => {
+                container_op_deltas.insert(op_name, (op_key, stripped));
+            }
+        }
+    }
+
+    for (cap_stem, mut stripped, supports_complete) in pending_non_containers {
+        if let Some(base_cap) = base_defs.get(&cap_stem) {
+            strip_covered_base_refs(
+                &mut stripped,
+                base_cap,
+                &mut raw_local_defs,
+                base_defs,
+                base_def_names,
+                base_supertypes,
+                &mut global_ref_counts,
+                &mut stripped_defs,
+                false,
+            );
+        }
+        match non_container_deltas.get_mut(&cap_stem) {
+            Some((prev, prev_complete)) => {
+                let prev_val = std::mem::replace(prev, Value::Null);
+                *prev = json!({ "allOf": [prev_val, stripped] });
+                *prev_complete |= supports_complete;
+            }
+            None => {
+                non_container_deltas.insert(cap_stem, (stripped, supports_complete));
             }
         }
     }
@@ -1122,13 +1301,31 @@ fn compile_extension_delta(
     // Also mark any def referencing a directional base type as directional.
     propagate_base_directional_deps(&raw_schemas, base_def_names, &mut directional_names);
 
+    // Collect base-owned property names per operation slice so `prune_dangling_required`
+    // preserves extension `"required"` entries that target base-owned fields (which survive
+    // on the base layer after `strip_root_base_ref` removes the base capability `$ref`).
+    let mut base_props_by_slice: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (op_name, base_op) in base_defs {
+        if let Some(props_map) = collect_base_properties(base_op, base_defs) {
+            base_props_by_slice.insert(op_name.clone(), props_map.into_keys().collect());
+        }
+    }
+
     for (name, raw_schema) in &raw_schemas {
         if directional_names.contains(name) {
             sliced_base_names.insert(name.clone());
             let include_complete = delta_cap_stems.get(name).copied().unwrap_or(true);
-            for (slice_name, slice_val) in
+            let slices = if delta_cap_stems.contains_key(name) {
+                slice_delta_directional_schemas_with_complete(
+                    raw_schema,
+                    name,
+                    include_complete,
+                    &base_props_by_slice,
+                )?
+            } else {
                 slice_directional_schemas_with_complete(raw_schema, name, include_complete)?
-            {
+            };
+            for (slice_name, slice_val) in slices {
                 defs.insert(slice_name, slice_val);
             }
         } else {
@@ -1161,15 +1358,22 @@ fn compile_extension_delta(
             }
         }
     }
+    let empty_props = BTreeSet::new();
     for (op_name, (op_key, raw_delta)) in &container_op_deltas {
         let opts = match op_key.strip_suffix("_request") {
             Some(op_prefix) => ResolveOptions::new(Direction::Request, op_prefix),
             None => ResolveOptions::new(Direction::Response, "read"),
         };
         let resolved = resolve(raw_delta, &opts)?;
+        let inherited = base_props_by_slice.get(op_name).unwrap_or(&empty_props);
         defs.insert(
             op_name.clone(),
-            normalize_def_schema(&resolved, op_name, Some(ext_stem_pascal)),
+            normalize_def_schema_with_inherited_props(
+                &resolved,
+                op_name,
+                Some(ext_stem_pascal),
+                inherited,
+            ),
         );
         candidate_ops.insert(op_name.clone());
     }
@@ -1253,12 +1457,42 @@ fn compile_extension_delta(
     Ok((defs, emitted_ops))
 }
 
+struct ExternalFileOverrides {
+    by_path: BTreeMap<std::path::PathBuf, String>,
+    by_url: BTreeMap<String, String>,
+}
+
+impl ExternalFileOverrides {
+    fn new() -> Self {
+        Self {
+            by_path: BTreeMap::new(),
+            by_url: BTreeMap::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_path.is_empty() && self.by_url.is_empty()
+    }
+
+    fn insert_target(&mut self, target: &LoadedSchema, chosen: String) {
+        self.by_path.insert(target.path.clone(), chosen.clone());
+        for url in &target.resolved_urls {
+            self.by_url.insert(url.clone(), chosen.clone());
+        }
+        if let Some(id) = target.schema.get("$id").and_then(Value::as_str) {
+            self.by_url.insert(id.to_string(), chosen);
+        }
+    }
+}
+
 fn hoist_extension_only_external_files(
     ext_idx: usize,
     stage1: &Stage1Closure,
     base_def_names: &BTreeSet<String>,
+    base_loaded_paths: &BTreeSet<&Path>,
     raw_local_defs: &mut SchemaMap,
-) {
+) -> ExternalFileOverrides {
+    let ext_stem_pascal = &stage1.loaded[ext_idx].stem_pascal;
     let path_to_idx: BTreeMap<&Path, usize> = stage1
         .loaded
         .iter()
@@ -1281,8 +1515,75 @@ fn hoist_extension_only_external_files(
         }
     }
 
+    // Track non-base external files whose stem collides with `base_def_names` OR with another
+    // already-allocated non-base external file (e.g. `vendor_a/types/address.json` vs
+    // `vendor_b/types/address.json`), keyed by BOTH local path AND resolved/declared URLs so
+    // both relative and absolute URI `$ref`s resolve to the exact disambiguated `$defs` key.
+    let mut ext_file_overrides = ExternalFileOverrides::new();
+    let mut taken_names: BTreeSet<String> = base_def_names.clone();
+    taken_names.extend(raw_local_defs.keys().cloned());
+    let mut pending_hoisted: Vec<(usize, String, String, Value)> = Vec::new();
+
     let mut visited = BTreeSet::from([ext_idx]);
     let mut queue = VecDeque::from([ext_idx]);
+    let hoist_non_cap_target =
+        |target_idx: usize,
+         taken_names: &mut BTreeSet<String>,
+         ext_file_overrides: &mut ExternalFileOverrides,
+         pending_hoisted: &mut Vec<(usize, String, String, Value)>| {
+            let target = &stage1.loaded[target_idx];
+            let is_base_file = base_loaded_paths.contains(target.path.as_path());
+            let effective_stem = if !target.is_extension
+                && !is_base_file
+                && taken_names.contains(&target.stem_pascal)
+            {
+                let chosen =
+                    allocate_unique_qualified_name(ext_stem_pascal, &target.stem, taken_names);
+                taken_names.insert(chosen.clone());
+                ext_file_overrides.insert_target(target, chosen.clone());
+                chosen
+            } else {
+                target.stem_pascal.clone()
+            };
+
+            if let Some(target_defs) = target.schema.get("$defs").and_then(Value::as_object) {
+                for (k, v) in target_defs {
+                    if is_reverse_domain_name(k) {
+                        continue;
+                    }
+                    let def_name = qualify_def_name(&effective_stem, k);
+                    if !base_def_names.contains(&def_name)
+                        && !raw_local_defs.contains_key(&def_name)
+                    {
+                        pending_hoisted.push((
+                            target_idx,
+                            effective_stem.clone(),
+                            def_name.clone(),
+                            v.clone(),
+                        ));
+                        taken_names.insert(def_name);
+                    }
+                }
+            }
+            if !target.is_extension
+                && (!is_base_file || !base_def_names.contains(&effective_stem))
+                && has_root_schema_body(&target.schema)
+                && !raw_local_defs.contains_key(&effective_stem)
+            {
+                let mut cloned = target.schema.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.remove("$defs");
+                }
+                pending_hoisted.push((
+                    target_idx,
+                    effective_stem.clone(),
+                    effective_stem.clone(),
+                    cloned,
+                ));
+                taken_names.insert(effective_stem);
+            }
+        };
+
     while let Some(idx) = queue.pop_front() {
         let item = &stage1.loaded[idx];
         let inactive = compute_inactive_local_defs(item, &active_targets);
@@ -1297,60 +1598,142 @@ fn hoist_extension_only_external_files(
                 continue;
             };
             let target = &stage1.loaded[target_idx];
-            if target.is_capability {
-                continue;
-            }
             if !visited.insert(target_idx) {
                 continue;
             }
-            queue.push_back(target_idx);
 
-            // Inspect every non-FQDN `$defs` helper individually even when `target.stem_pascal`
-            // is in `base_def_names` (catches helpers pruned by `prune_ambient = true`) and
-            // when `target.is_extension` (hoists parent-extension helper types for multi-level
-            // extension-of-extension schemas). Unreferenced helpers are pruned by reachability.
-            if let Some(target_defs) = target.schema.get("$defs").and_then(Value::as_object) {
-                for (k, v) in target_defs {
-                    if is_reverse_domain_name(k) {
-                        continue;
-                    }
-                    let def_name = qualify_def_name(&target.stem_pascal, k);
-                    if !base_def_names.contains(&def_name)
-                        && !raw_local_defs.contains_key(&def_name)
-                    {
-                        let mut cloned = v.clone();
-                        rewrite_refs_to_defs(
-                            &mut cloned,
-                            &target.stem_pascal,
-                            Some(&target.stem_pascal),
-                        );
-                        raw_local_defs.insert(def_name, cloned);
+            if target.is_capability {
+                // Do not hoist capability roots or crawl full base capabilities, but still check
+                // non-FQDN, non-container-op `$defs` helpers pruned from base by `prune_ambient`,
+                // and hoist/enqueue any non-capability external files referenced by those helpers.
+                if let Some(target_defs) = target.schema.get("$defs").and_then(Value::as_object) {
+                    for (k, v) in target_defs {
+                        if is_reverse_domain_name(k) || is_container_op_key(k) {
+                            continue;
+                        }
+                        let def_name = qualify_def_name(&target.stem_pascal, k);
+                        if !base_def_names.contains(&def_name)
+                            && !raw_local_defs.contains_key(&def_name)
+                        {
+                            for_each_schema_object(v, &mut |obj| {
+                                if let Some(r) = obj.get("$ref").and_then(Value::as_str) {
+                                    let fp = r.split('#').next().unwrap_or("");
+                                    if !fp.is_empty() {
+                                        if let Some(dep_idx) = resolve_loaded_target_idx(
+                                            target,
+                                            fp,
+                                            &path_to_idx,
+                                            &url_to_idx,
+                                        ) {
+                                            if !stage1.loaded[dep_idx].is_capability
+                                                && visited.insert(dep_idx)
+                                            {
+                                                hoist_non_cap_target(
+                                                    dep_idx,
+                                                    &mut taken_names,
+                                                    &mut ext_file_overrides,
+                                                    &mut pending_hoisted,
+                                                );
+                                                queue.push_back(dep_idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            pending_hoisted.push((
+                                target_idx,
+                                target.stem_pascal.clone(),
+                                def_name.clone(),
+                                v.clone(),
+                            ));
+                            taken_names.insert(def_name);
+                        }
                     }
                 }
+                continue;
             }
-            if !target.is_extension
-                && !base_def_names.contains(&target.stem_pascal)
-                && has_root_schema_body(&target.schema)
-                && !raw_local_defs.contains_key(&target.stem_pascal)
-            {
-                let mut cloned = target.schema.clone();
-                if let Some(obj) = cloned.as_object_mut() {
-                    obj.remove("$defs");
+
+            hoist_non_cap_target(
+                target_idx,
+                &mut taken_names,
+                &mut ext_file_overrides,
+                &mut pending_hoisted,
+            );
+            queue.push_back(target_idx);
+        }
+    }
+
+    // Rewrite refs on all hoisted external entries AFTER `ext_file_overrides` is complete so
+    // transitive references between vendor files (e.g. `wrapper.json -> address.json`) target
+    // the collision-disambiguated local def rather than base `Address`.
+    let empty_local_map = BTreeMap::new();
+    for (target_idx, effective_stem, def_name, mut schema_val) in pending_hoisted {
+        if raw_local_defs.contains_key(&def_name) {
+            continue;
+        }
+        let target_item = &stage1.loaded[target_idx];
+        rewrite_extension_refs(
+            &mut schema_val,
+            target_item,
+            &effective_stem,
+            &empty_local_map,
+            &ext_file_overrides,
+        );
+        raw_local_defs.insert(def_name, schema_val);
+    }
+    ext_file_overrides
+}
+
+/// Resolve an external `$ref` relative to `ext_item`, honoring any collision-disambiguated
+/// stem in `ext_file_overrides` (both relative file paths AND absolute/canonical URLs) before
+/// falling back to standard `ref_to_def_name`.
+fn resolve_ext_external_ref_target(
+    ref_str: &str,
+    ext_item: &LoadedSchema,
+    ext_stem_pascal: &str,
+    ext_file_overrides: &ExternalFileOverrides,
+) -> String {
+    if !ext_file_overrides.is_empty() {
+        let (file_part, frag_part) = match ref_str.split_once('#') {
+            Some((f, frag)) => (f, Some(frag)),
+            None => (ref_str, None),
+        };
+        if !file_part.is_empty() {
+            let override_stem = if file_part.contains("://") {
+                ext_file_overrides.by_url.get(file_part).or_else(|| {
+                    url::Url::parse(file_part)
+                        .ok()
+                        .and_then(|u| ext_file_overrides.by_url.get(u.as_str()))
+                })
+            } else {
+                let parent = ext_item.path.parent().unwrap_or(Path::new("."));
+                let candidate =
+                    crate::codegen::reachability::normalize_lexical_path(&parent.join(file_part));
+                ext_file_overrides.by_path.get(&candidate)
+            };
+            if let Some(stem) = override_stem {
+                if let Some(def_key) = frag_part.and_then(|f| {
+                    f.strip_prefix("/$defs/")
+                        .or_else(|| f.strip_prefix("/definitions/"))
+                }) {
+                    return qualify_def_name(stem, def_key);
                 }
-                rewrite_refs_to_defs(&mut cloned, &target.stem_pascal, Some(&target.stem_pascal));
-                raw_local_defs.insert(target.stem_pascal.clone(), cloned);
+                return stem.clone();
             }
         }
     }
+    ref_to_def_name(ref_str, Some(ext_stem_pascal))
 }
 
 /// Rewrite `$ref`s inside an extension schema, mapping `#/$defs/<raw_key>` via `local_key_map`
 /// (which collision-qualifies extension defs that share a name with a base def) while resolving
-/// external file `$ref`s via standard `ref_to_def_name`.
+/// external file `$ref`s via `ext_file_overrides` and standard `ref_to_def_name`.
 fn rewrite_extension_refs(
     val: &mut Value,
+    ext_item: &LoadedSchema,
     ext_stem_pascal: &str,
     local_key_map: &BTreeMap<String, String>,
+    ext_file_overrides: &ExternalFileOverrides,
 ) {
     for_each_schema_object_mut(val, &mut |obj| {
         if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str).map(str::to_string) {
@@ -1364,7 +1747,12 @@ fn rewrite_extension_refs(
                     Value::String(format!("#/$defs/{target}")),
                 );
             } else {
-                let target = ref_to_def_name(&ref_str, Some(ext_stem_pascal));
+                let target = resolve_ext_external_ref_target(
+                    &ref_str,
+                    ext_item,
+                    ext_stem_pascal,
+                    ext_file_overrides,
+                );
                 obj.insert(
                     "$ref".to_string(),
                     Value::String(format!("#/$defs/{target}")),
@@ -1500,13 +1888,21 @@ fn is_pure_annotation_key(k: &str) -> bool {
     )
 }
 
-/// Remove a covered `$ref` from an `allOf` array without discarding sibling keywords on the
-/// matched branch (e.g. `{ "$ref": "checkout.json", "required": ["token"] }` keeps
-/// `{ "required": ["token"] }`) and without dropping constraints or boolean schemas on unwrap.
-fn strip_covered_allof_refs(node: &mut Value, mut is_covered_ref: impl FnMut(&str) -> bool) {
+/// Remove a covered `$ref` directly on `node` (preserving Draft 2020-12 siblings such as
+/// `properties`/`required`) and recursively through nested `allOf` arrays (handling multi-hop
+/// local mixins cleanly without leaving direct self-cycles).
+fn strip_covered_allof_refs(node: &mut Value, is_covered_ref: &mut impl FnMut(&str) -> bool) {
     let Some(obj) = node.as_object_mut() else {
         return;
     };
+    if obj
+        .get("$ref")
+        .and_then(Value::as_str)
+        .is_some_and(&mut *is_covered_ref)
+    {
+        obj.remove("$ref");
+    }
+
     let mut sole_unwrap: Option<Value> = None;
     let mut remove_all_of = false;
 
@@ -1516,16 +1912,17 @@ fn strip_covered_allof_refs(node: &mut Value, mut is_covered_ref: impl FnMut(&st
             let matched = branch
                 .get("$ref")
                 .and_then(Value::as_str)
-                .is_some_and(&mut is_covered_ref);
+                .is_some_and(&mut *is_covered_ref);
             if matched {
                 if let Some(b_obj) = branch.as_object_mut() {
                     b_obj.remove("$ref");
-                    let has_constraints = b_obj.keys().any(|k| !is_pure_annotation_key(k));
-                    if has_constraints {
-                        kept.push(branch);
-                    }
                 }
-            } else {
+            }
+            strip_covered_allof_refs(&mut branch, is_covered_ref);
+            let is_empty_branch = branch
+                .as_object()
+                .is_some_and(|b_obj| b_obj.keys().all(|k| is_pure_annotation_key(k)));
+            if !is_empty_branch {
                 kept.push(branch);
             }
         }
@@ -1567,13 +1964,23 @@ fn strip_root_base_ref(schema: &Value, base_target: &str) -> Value {
     strip_root_base_ref_matching(schema, |r| r.strip_prefix("#/$defs/") == Some(base_target))
 }
 
-fn strip_root_base_ref_matching(schema: &Value, is_covered_ref: impl FnMut(&str) -> bool) -> Value {
+fn strip_root_base_ref_matching(
+    schema: &Value,
+    mut is_covered_ref: impl FnMut(&str) -> bool,
+) -> Value {
     let mut cloned = schema.clone();
-    strip_covered_allof_refs(&mut cloned, is_covered_ref);
+    strip_covered_allof_refs(&mut cloned, &mut is_covered_ref);
     cloned
 }
 
 fn count_local_def_uses(root: &Value, ext_local_defs: &SchemaMap) -> BTreeMap<String, usize> {
+    count_local_def_uses_multi(std::iter::once(root), ext_local_defs)
+}
+
+fn count_local_def_uses_multi<'a>(
+    roots: impl IntoIterator<Item = &'a Value>,
+    ext_local_defs: &SchemaMap,
+) -> BTreeMap<String, usize> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut tally = |val: &Value| {
         for_each_schema_object(val, &mut |obj| {
@@ -1586,7 +1993,9 @@ fn count_local_def_uses(root: &Value, ext_local_defs: &SchemaMap) -> BTreeMap<St
             }
         });
     };
-    tally(root);
+    for root in roots {
+        tally(root);
+    }
     for val in ext_local_defs.values() {
         tally(val);
     }
@@ -1617,7 +2026,12 @@ fn allocate_overlay_def_name(base_name: &str, ext_local_defs: &SchemaMap) -> Str
 /// `ShippingDestination` extending `PostalAddress` under `fulfillment`) remain intact.
 /// Detect pure external re-export aliases like `"fulfillment": { "$ref": "types/fulfillment.json" }`
 /// and return the canonical target def name (`"Fulfillment"`).
-fn pure_external_reexport_target(val: &Value, ext_stem_pascal: &str) -> Option<String> {
+fn pure_external_reexport_target(
+    val: &Value,
+    ext_item: &LoadedSchema,
+    ext_stem_pascal: &str,
+    ext_file_overrides: &ExternalFileOverrides,
+) -> Option<String> {
     let obj = val.as_object()?;
     let ref_str = obj.get("$ref")?.as_str()?;
     if ref_str.starts_with('#') {
@@ -1632,7 +2046,12 @@ fn pure_external_reexport_target(val: &Value, ext_stem_pascal: &str) -> Option<S
     if has_other_constraints {
         return None;
     }
-    Some(ref_to_def_name(ref_str, Some(ext_stem_pascal)))
+    Some(resolve_ext_external_ref_target(
+        ref_str,
+        ext_item,
+        ext_stem_pascal,
+        ext_file_overrides,
+    ))
 }
 
 /// Record direct `allOf` supertype file stems for non-extension loaded schemas (both root
@@ -1682,13 +2101,14 @@ fn strip_covered_base_refs(
     base_supertypes: &BTreeMap<String, BTreeSet<String>>,
     local_def_uses: &mut BTreeMap<String, usize>,
     stripped_defs: &mut BTreeSet<String>,
+    force_clone: bool,
 ) {
     let resolved_base = deref_base_node(base_node, base_defs);
     let covered_base_refs =
         collect_direct_enforced_base_defs(base_node, base_defs, base_supertypes);
 
     // Strip only the covered `$ref` keyword (preserving any sibling constraints & boolean branches).
-    strip_covered_allof_refs(delta_node, |ref_str| {
+    strip_covered_allof_refs(delta_node, &mut |ref_str| {
         ref_str
             .strip_prefix("#/$defs/")
             .is_some_and(|t| covered_base_refs.contains(t))
@@ -1699,16 +2119,16 @@ fn strip_covered_base_refs(
     });
 
     // If delta_node references an extension-local overlay def, avoid mutating a shared helper
-    // in place when it has > 1 use-site (which may include an uncovered extension-only property).
-    // Instead, specialize a fresh `<def>Overlay` clone for this covered site and leave the
-    // original helper intact for uncovered sites.
+    // in place when it has > 1 use-site OR when we are already inside a cloned multi-use parent
+    // (otherwise a child helper referenced once inside a cloned parent would still be mutated in
+    // place, stripping base constraints from the uncovered copy of the parent).
     if let Some(def_name) = local_def_ref(delta_node).map(str::to_string) {
         if stripped_defs.contains(&def_name) {
             return;
         }
         if let Some(orig_def) = ext_local_defs.get(&def_name).cloned() {
             let uses = local_def_uses.get(&def_name).copied().unwrap_or(1);
-            if uses <= 1 {
+            if !force_clone && uses <= 1 {
                 if let Some(mut local_def) = ext_local_defs.remove(&def_name) {
                     if stripped_defs.insert(def_name.clone()) {
                         strip_covered_base_refs(
@@ -1720,6 +2140,7 @@ fn strip_covered_base_refs(
                             base_supertypes,
                             local_def_uses,
                             stripped_defs,
+                            false,
                         );
                     }
                     ext_local_defs.insert(def_name, local_def);
@@ -1737,6 +2158,7 @@ fn strip_covered_base_refs(
                     base_supertypes,
                     local_def_uses,
                     &mut local_visited,
+                    true,
                 );
                 if specialized != orig_def {
                     let spec_name = allocate_overlay_def_name(&def_name, ext_local_defs);
@@ -1766,6 +2188,7 @@ fn strip_covered_base_refs(
                 base_supertypes,
                 local_def_uses,
                 stripped_defs,
+                force_clone,
             );
         }
     }
@@ -1788,6 +2211,7 @@ fn strip_covered_base_refs(
                             base_supertypes,
                             local_def_uses,
                             stripped_defs,
+                            force_clone,
                         );
                     }
                 }
@@ -1808,6 +2232,7 @@ fn strip_covered_base_refs(
                 base_supertypes,
                 local_def_uses,
                 stripped_defs,
+                force_clone,
             );
         }
     }
@@ -1908,9 +2333,11 @@ fn collect_base_props_rec<'a>(
             out.entry(k.clone()).or_default().push(v);
         }
     }
-    if let Some(all_of) = node.get("allOf").and_then(Value::as_array) {
-        for branch in all_of {
-            collect_base_props_rec(branch, base_defs, out, visited);
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if let Some(branches) = node.get(key).and_then(Value::as_array) {
+            for branch in branches {
+                collect_base_props_rec(branch, base_defs, out, visited);
+            }
         }
     }
 }

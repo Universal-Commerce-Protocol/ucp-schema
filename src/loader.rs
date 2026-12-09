@@ -247,6 +247,10 @@ struct UcpRetriever {
     prefixes: std::sync::Mutex<Vec<(String, PathBuf)>>,
     /// Explicit URL→path mapping (`--schema-local-base`/`--schema-remote-base`).
     mapping: Option<(PathBuf, String)>,
+    /// Whether `file://` local-disk retrievals are permitted (false when bundling a remote URL).
+    allow_local_files: bool,
+    /// Optional canonical directory boundary that all local-disk retrievals must stay within.
+    local_root_bound: Option<PathBuf>,
     /// Documents already fetched over HTTP during this [`RemoteSession`],
     /// so a schema shared by the root and several extensions is downloaded
     /// once instead of once per document that refers to it.
@@ -286,8 +290,25 @@ fn fetch_remote(url: &str, docs: Option<&RemoteDocs>) -> Result<Value, ResolveEr
 impl UcpRetriever {
     /// Load from disk and learn the document's own `$id` directory so that
     /// refs *it* declares (resolved against its `$id`) map back to its
-    /// directory.
+    /// directory. Enforces `local_root_bound` on every disk load when set.
     fn load_and_learn(&self, path: &Path) -> Result<Value, ResolveError> {
+        if let Some(bound) = &self.local_root_bound {
+            let canon = path
+                .canonicalize()
+                .map_err(|source| ResolveError::ReadError {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            if !canon.starts_with(bound) {
+                return Err(ResolveError::BundleError {
+                    message: format!(
+                        "referenced local schema '{}' escapes --schema-local-base '{}'",
+                        path.display(),
+                        bound.display()
+                    ),
+                });
+            }
+        }
         let mut doc = load_schema(path)?;
         prepare_document(&mut doc)?;
         if let (Some(id), Some(dir)) = (doc.get("$id").and_then(Value::as_str), path.parent()) {
@@ -332,6 +353,9 @@ impl jsonschema::Retrieve for UcpRetriever {
         //    letter — `file:///C:/x` is `C:\x`, not `/C:/x`. Stripping the
         //    scheme as text inverts neither.
         if uri.starts_with("file://") {
+            if !self.allow_local_files {
+                return Err(format!("remote schema cannot retrieve local file URI: {uri}").into());
+            }
             let path = Url::parse(uri)
                 .ok()
                 .and_then(|url| url.to_file_path().ok())
@@ -573,6 +597,28 @@ fn canonical_dir(dir: &Path) -> PathBuf {
     dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
 }
 
+/// Bundle references using a local physical base directory, enforcing containment within
+/// `local_root_bound` on every transitive disk retrieval.
+pub(crate) fn bundle_refs_contained(
+    schema: &mut Value,
+    base_dir: &Path,
+    local_root_bound: Option<&Path>,
+    mapping: Option<(PathBuf, String)>,
+) -> Result<(), ResolveError> {
+    let base_dir = canonical_dir(base_dir);
+    let base_uri = directory_uri(&base_dir)?;
+    let bound = local_root_bound.map(canonical_dir);
+    flatten_with(
+        schema,
+        Some(base_dir),
+        base_uri,
+        mapping,
+        bound,
+        #[cfg(feature = "remote")]
+        None,
+    )
+}
+
 fn flatten(
     schema: &mut Value,
     base_dir: Option<PathBuf>,
@@ -584,6 +630,7 @@ fn flatten(
         base_dir,
         base_uri,
         mapping,
+        None,
         #[cfg(feature = "remote")]
         None,
     )
@@ -633,6 +680,7 @@ impl RemoteSession {
             None,
             base_url.to_string(),
             None,
+            None,
             Some(self.docs.clone()),
         )
     }
@@ -643,6 +691,7 @@ fn flatten_with(
     base_dir: Option<PathBuf>,
     base_uri: String,
     mapping: Option<(PathBuf, String)>,
+    local_root_bound: Option<PathBuf>,
     #[cfg(feature = "remote")] remote_docs: Option<RemoteDocs>,
 ) -> Result<(), ResolveError> {
     // Work on a copy: the input must stay untouched on any error path.
@@ -659,6 +708,8 @@ fn flatten_with(
     let retriever = UcpRetriever {
         prefixes: std::sync::Mutex::new(prefixes),
         mapping,
+        allow_local_files: base_dir.is_some(),
+        local_root_bound,
         #[cfg(feature = "remote")]
         remote_docs,
     };
@@ -976,7 +1027,8 @@ fn collapse_and_strip(schema: &mut Value, is_root: bool) -> bool {
                         has_ref |= collapse_children(entry);
                     }
                 }
-            } else if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+            } else if key != "dependentRequired" && !INSTANCE_DATA_KEYWORDS.contains(&key.as_str())
+            {
                 has_ref |= collapse_children(child);
             }
         }
@@ -1510,9 +1562,16 @@ mod tests {
                 "default": { "type": "string" },
                 "const": { "type": "integer" }
             },
+            "dependentRequired": {
+                "$id": ["$schema"]
+            },
             "required": ["$id", "$schema"]
         });
         bundle_refs(&mut schema, tmp.path()).unwrap();
+        assert_eq!(
+            schema["dependentRequired"],
+            serde_json::json!({ "$id": ["$schema"] })
+        );
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.get("$id"),

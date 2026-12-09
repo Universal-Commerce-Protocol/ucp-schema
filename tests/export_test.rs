@@ -406,3 +406,48 @@ fn export_cli_accepts_short_output_flag() {
     let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap();
     assert_eq!(parsed["type"], "object");
 }
+
+#[test]
+fn empty_path_http_root_id_matches_self_ref_and_cross_dialect_pointer_fails_closed() {
+    // 1. Empty-path HTTP(S) root `$id` ("https://example.test") must match `"https://example.test#/$defs/s"`.
+    let empty_path = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.test",
+        "type": "object",
+        "properties": {
+            "s": { "$ref": "https://example.test#/$defs/s" }
+        },
+        "$defs": {
+            "s": { "type": "string", "minLength": 2 }
+        }
+    });
+    assert_equivalent(
+        &empty_path,
+        &[json!({ "s": "ok" })],
+        &[json!({ "s": "x" }), json!({ "s": 1 })],
+    );
+
+    // 2. Root-relative JSON Pointer jumping into an embedded Draft-07 `$id` resource must fail closed.
+    let cross_dialect = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.test/root.json",
+        "type": "object",
+        "properties": {
+            "x": { "$ref": "#/$defs/legacy/$defs/a" }
+        },
+        "$defs": {
+            "legacy": {
+                "$id": "https://example.test/legacy.json",
+                "$schema": "https://json-schema.org/draft-07/schema#",
+                "$defs": {
+                    "a": { "type": "object", "dependencies": { "k": ["v"] } }
+                }
+            }
+        }
+    });
+    let err = export_schema(&cross_dialect).unwrap_err().to_string();
+    assert!(
+        err.contains("unsupported dialect"),
+        "expected cross-dialect pointer rejection, got: {err}"
+    );
+}

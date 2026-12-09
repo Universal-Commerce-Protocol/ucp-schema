@@ -1076,7 +1076,17 @@ fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
         validate_output_outside_schema_dir(dir, out, OutputDirPolicy::Types)?;
     }
     if let (Some(dir), Some(out_dir)) = (&args.schema_dir, &args.out_dir) {
-        validate_output_outside_schema_dir(dir, out_dir, OutputDirPolicy::DisallowInside)?;
+        // Also check the layered output files and subdirectories so passing an ancestor
+        // of `--schema-dir` or a symlinked file target cannot write inside `--schema-dir`.
+        for target in [
+            out_dir.clone(),
+            out_dir.join("manifest.json"),
+            out_dir.join("schemas/base"),
+            out_dir.join("schemas/base/types.json"),
+            out_dir.join("schemas/extensions"),
+        ] {
+            validate_output_outside_schema_dir(dir, &target, OutputDirPolicy::DisallowInside)?;
+        }
     }
     let mut options = GenerateTypesOptions::new()
         .capabilities(args.capabilities)
@@ -1113,20 +1123,24 @@ fn validate_output_outside_schema_dir(
     output: &Path,
     policy: OutputDirPolicy,
 ) -> Result<(), u8> {
+    let resolved_dir = resolve_path_for_prefix_check(schema_dir)?;
+    let resolved_out = resolve_path_for_prefix_check(output)?;
     let allowed = |n: &str| match policy {
         OutputDirPolicy::OpenApi => n == "openapi.json" || n.ends_with(".openapi.json"),
         OutputDirPolicy::Types => n.ends_with(".types.json"),
         OutputDirPolicy::DisallowInside => false,
     };
-    if output
+    let name_allowed = output
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(allowed)
-    {
+        && resolved_out
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(allowed);
+    if name_allowed {
         return Ok(());
     }
-    let resolved_dir = resolve_path_for_prefix_check(schema_dir);
-    let resolved_out = resolve_path_for_prefix_check(output);
     if resolved_out.starts_with(&resolved_dir) {
         match policy {
             OutputDirPolicy::OpenApi => eprintln!(
@@ -1147,15 +1161,26 @@ fn validate_output_outside_schema_dir(
     Ok(())
 }
 
-fn resolve_path_for_prefix_check(p: &Path) -> PathBuf {
+fn resolve_path_for_prefix_check(p: &Path) -> Result<PathBuf, u8> {
+    resolve_path_with_symlink_depth(p, 0)
+}
+
+fn resolve_path_with_symlink_depth(p: &Path, depth: u8) -> Result<PathBuf, u8> {
+    if depth > 16 {
+        eprintln!(
+            "Error: symlink traversal limit exceeded while checking output path: {}",
+            p.display()
+        );
+        return Err(2);
+    }
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
         std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
     };
-    // Walk component-by-component, canonicalizing whenever the accumulated prefix exists
-    // on disk so symlinks (e.g. `/work/alias -> /work/schemas`) are resolved BEFORE any
-    // nonexistent suffix segments or `..` components are evaluated.
+    // Walk component-by-component, canonicalizing existing prefixes AND following dangling
+    // symlinks via `read_link` (failing closed if symlink depth exceeds 16) so symlinked
+    // nonexistent paths pointing into `--schema-dir` are resolved accurately.
     let mut resolved = PathBuf::new();
     for comp in abs.components() {
         match comp {
@@ -1170,11 +1195,29 @@ fn resolve_path_for_prefix_check(p: &Path) -> PathBuf {
                 resolved.push(c.as_os_str());
                 if let Ok(canon) = resolved.canonicalize() {
                     resolved = canon;
+                } else if std::fs::symlink_metadata(&resolved)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    let target = std::fs::read_link(&resolved).map_err(|_| {
+                        eprintln!(
+                            "Error: cannot read symlink while checking output path: {}",
+                            resolved.display()
+                        );
+                        2u8
+                    })?;
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved
+                            .parent()
+                            .map_or_else(|| target.clone(), |parent| parent.join(&target))
+                    };
+                    resolved = resolve_path_with_symlink_depth(&next, depth + 1)?;
                 }
             }
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 struct GenerateOpenapiArgs {

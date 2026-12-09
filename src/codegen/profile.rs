@@ -773,8 +773,41 @@ fn relocate_url_to_local_services(
     url_str: &str,
     local_schema_roots: &[LocalSchemaRoot],
 ) -> Option<String> {
+    // Parse with `url::Url` first so `..` segments in the URL path are normalized per RFC 3986
+    // before extracting the `/services/` suffix, and reject any traversal escaping `services/`.
+    let parsed = Url::parse(url_str).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let normalized_url = parsed.as_str();
     let (target_origin, target_version, rel_after_services) =
-        split_url_marker(url_str, "/services/")?;
+        split_url_marker(normalized_url, "/services/")?;
+    if rel_after_services.is_empty()
+        || Path::new(rel_after_services).is_absolute()
+        || rel_after_services.contains('\\')
+        || rel_after_services
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+
+    let check_contained = |services_root: &Path| -> Option<String> {
+        let norm_root = normalize_lexical_path(services_root);
+        let candidate = normalize_lexical_path(&norm_root.join(rel_after_services));
+        if !candidate.starts_with(&norm_root) || !candidate.exists() {
+            return None;
+        }
+        if let (Ok(canon_root), Ok(canon_cand)) =
+            (norm_root.canonicalize(), candidate.canonicalize())
+        {
+            if !canon_cand.starts_with(&canon_root) {
+                return None;
+            }
+        }
+        Some(candidate.to_string_lossy().into_owned())
+    };
+
     for root in local_schema_roots {
         if root.origin != target_origin {
             continue;
@@ -785,18 +818,14 @@ fn relocate_url_to_local_services(
         let Some(source_root) = root.path.parent() else {
             continue;
         };
-        let candidate =
-            normalize_lexical_path(&source_root.join("services").join(rel_after_services));
-        if candidate.exists() {
-            return Some(candidate.to_string_lossy().into_owned());
+        if let Some(hit) = check_contained(&source_root.join("services")) {
+            return Some(hit);
         }
     }
     if !is_url(profile_source) {
         for ancestor in Path::new(profile_source).ancestors().skip(1) {
-            let candidate =
-                normalize_lexical_path(&ancestor.join("services").join(rel_after_services));
-            if candidate.exists() {
-                return Some(candidate.to_string_lossy().into_owned());
+            if let Some(hit) = check_contained(&ancestor.join("services")) {
+                return Some(hit);
             }
         }
     }
