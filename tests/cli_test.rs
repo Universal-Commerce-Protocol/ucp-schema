@@ -992,7 +992,7 @@ mod bundle {
             }"#,
         );
 
-        cmd()
+        let output = cmd()
             .args([
                 "resolve",
                 schema.to_str().unwrap(),
@@ -1003,8 +1003,19 @@ mod bundle {
             ])
             .assert()
             .success()
-            // Self-root ref should be preserved (can't inline recursive)
-            .stdout(predicate::str::contains(r##""$ref":"#""##));
+            .get_output()
+            .stdout
+            .clone();
+        // The recursion is retained as a reference (it cannot be inlined) and
+        // still denotes node.json's root, not the bundling document's root.
+        // Asserted as verdicts: the retained ref's text is a bundling detail.
+        let bundled: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert!(bundled.to_string().contains(r##""$ref":"#/definitions/"##));
+        let validator = jsonschema::validator_for(&bundled).unwrap();
+        let deep = |value: serde_json::Value| serde_json::json!({"tree":{"children":[{"children":[{"value": value}]}]}});
+        assert!(validator.is_valid(&deep(serde_json::json!("leaf"))));
+        assert!(!validator.is_valid(&deep(serde_json::json!(1))));
+        assert!(validator.is_valid(&serde_json::json!({"tree":{"children":[{"tree":1}]}})));
     }
 
     #[test]

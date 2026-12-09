@@ -1,0 +1,328 @@
+//! Stable-workspace contained acquisition. Physical identities never serve as
+//! logical URI bases. This is not a concurrent-adversary filesystem sandbox.
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use serde_json::Value;
+use url::Url;
+
+use super::{error, LinkError};
+
+/// An explicit retrieval policy. Empty roots deny all file access; network
+/// access is opt-in and uses the existing loader/client (and `remote` feature).
+#[derive(Clone, Debug, Default)]
+pub struct AcquisitionPolicy {
+    roots: Vec<PathBuf>,
+    mirrors: Vec<(Url, PathBuf)>,
+    remote: bool,
+}
+
+/// A mapping miss is not an authorization denial. Callers must never turn
+/// `AccessDenied` into a remote or raw-file fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mapping {
+    NotApplicable,
+    Local(PathBuf),
+    AccessDenied(String),
+}
+
+impl AcquisitionPolicy {
+    pub fn new(roots: impl IntoIterator<Item = PathBuf>, remote: bool) -> Result<Self, LinkError> {
+        let roots = roots
+            .into_iter()
+            .map(|p| p.canonicalize().map_err(error))
+            .collect::<Result<Vec<_>, _>>()?;
+        if roots.iter().any(|p| !p.is_dir()) {
+            return Err(error("acquisition root must be a directory"));
+        }
+        Ok(Self {
+            roots,
+            mirrors: Vec::new(),
+            remote,
+        })
+    }
+
+    /// Map an origin/path prefix, on a segment boundary, to an authorized root.
+    /// A matching origin outside that prefix is denied, not fetched remotely.
+    pub fn with_mirror(mut self, prefix: &str, local: &Path) -> Result<Self, LinkError> {
+        let mut prefix = Url::parse(prefix).map_err(error)?;
+        if !matches!(prefix.scheme(), "http" | "https")
+            || prefix.query().is_some()
+            || prefix.fragment().is_some()
+            || !prefix.username().is_empty()
+            || prefix.password().is_some()
+        {
+            return Err(error("mirror requires an HTTP(S) origin/path prefix"));
+        }
+        let path = format!("{}/", prefix.path().trim_end_matches('/'));
+        prefix.set_path(&path);
+        let local = local.canonicalize().map_err(error)?;
+        if !local.is_dir() || !self.roots.iter().any(|r| local.starts_with(r)) {
+            return Err(error("mirror directory outside allowed roots"));
+        }
+        self.mirrors.push((prefix, local));
+        Ok(self)
+    }
+
+    pub fn map_url(&self, url: &Url) -> Mapping {
+        let mut origin_matched = false;
+        for (prefix, local) in &self.mirrors {
+            if url.origin() != prefix.origin() {
+                continue;
+            }
+            origin_matched = true;
+            if url.query().is_some() || !url.username().is_empty() || url.password().is_some() {
+                return Mapping::AccessDenied(url.to_string());
+            }
+            if let Some(suffix) = url.path().strip_prefix(prefix.path()) {
+                // Decode URL path segments through the existing URL implementation;
+                // containment below checks decoded traversal and symlinks as well.
+                let encoded = format!("file:///{}", suffix);
+                let Ok(path) = Url::parse(&encoded).and_then(|u| {
+                    u.to_file_path()
+                        .map_err(|()| url::ParseError::InvalidDomainCharacter)
+                }) else {
+                    return Mapping::AccessDenied(url.to_string());
+                };
+                let Ok(relative) = path.strip_prefix("/") else {
+                    return Mapping::AccessDenied(url.to_string());
+                };
+                let candidate = local.join(relative);
+                return match candidate.canonicalize() {
+                    Ok(path) if path.starts_with(local) => Mapping::Local(path),
+                    _ => Mapping::AccessDenied(format!(
+                        "unavailable or outside mirror: {}",
+                        candidate.display()
+                    )),
+                };
+            }
+        }
+        if origin_matched {
+            Mapping::AccessDenied(format!("outside mirror prefix: {url}"))
+        } else {
+            Mapping::NotApplicable
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PhysicalId {
+    Local(PathBuf),
+    Remote(String),
+}
+
+/// Owned, cached source with a private canonical physical identity and a separate
+/// logical base. The same API accepts schemas, profiles, and OpenRPC documents.
+#[derive(Clone, Debug)]
+pub struct AcquiredDocument {
+    id: PhysicalId,
+    logical_uri: String,
+    value: Value,
+}
+impl AcquiredDocument {
+    pub fn logical_uri(&self) -> &str {
+        &self.logical_uri
+    }
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    docs: HashMap<PhysicalId, Value>,
+    claims: HashMap<String, PhysicalId>,
+}
+
+/// One compilation's immutable parsed documents. Repeated canonical aliases do
+/// not reread disk or network; distinct documents claiming one `$id` are errors.
+#[derive(Clone)]
+pub struct Acquirer {
+    policy: AcquisitionPolicy,
+    cache: Arc<Mutex<Cache>>,
+}
+impl Acquirer {
+    pub fn new(policy: AcquisitionPolicy) -> Self {
+        Self {
+            policy,
+            cache: Arc::default(),
+        }
+    }
+
+    /// Acquire an explicit caller-selected root, subject to the local/remote policy.
+    pub fn acquire(&self, source: &str) -> Result<AcquiredDocument, LinkError> {
+        self.read(source, true)
+    }
+
+    /// Acquire a URL advertised by an owned document, relative to its retrieval
+    /// URI. HTTP origins (including mirrors) cannot grant local file authority.
+    pub fn acquire_relative(
+        &self,
+        parent: &AcquiredDocument,
+        reference: &str,
+    ) -> Result<AcquiredDocument, LinkError> {
+        let base = Url::parse(parent.logical_uri()).map_err(error)?;
+        let source = base.join(reference).map_err(error)?;
+        self.read(source.as_str(), base.scheme() == "file")
+    }
+
+    fn read(&self, source: &str, allow_file: bool) -> Result<AcquiredDocument, LinkError> {
+        let (id, logical_uri) = match Url::parse(source) {
+            Ok(mut url) => {
+                url.set_fragment(None);
+                match url.scheme() {
+                    "http" | "https" => match self.policy.map_url(&url) {
+                        Mapping::Local(path) => (PhysicalId::Local(path), url.to_string()),
+                        Mapping::AccessDenied(why) => {
+                            return Err(error(format!("access denied: {why}")))
+                        }
+                        Mapping::NotApplicable if self.policy.remote => {
+                            (PhysicalId::Remote(url.to_string()), url.to_string())
+                        }
+                        Mapping::NotApplicable => {
+                            return Err(error(format!(
+                                "access denied: remote retrieval disabled: {url}"
+                            )))
+                        }
+                    },
+                    "file" if allow_file => {
+                        let path = url.to_file_path().map_err(|()| error("invalid file URL"))?;
+                        self.local(&path)?
+                    }
+                    _ => {
+                        return Err(error(format!(
+                            "access denied: URI scheme or file reference: {url}"
+                        )))
+                    }
+                }
+            }
+            Err(_) if allow_file => self.local(Path::new(source))?,
+            Err(_) => return Err(error(format!("access denied: local reference: {source}"))),
+        };
+        let mut cache = self.cache.lock().map_err(error)?;
+        let value = if let Some(value) = cache.docs.get(&id) {
+            value.clone()
+        } else {
+            let value = match &id {
+                PhysicalId::Local(path) => crate::loader::load_schema(path).map_err(error)?,
+                PhysicalId::Remote(url) => crate::loader::load_schema_auto(url).map_err(error)?,
+            };
+            if let Some(claim) = value.get("$id").and_then(Value::as_str) {
+                let claim = Url::parse(&logical_uri)
+                    .and_then(|u| u.join(claim))
+                    .map_err(error)?
+                    .to_string();
+                if cache.claims.get(&claim).is_some_and(|first| first != &id) {
+                    return Err(error(format!(
+                        "distinct sources claim logical identity {claim}"
+                    )));
+                }
+                cache.claims.insert(claim, id.clone());
+            }
+            cache.docs.insert(id.clone(), value.clone());
+            value
+        };
+        if logical_uri.starts_with("http:") || logical_uri.starts_with("https:") {
+            let mut file_reference = false;
+            crate::loader::for_each_schema_object(&value, &mut |obj| {
+                if ["$ref", "$id"].iter().any(|key| {
+                    obj.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| Url::parse(r).is_ok_and(|u| u.scheme() == "file"))
+                }) {
+                    file_reference = true;
+                }
+            });
+            if file_reference {
+                return Err(error(
+                    "access denied: HTTP resource cannot reference file resources",
+                ));
+            }
+        }
+        Ok(AcquiredDocument {
+            id,
+            logical_uri,
+            value,
+        })
+    }
+
+    fn local(&self, path: &Path) -> Result<(PhysicalId, String), LinkError> {
+        let path = path
+            .canonicalize()
+            .map_err(|e| error(format!("access denied: {}: {e}", path.display())))?;
+        if !self.policy.roots.iter().any(|root| path.starts_with(root)) {
+            return Err(error(format!(
+                "access denied: outside allowed roots: {}",
+                path.display()
+            )));
+        }
+        let uri = Url::from_file_path(&path)
+            .map_err(|()| error("invalid file path"))?
+            .to_string();
+        Ok((PhysicalId::Local(path), uri))
+    }
+
+    /// Bundle using the legacy runtime transform, never the static linker.
+    pub fn bundle(&self, document: &AcquiredDocument) -> Result<Value, LinkError> {
+        let mut value = document.value.clone();
+        let physical_dir = match &document.id {
+            PhysicalId::Local(p) => p.parent().map(Path::to_path_buf),
+            PhysicalId::Remote(_) => None,
+        };
+        let logical_dir = value
+            .get("$id")
+            .and_then(Value::as_str)
+            .and_then(|s| Url::parse(s).ok())
+            .and_then(|u| u.join(".").ok());
+        let retriever = CheckedRetriever {
+            acquirer: self.clone(),
+            // Only a file-origin root can grant file access. An HTTP resource
+            // (including a mirrored one) cannot acquire it through a child ref.
+            allow_file: document.logical_uri.starts_with("file:"),
+            relocation: logical_dir.zip(physical_dir),
+        };
+        crate::loader::bundle_with_retriever(&mut value, document.logical_uri.clone(), retriever)
+            .map_err(error)?;
+        Ok(value)
+    }
+}
+
+struct CheckedRetriever {
+    acquirer: Acquirer,
+    allow_file: bool,
+    relocation: Option<(Url, PathBuf)>,
+}
+impl jsonschema::Retrieve for CheckedRetriever {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let source = uri.as_str();
+        // Prefer explicit URL policy. Local schema `$id` relocation is only
+        // available for a file-origin compilation and remains contained.
+        let unmapped = Url::parse(source)
+            .is_ok_and(|url| matches!(self.acquirer.policy.map_url(&url), Mapping::NotApplicable));
+        let mut doc = if self.allow_file && unmapped {
+            if let Some((prefix, directory)) = &self.relocation {
+                let mut policy = self.acquirer.policy.clone();
+                if matches!(prefix.scheme(), "http" | "https") {
+                    policy = policy.with_mirror(prefix.as_str(), directory)?;
+                }
+                Acquirer {
+                    policy,
+                    cache: self.acquirer.cache.clone(),
+                }
+                .read(source, true)?
+            } else {
+                self.acquirer.read(source, true)?
+            }
+        } else {
+            self.acquirer.read(source, false)?
+        };
+        // No data transformation here: the loader prepares every fetched doc.
+        Ok(std::mem::take(&mut doc.value))
+    }
+}

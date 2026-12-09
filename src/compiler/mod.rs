@@ -1,0 +1,26 @@
+//! Static, closed-registry Draft 2020-12 linking over explicitly owned sources.
+mod acquire;
+mod link;
+mod operation;
+mod relocate;
+mod source;
+
+pub use acquire::{AcquiredDocument, Acquirer, AcquisitionPolicy, Mapping};
+pub use operation::{compile_activation, compile_operation, compile_profile, ExactOperation};
+
+pub use link::{link, LinkedSchema};
+pub(crate) use relocate::{canonical_identity, external_references, relocate, Arena};
+pub use source::{SelectedEntry, SourceId, SourceStore, SourceStoreBuilder};
+
+/// A source registration, resolution, or unsupported-feature diagnostic.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot link schema: {message}")]
+pub struct LinkError {
+    message: String,
+}
+
+pub(crate) fn error(message: impl std::fmt::Display) -> LinkError {
+    LinkError {
+        message: message.to_string(),
+    }
+}

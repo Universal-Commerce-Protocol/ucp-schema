@@ -89,6 +89,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Link a local, already-resolved Draft 2020-12 schema without fetching or factoring.
+    Export(ExportArgs),
+
     /// Resolve a schema for a specific direction and operation.
     /// Accepts a schema file or a self-describing payload (auto-composes if payload detected).
     Resolve(ResolveArgs),
@@ -112,6 +115,24 @@ enum Commands {
         group(clap::ArgGroup::new("src").required(true).args(["profile", "schema_dir"]))
     )]
     GenerateOpenapi(GenerateOpenapiArgs),
+}
+
+#[derive(Args)]
+struct ExportArgs {
+    schema: PathBuf,
+    /// Register this schema region explicitly (e.g. inside an OpenRPC document).
+    #[arg(long, default_value = "")]
+    schema_pointer: String,
+    /// Select a schema coordinate within the registered region (defaults to its root).
+    #[arg(long)]
+    pointer: Option<String>,
+    /// Absolute logical retrieval URI (defaults to the canonical input file URI).
+    #[arg(long)]
+    base_uri: Option<String>,
+    #[arg(long, short)]
+    output: Option<PathBuf>,
+    #[arg(long)]
+    pretty: bool,
 }
 
 #[derive(Args)]
@@ -357,6 +378,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
+        Commands::Export(args) => run_export(args),
         Commands::Resolve(args) => run_resolve(args),
         Commands::Compose(args) => run_compose(args),
         Commands::Validate(args) => run_validate(args),
@@ -369,6 +391,35 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => ExitCode::from(code),
     }
+}
+
+fn run_export(args: ExportArgs) -> Result<(), u8> {
+    use ucp_schema::compiler::{link, SourceStoreBuilder};
+    let canonical = args.schema.canonicalize().map_err(|e| {
+        report_error(false, &e.to_string());
+        2u8
+    })?;
+    let schema = load_schema(&canonical).map_err(cli_err(false))?;
+    let base = args.base_uri.unwrap_or_else(|| {
+        url::Url::from_file_path(&canonical)
+            .expect("absolute input path")
+            .to_string()
+    });
+    let mut builder = SourceStoreBuilder::new();
+    let source = builder.add_document(canonical.display().to_string(), schema);
+    builder.register_schema(source, &args.schema_pointer, base);
+    let result = (|| {
+        let store = builder.build()?;
+        link(store.select(
+            source,
+            args.pointer.as_deref().unwrap_or(&args.schema_pointer),
+        )?)
+    })()
+    .map_err(|e| {
+        report_error(false, &e.to_string());
+        1u8
+    })?;
+    write_json_output(result.as_value(), args.output, args.pretty)
 }
 
 /// Resolve a schema for a specific direction and operation.
