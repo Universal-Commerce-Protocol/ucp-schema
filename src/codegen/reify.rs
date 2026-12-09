@@ -11,6 +11,7 @@ use crate::codegen::normalizer::{
     update_request_slice_metadata,
 };
 use crate::codegen::{directional_request_suffix, local_def_ref, CodegenError};
+use crate::error::ResolveError;
 use crate::types::UCP_ANNOTATIONS;
 
 /// Derive a canonical PascalCase variant name from `parent_name` and a discriminator `tag_value`.
@@ -54,8 +55,10 @@ pub fn hoist_inline_conditional_variants(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let root_names = plan_variant_names(&root_entries, root_raw_schemas)?;
     for (parent_name, mut parent_schema) in root_entries {
-        let hoisted = extract_hoisted_variants(&parent_name, &mut parent_schema);
+        let hoisted =
+            extract_hoisted_variants(&parent_name, &mut parent_schema, &root_names[&parent_name]);
         if hoisted.is_empty() {
             continue;
         }
@@ -67,8 +70,10 @@ pub fn hoist_inline_conditional_variants(
 
     let def_entries: Vec<(String, Value)> =
         defs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let def_names = plan_variant_names(&def_entries, defs)?;
     for (parent_name, mut parent_schema) in def_entries {
-        let hoisted = extract_hoisted_variants(&parent_name, &mut parent_schema);
+        let hoisted =
+            extract_hoisted_variants(&parent_name, &mut parent_schema, &def_names[&parent_name]);
         if hoisted.is_empty() {
             continue;
         }
@@ -87,7 +92,91 @@ pub fn hoist_inline_conditional_variants(
     Ok(())
 }
 
-fn extract_hoisted_variants(parent_name: &str, parent_schema: &mut Value) -> Vec<(String, Value)> {
+/// Decide the final name of every variant each parent will hoist, so that two parents never
+/// write the same name. `derive_variant_name` drops a parent's leading word, so collision-qualified
+/// parents such as `FoodFulfillmentMethod` and `ShoppingFulfillmentMethod` both derive
+/// `PickupFulfillmentMethod`. When that happens, each colliding variant keeps the words that
+/// distinguish its parent (`FoodPickupFulfillmentMethod`, `ShoppingPickupFulfillmentMethod`).
+/// Names that do not collide are unchanged. A name that still collides, with another variant or
+/// with an existing schema, is an error rather than a silent overwrite.
+fn plan_variant_names(
+    entries: &[(String, Value)],
+    existing: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, CodegenError> {
+    let mut derived: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (parent_name, parent_schema) in entries {
+        let mut scratch = parent_schema.clone();
+        let names: Vec<String> =
+            extract_hoisted_variants(parent_name, &mut scratch, &BTreeMap::new())
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+        for name in &names {
+            by_name.entry(name.clone()).or_default().push(parent_name);
+        }
+        derived.insert(parent_name, names);
+    }
+
+    let mut plan: BTreeMap<String, BTreeMap<String, String>> = entries
+        .iter()
+        .map(|(parent, _)| (parent.clone(), BTreeMap::new()))
+        .collect();
+    for (name, parents) in &by_name {
+        if parents.len() < 2 {
+            continue;
+        }
+        for (parent, prefix) in parents.iter().zip(distinguishing_prefixes(parents)) {
+            plan.get_mut(*parent)
+                .expect("every parent is planned")
+                .insert(name.clone(), format!("{prefix}{name}"));
+        }
+    }
+
+    let mut owner: BTreeMap<String, &str> = BTreeMap::new();
+    for (parent, names) in &derived {
+        for name in names {
+            let final_name = plan[*parent].get(name).unwrap_or(name);
+            let clash = owner
+                .insert(final_name.clone(), parent)
+                .map(|other| format!("variants of '{other}' and '{parent}'"))
+                .or_else(|| {
+                    existing
+                        .contains_key(final_name)
+                        .then(|| format!("a variant of '{parent}' and an existing schema"))
+                });
+            if let Some(what) = clash {
+                return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
+                    message: format!("hoisted variant name collision on '{final_name}': {what}"),
+                }));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// For parents that share a PascalCase word suffix (`FoodFulfillmentMethod`,
+/// `ShoppingFulfillmentMethod`), the leading words that tell them apart (`Food`, `Shopping`).
+fn distinguishing_prefixes(parents: &[&str]) -> Vec<String> {
+    let words: Vec<Vec<String>> = parents.iter().map(|p| split_pascal_words(p)).collect();
+    let shortest = words.iter().map(Vec::len).min().unwrap_or(0);
+    let shared = (0..shortest)
+        .take_while(|&i| {
+            let w = &words[0][words[0].len() - 1 - i];
+            words.iter().all(|ws| &ws[ws.len() - 1 - i] == w)
+        })
+        .count();
+    words
+        .iter()
+        .map(|ws| ws[..ws.len() - shared].concat())
+        .collect()
+}
+
+fn extract_hoisted_variants(
+    parent_name: &str,
+    parent_schema: &mut Value,
+    renames: &BTreeMap<String, String>,
+) -> Vec<(String, Value)> {
     let base_template = parent_schema.clone();
     let Some(base_obj) = base_template.as_object() else {
         return Vec::new();
@@ -121,7 +210,8 @@ fn extract_hoisted_variants(parent_name: &str, parent_schema: &mut Value) -> Vec
             continue;
         };
 
-        let variant_name = derive_variant_name(parent_name, &tag_val);
+        let derived = derive_variant_name(parent_name, &tag_val);
+        let variant_name = renames.get(&derived).cloned().unwrap_or(derived);
         let variant_schema = build_hoisted_variant_schema(
             &base_template,
             &then_obj,
@@ -1140,6 +1230,88 @@ mod tests {
         assert_eq!(
             derive_variant_name("Provider", "oauth2_provider"),
             "Oauth2Provider"
+        );
+    }
+
+    fn method_with_pickup(pickup_prop: &str) -> Value {
+        json!({
+            "type": "object",
+            "required": ["id", "type"],
+            "properties": {
+                "id": { "type": "string" },
+                "type": { "type": "string" }
+            },
+            "allOf": [{
+                "if": { "properties": { "type": { "const": "pickup" } } },
+                "then": {
+                    "properties": { pickup_prop: { "$ref": "#/$defs/LocationDestination" } }
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn hoist_inline_conditional_variants_keeps_colliding_variants_apart() {
+        let mut root_raw = BTreeMap::from([
+            (
+                "FoodFulfillmentMethod".to_string(),
+                method_with_pickup("destination"),
+            ),
+            (
+                "ShoppingFulfillmentMethod".to_string(),
+                method_with_pickup("destinations"),
+            ),
+        ]);
+        let mut defs = BTreeMap::new();
+
+        hoist_inline_conditional_variants(&mut root_raw, &mut defs, &mut BTreeSet::new()).unwrap();
+
+        assert!(!root_raw.contains_key("PickupFulfillmentMethod"));
+        for (parent, variant, prop) in [
+            (
+                "FoodFulfillmentMethod",
+                "FoodPickupFulfillmentMethod",
+                "destination",
+            ),
+            (
+                "ShoppingFulfillmentMethod",
+                "ShoppingPickupFulfillmentMethod",
+                "destinations",
+            ),
+        ] {
+            assert!(root_raw[variant]["properties"].get(prop).is_some());
+            assert_eq!(
+                root_raw[parent]["allOf"][0]["then"]["$ref"],
+                format!("#/$defs/{variant}")
+            );
+        }
+    }
+
+    #[test]
+    fn hoist_inline_conditional_variants_rejects_overwriting_an_existing_schema() {
+        let mut root_raw = BTreeMap::from([
+            (
+                "FulfillmentMethod".to_string(),
+                method_with_pickup("destinations"),
+            ),
+            ("PickupMethod".to_string(), json!({ "type": "object" })),
+        ]);
+
+        let err = hoist_inline_conditional_variants(
+            &mut root_raw,
+            &mut BTreeMap::new(),
+            &mut BTreeSet::new(),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("'PickupMethod'"), "{err}");
+    }
+
+    #[test]
+    fn distinguishing_prefixes_strips_the_shared_word_suffix() {
+        assert_eq!(
+            distinguishing_prefixes(&["FoodFulfillmentMethod", "OtherNameFulfillmentMethod"]),
+            ["Food", "OtherName"]
         );
     }
 

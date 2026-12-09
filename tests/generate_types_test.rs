@@ -439,17 +439,17 @@ fn ucp_corpus_full_compilation_has_zero_dangling_refs_or_annotations() {
         "#/$defs/PolicyBase"
     );
 
-    let complete_ap2_allof = bundle.defs["UcpCheckoutCompleteRequest"]["properties"]["ap2"]
+    let complete_ap2_allof = bundle.defs["ShoppingCheckoutCompleteRequest"]["properties"]["ap2"]
         ["allOf"]
         .as_array()
-        .expect("UcpCheckoutCompleteRequest.properties.ap2.allOf must be an array");
+        .expect("ShoppingCheckoutCompleteRequest.properties.ap2.allOf must be an array");
     assert_eq!(complete_ap2_allof.len(), 1);
     assert_eq!(
         complete_ap2_allof[0]["$ref"],
         "#/$defs/Ap2WithCheckoutMandateCompleteRequest"
     );
     assert_eq!(
-        bundle.defs["UcpCheckoutCompleteRequest"]["required"],
+        bundle.defs["ShoppingCheckoutCompleteRequest"]["required"],
         serde_json::json!(["payment"])
     );
     assert_eq!(
@@ -1657,16 +1657,16 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
     let bundle = generate_types(&GenerateTypesOptions::new().schema_dir(schema_dir)).unwrap();
     assert_bundle_invariants(&bundle.defs);
 
-    // 1. Pre-slicing inline variant hoisting on UcpFulfillmentMethod -> ShippingFulfillmentMethod, PickupFulfillmentMethod
+    // 1. Pre-slicing inline variant hoisting on ShoppingFulfillmentMethod -> ShippingFulfillmentMethod, ShoppingPickupFulfillmentMethod
     assert_has_defs(
         &bundle.defs,
         &[
             "ShippingFulfillmentMethod",
             "ShippingFulfillmentMethodCreateRequest",
             "ShippingFulfillmentMethodUpdateRequest",
-            "PickupFulfillmentMethod",
-            "PickupFulfillmentMethodCreateRequest",
-            "PickupFulfillmentMethodUpdateRequest",
+            "ShoppingPickupFulfillmentMethod",
+            "ShoppingPickupFulfillmentMethodCreateRequest",
+            "ShoppingPickupFulfillmentMethodUpdateRequest",
             "DeliveryFulfillmentMethod",
             "Oauth2Provider",
         ],
@@ -1677,10 +1677,10 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
         "#/$defs/ShippingDestinationCreateRequest"
     );
     assert!(
-        bundle.defs["PickupFulfillmentMethodCreateRequest"]["properties"]
+        bundle.defs["ShoppingPickupFulfillmentMethodCreateRequest"]["properties"]
             .get("destinations")
             .is_none(),
-        "PickupFulfillmentMethodCreateRequest must omit response-only destinations"
+        "ShoppingPickupFulfillmentMethodCreateRequest must omit response-only destinations"
     );
     assert_eq!(
         bundle.defs["Oauth2Provider"]["properties"]["type"]["const"],
@@ -1713,17 +1713,17 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
             .contains(&Value::String("type".to_string()))
     );
     assert!(
-        bundle.defs["PickupFulfillmentMethodUpdateRequest"]["required"]
+        bundle.defs["ShoppingPickupFulfillmentMethodUpdateRequest"]["required"]
             .as_array()
             .unwrap()
             .contains(&Value::String("type".to_string()))
     );
     assert_eq!(
-        bundle.defs["UcpFulfillmentMethodUpdateRequestBase"]["dependentRequired"],
+        bundle.defs["ShoppingFulfillmentMethodUpdateRequestBase"]["dependentRequired"],
         serde_json::json!({ "destinations": ["type"] })
     );
     assert_eq!(
-        bundle.defs["UcpFulfillmentMethodBase"]["dependentRequired"],
+        bundle.defs["ShoppingFulfillmentMethodBase"]["dependentRequired"],
         serde_json::json!({ "destinations": ["type"] })
     );
     assert!(bundle.defs["ShippingFulfillmentMethod"]
@@ -1834,11 +1834,11 @@ fn hoist_inline_conditional_variants_and_ast_normalizers_on_ucp_corpus() {
         })
     );
 
-    // 6. Single-object allOf flattening on ShippingDestination, UcpLocationDestination, FoodLocationDestination, CardPaymentInstrument, LookupLocation
+    // 6. Single-object allOf flattening on ShippingDestination, ShoppingLocationDestination, FoodLocationDestination, CardPaymentInstrument, LookupLocation
     for def_name in [
         "ShippingDestination",
         "ShippingDestinationCreateRequest",
-        "UcpLocationDestination",
+        "ShoppingLocationDestination",
         "FoodLocationDestination",
         "CardPaymentInstrument",
         "LookupLocation",
@@ -1881,10 +1881,10 @@ fn open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4() {
 
     let expected_open_unions: &[(&str, &[(&str, &str)])] = &[
         (
-            "UcpFulfillmentDestination",
+            "ShoppingFulfillmentDestination",
             &[
                 ("ShippingDestination", "shipping_address"),
-                ("UcpLocationDestination", "business_location"),
+                ("ShoppingLocationDestination", "business_location"),
             ],
         ),
         (
@@ -1895,45 +1895,45 @@ fn open_union_lowering_on_ucp_corpus_enforces_ou1_through_ou4() {
             ],
         ),
         (
-            "UcpFulfillmentMethod",
+            "ShoppingFulfillmentMethod",
             &[
-                ("PickupFulfillmentMethod", "pickup"),
                 ("ShippingFulfillmentMethod", "shipping"),
+                ("ShoppingPickupFulfillmentMethod", "pickup"),
             ],
         ),
         (
-            "UcpFulfillmentMethodCreateRequest",
+            "ShoppingFulfillmentMethodCreateRequest",
             &[
-                ("PickupFulfillmentMethodCreateRequest", "pickup"),
                 ("ShippingFulfillmentMethodCreateRequest", "shipping"),
+                ("ShoppingPickupFulfillmentMethodCreateRequest", "pickup"),
             ],
         ),
         (
-            "UcpFulfillmentMethodUpdateRequest",
+            "ShoppingFulfillmentMethodUpdateRequest",
             &[
-                ("PickupFulfillmentMethodUpdateRequest", "pickup"),
                 ("ShippingFulfillmentMethodUpdateRequest", "shipping"),
+                ("ShoppingPickupFulfillmentMethodUpdateRequest", "pickup"),
             ],
         ),
         (
             "FoodFulfillmentMethod",
             &[
                 ("DeliveryFulfillmentMethod", "delivery"),
-                ("PickupFulfillmentMethod", "pickup"),
+                ("FoodPickupFulfillmentMethod", "pickup"),
             ],
         ),
         (
             "FoodFulfillmentMethodCreateRequest",
             &[
                 ("DeliveryFulfillmentMethodCreateRequest", "delivery"),
-                ("PickupFulfillmentMethodCreateRequest", "pickup"),
+                ("FoodPickupFulfillmentMethodCreateRequest", "pickup"),
             ],
         ),
         (
             "FoodFulfillmentMethodUpdateRequest",
             &[
                 ("DeliveryFulfillmentMethodUpdateRequest", "delivery"),
-                ("PickupFulfillmentMethodUpdateRequest", "pickup"),
+                ("FoodPickupFulfillmentMethodUpdateRequest", "pickup"),
             ],
         ),
         (
