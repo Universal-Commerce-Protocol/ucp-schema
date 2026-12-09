@@ -96,7 +96,7 @@ Options:
   --request / --response      Direction (required for schema input, auto-inferred for payloads)
   --op <operation>            Operation; drives annotation visibility and, for
                               container capabilities, the {op}_{direction} shape
-                              (create/read/update/complete; search/lookup/get_product)
+                              (create/read/update/complete/cancel; search/lookup/get_product)
   --def <name>                Output a single $defs entry instead of the full
                               schema (container capabilities; see Concepts)
   --pretty                    Pretty-print JSON output
@@ -141,7 +141,7 @@ Options:
   --request / --response       Direction (required with --schema, auto-detected otherwise)
   --op <operation>             Operation; drives annotation visibility and, for
                                container capabilities, the {op}_{direction} shape
-                               (create/read/update/complete; search/lookup/get_product)
+                               (create/read/update/complete/cancel; search/lookup/get_product)
   --def <name>                 Validate against an explicit $defs entry, overriding
                                {op}_{direction} (see Concepts > Container Capabilities)
   --schema-local-base <dir>    Local directory to resolve schema URLs
@@ -329,7 +329,7 @@ Annotations can be **shorthand** (all operations) or **per-operation**, and requ
 }
 ```
 
-Valid operations: `create`, `read`, `update`, `complete`.
+Valid operations: `create`, `read`, `update`, `complete`, `cancel`.
 
 #### Schema transitions
 

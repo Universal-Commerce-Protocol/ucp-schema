@@ -2404,4 +2404,62 @@ mod tests {
             res.diagnostics
         );
     }
+
+    #[test]
+    fn lint_allows_cancel_operation_and_warns_on_unknown() {
+        let mut valid_file = NamedTempFile::new().unwrap();
+        writeln!(
+            valid_file,
+            r#"{{
+                "$id": "https://example.com/ok.json",
+                "properties": {{
+                    "note": {{
+                        "type": "string",
+                        "ucp_request": {{
+                            "create": "optional",
+                            "read": "omit",
+                            "update": "optional",
+                            "complete": "omit",
+                            "cancel": "omit"
+                        }},
+                        "ucp_response": {{
+                            "create": "optional",
+                            "read": "optional",
+                            "update": "optional",
+                            "complete": "optional",
+                            "cancel": "omit"
+                        }}
+                    }}
+                }}
+            }}"#
+        )
+        .unwrap();
+        let ok = lint_file(valid_file.path(), valid_file.path().parent().unwrap());
+        assert_eq!(ok.status, FileStatus::Ok, "{:?}", ok.diagnostics);
+        assert!(ok.diagnostics.is_empty(), "{:?}", ok.diagnostics);
+
+        let mut unknown_file = NamedTempFile::new().unwrap();
+        writeln!(
+            unknown_file,
+            r#"{{
+                "$id": "https://example.com/warn.json",
+                "properties": {{
+                    "note": {{
+                        "type": "string",
+                        "ucp_request": {{ "delete": "omit" }}
+                    }}
+                }}
+            }}"#
+        )
+        .unwrap();
+        let warn = lint_file(unknown_file.path(), unknown_file.path().parent().unwrap());
+        assert_eq!(warn.status, FileStatus::Warning, "{:?}", warn.diagnostics);
+        assert!(
+            warn.diagnostics.iter().any(|d| d.code == "W003"
+                && d.path == "/properties/note/ucp_request/delete"
+                && d.message.contains("cancel")),
+            "{:?}",
+            warn.diagnostics
+        );
+    }
 }

@@ -11,15 +11,14 @@
 //! bundler; the referencing-engine rewrite made them pass and removed the
 //! attributes.
 
-use std::fs;
-use std::path::Path;
+mod common;
 
+use common::{fixture_schemas_dir, TempSchemaDir};
 use serde_json::{json, Value};
-use tempfile::TempDir;
 use ucp_schema::{bundle_refs, load_schema};
 
 /// Bundle `root` (a file inside `dir`) and return the self-contained schema.
-fn bundle(dir: &Path, root: &str) -> Value {
+fn bundle(dir: &TempSchemaDir, root: &str) -> Value {
     let path = dir.join(root);
     let mut schema = load_schema(&path).expect("fixture loads");
     bundle_refs(&mut schema, path.parent().expect("fixture has a parent"))
@@ -48,10 +47,10 @@ fn oracle_is_valid(schema: &Value, instance: &Value) -> bool {
 /// resource B (outer binding): allows `path` at its own root only.
 #[test]
 fn fragment_ref_into_recursive_resource_preserves_target_root() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("a.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "a.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/a.json",
             "type": "object",
@@ -62,13 +61,11 @@ fn fragment_ref_into_recursive_resource_preserves_target_root() {
                 }
             },
             "additionalProperties": false
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("b.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "b.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/b.json",
             "type": "object",
@@ -77,12 +74,10 @@ fn fragment_ref_into_recursive_resource_preserves_target_root() {
                 "properties": { "$ref": "a.json#/properties/properties" }
             },
             "additionalProperties": false
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "b.json");
+    let bundled = bundle(&dir, "b.json");
 
     // `path` inside a nested constraint is governed by A's root, which
     // forbids it. The buggy bundler rebased `#` onto B, which allows it.
@@ -100,33 +95,29 @@ fn fragment_ref_into_recursive_resource_preserves_target_root() {
 /// *replace* target keys, silently dropping the target's `maximum: 50`.
 #[test]
 fn ref_siblings_apply_conjunctively() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("amount.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "amount.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/amount.json",
             "type": "integer",
             "maximum": 50
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("host.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "host.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/host.json",
             "type": "object",
             "properties": {
                 "v": { "$ref": "amount.json", "maximum": 100 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "host.json");
+    let bundled = bundle(&dir, "host.json");
 
     // Conjunction: max(50) AND max(100) — 75 violates the target's bound.
     assert!(
@@ -141,40 +132,34 @@ fn ref_siblings_apply_conjunctively() {
 /// than reject the schema.
 #[test]
 fn cross_file_recursion_bundles_and_validates() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("a.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "a.json",
+        &json!({
             "$id": "https://example.test/a.json",
             "type": "object",
             "properties": { "b": { "$ref": "b.json" } },
             "additionalProperties": false
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("b.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "b.json",
+        &json!({
             "$id": "https://example.test/b.json",
             "type": "object",
             "properties": { "a": { "$ref": "a.json" } },
             "additionalProperties": false
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("root.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "root.json",
+        &json!({
             "type": "object",
             "properties": { "root": { "$ref": "a.json" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "root.json");
+    let bundled = bundle(&dir, "root.json");
 
     assert!(oracle_is_valid(
         &bundled,
@@ -195,21 +180,19 @@ fn cross_file_recursion_bundles_and_validates() {
 /// outside a resource root, and repeated `$id` claims are degenerate).
 #[test]
 fn materialized_copies_shed_resource_identity() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("amount.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "amount.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/amount.json",
             "type": "integer",
             "minimum": 0
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("price.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "price.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/price.json",
             "type": "object",
@@ -217,12 +200,10 @@ fn materialized_copies_shed_resource_identity() {
                 "net": { "$ref": "amount.json" },
                 "gross": { "$ref": "amount.json" }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "price.json");
+    let bundled = bundle(&dir, "price.json");
 
     assert_eq!(
         count_nested_identity(&bundled),
@@ -239,30 +220,26 @@ fn materialized_copies_shed_resource_identity() {
 /// bundler strips `$id` but leaves `$schema` orphaned.
 #[test]
 fn bundled_output_declares_schema_only_at_resource_roots() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("leaf.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "leaf.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/leaf.json",
             "type": "string"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("root.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "root.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/root.json",
             "type": "object",
             "properties": { "leaf": { "$ref": "leaf.json" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "root.json");
+    let bundled = bundle(&dir, "root.json");
     assert_eq!(
         count_orphan_schema(&bundled, true),
         0,
@@ -278,21 +255,15 @@ fn bundled_output_declares_schema_only_at_resource_roots() {
 /// `Path::parent()` is the empty string — must keep working.
 #[test]
 fn bare_filename_schema_argument_resolves() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("leaf.json"),
-        json!({ "type": "integer" }).to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("schema.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json("leaf.json", &json!({ "type": "integer" }));
+    dir.write_json(
+        "schema.json",
+        &json!({
             "type": "object",
             "properties": { "leaf": { "$ref": "leaf.json" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ucp-schema"))
         .current_dir(dir.path())
@@ -355,11 +326,11 @@ fn count_nested_identity(value: &Value) -> usize {
 /// them structurally nor try to load the documents they appear to name.
 #[test]
 fn ref_shaped_instance_data_is_left_verbatim() {
-    let dir = TempDir::new().unwrap();
+    let dir = TempSchemaDir::new();
     // `./phantom.json` deliberately does not exist: chasing it fails loudly.
-    fs::write(
-        dir.path().join("schema.json"),
-        json!({
+    dir.write_json(
+        "schema.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/schema.json",
             "type": "object",
@@ -372,12 +343,10 @@ fn ref_shaped_instance_data_is_left_verbatim() {
                     "default": { "$ref": "also-not-a-ref.json" }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "schema.json");
+    let bundled = bundle(&dir, "schema.json");
 
     assert_eq!(
         bundled["properties"]["template"]["const"],
@@ -406,20 +375,18 @@ fn ref_shaped_instance_data_is_left_verbatim() {
 /// rewritten into an `allOf` conjunction, corrupting the payload.
 #[test]
 fn hoisting_does_not_restructure_enum_members() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("leaf.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "leaf.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/leaf.json",
             "type": "string"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("schema.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "schema.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/schema.json",
             "type": "object",
@@ -429,12 +396,10 @@ fn hoisting_does_not_restructure_enum_members() {
                 // Instance data that merely looks like one: must not move.
                 "shape": { "const": { "$ref": "leaf.json", "extra": 1 } }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "schema.json");
+    let bundled = bundle(&dir, "schema.json");
 
     assert_eq!(
         bundled["properties"]["shape"]["const"],
@@ -456,42 +421,36 @@ fn hoisting_does_not_restructure_enum_members() {
 /// pre-populated to satisfy.
 #[test]
 fn transitively_referenced_documents_resolve() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("leaf.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "leaf.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/leaf.json",
             "type": "integer",
             "minimum": 1
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("mid.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "mid.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/mid.json",
             "type": "object",
             "properties": { "leaf": { "$ref": "leaf.json" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("root.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "root.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/root.json",
             "type": "object",
             "properties": { "mid": { "$ref": "mid.json" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "root.json");
+    let bundled = bundle(&dir, "root.json");
     assert!(oracle_is_valid(&bundled, &json!({ "mid": { "leaf": 2 } })));
     assert!(!oracle_is_valid(&bundled, &json!({ "mid": { "leaf": 0 } })));
 }
@@ -518,22 +477,18 @@ fn transitively_referenced_documents_resolve() {
 /// (independently) say it should.
 #[test]
 fn sibling_directory_nested_under_id_resolves_without_doubling() {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir_all(dir.path().join("outer")).unwrap();
-    fs::create_dir_all(dir.path().join("shared")).unwrap();
-    fs::write(
-        dir.path().join("outer/entry.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "outer/entry.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/shared/outer/entry.json",
             "$ref": "../shared/mid.json#/$defs/base"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("shared/mid.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "shared/mid.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/shared/mid.json",
             "$defs": {
@@ -544,23 +499,19 @@ fn sibling_directory_nested_under_id_resolves_without_doubling() {
                     "additionalProperties": false
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("shared/leaf.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "shared/leaf.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/shared/leaf.json",
             "type": "string",
             "pattern": "^[a-z]+$"
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "outer/entry.json");
+    let bundled = bundle(&dir, "outer/entry.json");
     assert!(oracle_is_valid(&bundled, &json!({ "code": "abc" })));
     assert!(
         !oracle_is_valid(&bundled, &json!({ "code": "ABC" })),
@@ -579,22 +530,18 @@ fn sibling_directory_nested_under_id_resolves_without_doubling() {
 /// layout agree.
 #[test]
 fn sibling_directory_nested_under_id_resolves_without_doubling_with_url_mapping() {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir_all(dir.path().join("outer")).unwrap();
-    fs::create_dir_all(dir.path().join("shared")).unwrap();
-    fs::write(
-        dir.path().join("outer/entry.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    let path = dir.write_json(
+        "outer/entry.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/draft/shared/outer/entry.json",
             "$ref": "../shared/mid.json#/$defs/base"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("shared/mid.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "shared/mid.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/draft/shared/mid.json",
             "$defs": {
@@ -605,23 +552,18 @@ fn sibling_directory_nested_under_id_resolves_without_doubling_with_url_mapping(
                     "additionalProperties": false
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("shared/leaf.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "shared/leaf.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/draft/shared/leaf.json",
             "type": "string",
             "pattern": "^[a-z]+$"
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let path = dir.path().join("outer/entry.json");
     let mut schema = load_schema(&path).unwrap();
     ucp_schema::bundle_refs_with_url_mapping(
         &mut schema,
@@ -640,10 +582,10 @@ fn sibling_directory_nested_under_id_resolves_without_doubling_with_url_mapping(
 /// `#/$defs/base` — both pointers must keep resolving within lib.json.
 #[test]
 fn fragment_target_referencing_sibling_def_resolves_in_source_resource() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("lib.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "lib.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/lib.json",
             "$defs": {
@@ -653,23 +595,19 @@ fn fragment_target_referencing_sibling_def_resolves_in_source_resource() {
                     "properties": { "value": { "$ref": "#/$defs/base" } }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("root.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "root.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/root.json",
             "type": "object",
             "properties": { "w": { "$ref": "lib.json#/$defs/wrapper" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "root.json");
+    let bundled = bundle(&dir, "root.json");
     assert!(oracle_is_valid(
         &bundled,
         &json!({ "w": { "value": "ok" } })
@@ -685,22 +623,20 @@ fn fragment_target_referencing_sibling_def_resolves_in_source_resource() {
 /// whether the base arrives inline or through an external `$ref`.
 #[test]
 fn external_allof_monotonicity_violation_still_errors() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("base.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "base.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/base.json",
             "type": "object",
             "required": ["id"],
             "properties": { "id": { "type": "string" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("ext.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "ext.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/ext.json",
             "allOf": [
@@ -712,12 +648,10 @@ fn external_allof_monotonicity_violation_still_errors() {
                     }
                 }
             ]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "ext.json");
+    let bundled = bundle(&dir, "ext.json");
     let opts = ucp_schema::ResolveOptions::new(ucp_schema::Direction::Response, "search");
     assert!(
         matches!(
@@ -731,21 +665,19 @@ fn external_allof_monotonicity_violation_still_errors() {
 /// Same for type conflicts across externally referenced allOf branches.
 #[test]
 fn external_allof_type_conflict_still_errors() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("base.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "base.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/base.json",
             "type": "object",
             "properties": { "count": { "type": "string" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("ext.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "ext.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/ext.json",
             "allOf": [
@@ -755,12 +687,10 @@ fn external_allof_type_conflict_still_errors() {
                     "properties": { "count": { "type": "number" } }
                 }
             ]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "ext.json");
+    let bundled = bundle(&dir, "ext.json");
     let opts = ucp_schema::ResolveOptions::new(ucp_schema::Direction::Response, "search");
     assert!(matches!(
         ucp_schema::resolve(&bundled, &opts),
@@ -773,21 +703,19 @@ fn external_allof_type_conflict_still_errors() {
 /// every branch (unevaluatedProperties semantics over allOf).
 #[test]
 fn strict_mode_closes_bundled_composition() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("base.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "base.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/base.json",
             "type": "object",
             "properties": { "id": { "type": "string" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("ext.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "ext.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/ext.json",
             "allOf": [
@@ -797,12 +725,10 @@ fn strict_mode_closes_bundled_composition() {
                     "properties": { "note": { "type": "string" } }
                 }
             ]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "ext.json");
+    let bundled = bundle(&dir, "ext.json");
     let opts =
         ucp_schema::ResolveOptions::new(ucp_schema::Direction::Response, "search").strict(true);
     let resolved = ucp_schema::resolve(&bundled, &opts).expect("strict resolve succeeds");
@@ -872,10 +798,10 @@ fn remote_fragment_ref_preserves_target_resource_root() {
 /// crawl, sibling protection, and identity stripping must all traverse it.
 #[test]
 fn capability_container_members_bundle_with_protected_siblings() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("capability.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "capability.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/capability.json",
             "$defs": {
@@ -885,13 +811,11 @@ fn capability_container_members_bundle_with_protected_siblings() {
                     "properties": { "version": { "type": "string" } }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("cap.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "cap.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/cap.json",
             "$defs": {
@@ -903,12 +827,10 @@ fn capability_container_members_bundle_with_protected_siblings() {
                     }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "cap.json");
+    let bundled = bundle(&dir, "cap.json");
     let member = &bundled["$defs"]["dev.example.capability"]["platform_schema"];
 
     // Ref materialized: target constraints present, no $ref left behind.
@@ -932,21 +854,19 @@ fn capability_container_members_bundle_with_protected_siblings() {
 /// branches; the use site's stricter `minLength` must keep applying.
 #[test]
 fn authored_allof_with_ref_sibling_applies_conjunctively() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("target.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "target.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/target.json",
             "type": "string",
             "minLength": 5
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("host.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "host.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/host.json",
             "type": "object",
@@ -957,12 +877,10 @@ fn authored_allof_with_ref_sibling_applies_conjunctively() {
                     "minLength": 7
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "host.json");
+    let bundled = bundle(&dir, "host.json");
 
     // Effective: minLength 7 (use site) AND minLength 5 (target) AND maxLength 10.
     assert!(
@@ -981,34 +899,29 @@ fn authored_allof_with_ref_sibling_applies_conjunctively() {
 /// whichever file the crawl reached first.
 #[test]
 fn duplicate_canonical_id_claims_error() {
-    let dir = TempDir::new().unwrap();
+    let dir = TempSchemaDir::new();
     for (file, max) in [("one.json", 1), ("two.json", 2)] {
-        fs::write(
-            dir.path().join(file),
-            json!({
+        dir.write_json(
+            file,
+            &json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "$id": "https://example.test/shared.json",
                 "type": "integer",
                 "maximum": max
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
     }
-    fs::write(
-        dir.path().join("root.json"),
-        json!({
+    let path = dir.write_json(
+        "root.json",
+        &json!({
             "type": "object",
             "properties": {
                 "a": { "$ref": "one.json" },
                 "b": { "$ref": "two.json" }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let path = dir.path().join("root.json");
     let mut schema = load_schema(&path).unwrap();
     let err = bundle_refs(&mut schema, path.parent().unwrap()).unwrap_err();
     let message = err.to_string();
@@ -1022,20 +935,17 @@ fn duplicate_canonical_id_claims_error() {
 /// would otherwise be silently rewritten to `$ref` by the final unmask.
 #[test]
 fn sentinel_member_name_is_rejected_anywhere() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("schema.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    let path = dir.write_json(
+        "schema.json",
+        &json!({
             "type": "object",
             "properties": {
                 "__ucp_instance_ref__": { "type": "string" }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let path = dir.path().join("schema.json");
     let mut schema = load_schema(&path).unwrap();
     let err = bundle_refs(&mut schema, path.parent().unwrap()).unwrap_err();
     assert!(err.to_string().contains("reserved member name"));
@@ -1050,10 +960,11 @@ fn sentinel_member_name_is_rejected_anywhere() {
 // allOf[0] is `$ref: "#"` (the instrument file's own root).
 // ---------------------------------------------------------------------------
 
-fn write_instrument_chain(dir: &Path) {
-    fs::write(
-        dir.join("instrument.json"),
-        json!({
+fn write_instrument_chain() -> TempSchemaDir {
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "instrument.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/instrument.json",
             "type": "object",
@@ -1074,13 +985,11 @@ fn write_instrument_chain(dir: &Path) {
                     ]
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.join("payment.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "payment.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/payment.json",
             "type": "object",
@@ -1092,21 +1001,18 @@ fn write_instrument_chain(dir: &Path) {
                     "items": { "$ref": "instrument.json#/$defs/selected" }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.join("checkout.json"),
-        json!({
+        }),
+    );
+    dir.write_json(
+        "checkout.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/checkout.json",
             "type": "object",
             "properties": { "payment": { "$ref": "payment.json" } }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
+    dir
 }
 
 /// Issue #43, false accept: an instrument with none of the required fields
@@ -1114,9 +1020,8 @@ fn write_instrument_chain(dir: &Path) {
 /// instrument base schema never applied.
 #[test]
 fn instrument_chain_rejects_missing_required_fields() {
-    let dir = TempDir::new().unwrap();
-    write_instrument_chain(dir.path());
-    let bundled = bundle(dir.path(), "checkout.json");
+    let dir = write_instrument_chain();
+    let bundled = bundle(&dir, "checkout.json");
 
     let bad = json!({ "payment": { "instruments": [ { "selected": true } ] } });
     let good = json!({ "payment": { "instruments": [
@@ -1135,9 +1040,8 @@ fn instrument_chain_rejects_missing_required_fields() {
 /// payment.json, which types that name as an array.
 #[test]
 fn instrument_chain_accepts_extra_property_aliasing_outer_schema() {
-    let dir = TempDir::new().unwrap();
-    write_instrument_chain(dir.path());
-    let bundled = bundle(dir.path(), "checkout.json");
+    let dir = write_instrument_chain();
+    let bundled = bundle(&dir, "checkout.json");
 
     let aliased = json!({ "payment": { "instruments": [
         { "id": "i1", "handler_id": "h1", "type": "card",
@@ -1154,9 +1058,8 @@ fn instrument_chain_accepts_extra_property_aliasing_outer_schema() {
 /// every instrument field counted as unevaluated.
 #[test]
 fn instrument_chain_strict_accepts_valid_instrument() {
-    let dir = TempDir::new().unwrap();
-    write_instrument_chain(dir.path());
-    let bundled = bundle(dir.path(), "checkout.json");
+    let dir = write_instrument_chain();
+    let bundled = bundle(&dir, "checkout.json");
     let opts =
         ucp_schema::ResolveOptions::new(ucp_schema::Direction::Response, "create").strict(true);
     let resolved = ucp_schema::resolve(&bundled, &opts).expect("strict resolve succeeds");
@@ -1179,18 +1082,12 @@ fn instrument_chain_strict_accepts_valid_instrument() {
 /// `$ref: "#"` must not crash and must validate against the *source* root.
 #[test]
 fn validate_def_cli_with_self_root_ref() {
-    let dir = TempDir::new().unwrap();
-    write_instrument_chain(dir.path());
-    fs::write(
-        dir.path().join("good-inst.json"),
-        json!({ "id": "i1", "handler_id": "h", "type": "card" }).to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("bad-inst.json"),
-        json!({ "selected": true }).to_string(),
-    )
-    .unwrap();
+    let dir = write_instrument_chain();
+    dir.write_json(
+        "good-inst.json",
+        &json!({ "id": "i1", "handler_id": "h", "type": "card" }),
+    );
+    dir.write_json("bad-inst.json", &json!({ "selected": true }));
 
     let run = |payload: &str| {
         std::process::Command::new(env!("CARGO_BIN_EXE_ucp-schema"))
@@ -1229,10 +1126,10 @@ fn validate_def_cli_with_self_root_ref() {
 /// stack. (The old bundler guarded only the external-ref branch.)
 #[test]
 fn internal_recursive_pointer_ref_bundles_and_validates() {
-    let dir = TempDir::new().unwrap();
-    fs::write(
-        dir.path().join("recursive.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "recursive.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/recursive.json",
             "type": "object",
@@ -1244,12 +1141,10 @@ fn internal_recursive_pointer_ref_bundles_and_validates() {
                     "additionalProperties": false
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "recursive.json");
+    let bundled = bundle(&dir, "recursive.json");
     assert!(oracle_is_valid(
         &bundled,
         &json!({ "root": { "child": { "child": {} } } })
@@ -1303,17 +1198,14 @@ fn internal_recursive_pointer_ref_bundles_remotely() {
 /// (`Pointer '/$defs/tree_node' does not exist`) or rebind.
 #[test]
 fn composed_extension_with_recursive_helper_def_validates() {
-    let dir = TempDir::new().unwrap();
-    let schemas = dir.path().join("schemas/shopping");
-    fs::create_dir_all(&schemas).unwrap();
-    fs::copy(
-        "tests/fixtures/compose/schemas/shopping/checkout.json",
-        schemas.join("checkout.json"),
-    )
-    .unwrap();
-    fs::write(
-        schemas.join("treeext.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.copy_from(
+        fixture_schemas_dir().join("shopping/checkout.json"),
+        "schemas/shopping/checkout.json",
+    );
+    dir.write_json(
+        "schemas/shopping/treeext.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/shopping/treeext.json",
             "name": "dev.ucp.shopping.treeext",
@@ -1336,10 +1228,8 @@ fn composed_extension_with_recursive_helper_def_validates() {
                     "additionalProperties": false
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     let payload = json!({
         "ucp": {
             "capabilities": {
@@ -1355,10 +1245,10 @@ fn composed_extension_with_recursive_helper_def_validates() {
         "status": "incomplete",
         "category_tree": { "label": "root", "children": [ { "label": "kid", "children": [] } ] }
     });
-    fs::write(dir.path().join("good.json"), payload.to_string()).unwrap();
+    dir.write_json("good.json", &payload);
     let mut bad = payload;
     bad["category_tree"]["children"][0]["bogus_key"] = json!(1);
-    fs::write(dir.path().join("bad.json"), bad.to_string()).unwrap();
+    dir.write_json("bad.json", &bad);
 
     let run = |name: &str| {
         std::process::Command::new(env!("CARGO_BIN_EXE_ucp-schema"))
@@ -1400,17 +1290,14 @@ fn composed_extension_with_recursive_helper_def_validates() {
 /// (no urn: markers, no capability-name $defs entry).
 #[test]
 fn composed_extension_with_acyclic_helper_needs_no_anchor() {
-    let dir = TempDir::new().unwrap();
-    let schemas = dir.path().join("schemas/shopping");
-    fs::create_dir_all(&schemas).unwrap();
-    fs::copy(
-        "tests/fixtures/compose/schemas/shopping/checkout.json",
-        schemas.join("checkout.json"),
-    )
-    .unwrap();
-    fs::write(
-        schemas.join("acycext.json"),
-        json!({
+    let dir = TempSchemaDir::new();
+    dir.copy_from(
+        fixture_schemas_dir().join("shopping/checkout.json"),
+        "schemas/shopping/checkout.json",
+    );
+    dir.write_json(
+        "schemas/shopping/acycext.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://ucp.dev/schemas/shopping/acycext.json",
             "name": "dev.ucp.shopping.acycext",
@@ -1427,10 +1314,8 @@ fn composed_extension_with_acyclic_helper_needs_no_anchor() {
                     "additionalProperties": false
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     let payload = json!({
         "ucp": { "capabilities": {
             "dev.ucp.shopping.checkout": [
@@ -1443,7 +1328,7 @@ fn composed_extension_with_acyclic_helper_needs_no_anchor() {
         "id": "c1", "status": "incomplete",
         "badge": { "label": "x" }
     });
-    fs::write(dir.path().join("good.json"), payload.to_string()).unwrap();
+    dir.write_json("good.json", &payload);
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ucp-schema"))
         .current_dir(dir.path())
@@ -1488,11 +1373,11 @@ fn composed_extension_with_acyclic_helper_needs_no_anchor() {
 /// very branch is the existence proof for that failure mode.
 #[test]
 fn self_root_ref_under_array_items_denotes_target_root() {
-    let dir = TempDir::new().unwrap();
+    let dir = TempSchemaDir::new();
     // A: the grammar. `anyOf` is a property name; its items recurse to A's root.
-    fs::write(
-        dir.path().join("a.json"),
-        json!({
+    dir.write_json(
+        "a.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/a.json",
             "type": "object",
@@ -1501,14 +1386,12 @@ fn self_root_ref_under_array_items_denotes_target_root() {
                 "anyOf": { "type": "array", "minItems": 1, "items": { "$ref": "#" } }
             },
             "additionalProperties": false
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     // B: the binding. Admits `path` at its own root only.
-    fs::write(
-        dir.path().join("b.json"),
-        json!({
+    dir.write_json(
+        "b.json",
+        &json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.test/b.json",
             "type": "object",
@@ -1518,12 +1401,10 @@ fn self_root_ref_under_array_items_denotes_target_root() {
                 "anyOf": { "type": "array", "minItems": 1, "items": { "$ref": "a.json" } }
             },
             "additionalProperties": false
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
 
-    let bundled = bundle(dir.path(), "b.json");
+    let bundled = bundle(&dir, "b.json");
 
     assert!(
         oracle_is_valid(

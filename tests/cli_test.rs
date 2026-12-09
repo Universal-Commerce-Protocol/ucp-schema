@@ -1,19 +1,14 @@
 //! CLI integration tests for ucp-schema binary.
 
+mod common;
+
 use assert_cmd::Command;
+use common::{fixture_schemas_dir, TempSchemaDir};
 use predicates::prelude::*;
 use std::fs;
-use tempfile::TempDir;
 
 fn cmd() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("ucp-schema"))
-}
-
-// Helper to create a temp schema file
-fn write_temp_file(dir: &TempDir, name: &str, content: &str) -> std::path::PathBuf {
-    let path = dir.path().join(name);
-    fs::write(&path, content).unwrap();
-    path
 }
 
 mod resolve_command {
@@ -21,9 +16,8 @@ mod resolve_command {
 
     #[test]
     fn basic_resolve() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -49,9 +43,8 @@ mod resolve_command {
 
     #[test]
     fn resolve_with_pretty() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
         );
@@ -73,9 +66,8 @@ mod resolve_command {
 
     #[test]
     fn resolve_with_output_file() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
         );
@@ -102,9 +94,8 @@ mod resolve_command {
 
     #[test]
     fn resolve_strips_annotations() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -130,9 +121,8 @@ mod resolve_command {
 
     #[test]
     fn resolve_omits_field() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -160,9 +150,8 @@ mod resolve_command {
 
     #[test]
     fn resolve_response_direction() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -187,9 +176,8 @@ mod resolve_command {
 
     #[test]
     fn resolve_operation_case_insensitive() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -222,9 +210,8 @@ mod validate_command {
 
     #[test]
     fn validate_valid_payload() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -233,7 +220,7 @@ mod validate_command {
                 }
             }"#,
         );
-        let payload = write_temp_file(&dir, "payload.json", r#"{"name": "test"}"#);
+        let payload = dir.write_str("payload.json", r#"{"name": "test"}"#);
 
         cmd()
             .args([
@@ -252,9 +239,8 @@ mod validate_command {
 
     #[test]
     fn validate_missing_required_field() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -263,7 +249,7 @@ mod validate_command {
                 }
             }"#,
         );
-        let payload = write_temp_file(&dir, "payload.json", r#"{}"#);
+        let payload = dir.write_str("payload.json", r#"{}"#);
 
         cmd()
             .args([
@@ -286,9 +272,8 @@ mod validate_command {
         // resolution, so the constraint vanished and an instance missing the
         // field validated cleanly. The authored value now survives, the
         // validator refuses the schema, and the run exits 2 rather than 0.
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -296,7 +281,7 @@ mod validate_command {
                 "required": "name"
             }"#,
         );
-        let payload = write_temp_file(&dir, "payload.json", r#"{}"#);
+        let payload = dir.write_str("payload.json", r#"{}"#);
 
         cmd()
             .args([
@@ -315,9 +300,8 @@ mod validate_command {
 
     #[test]
     fn validate_wrong_type() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -326,7 +310,7 @@ mod validate_command {
                 }
             }"#,
         );
-        let payload = write_temp_file(&dir, "payload.json", r#"{"age": "not-a-number"}"#);
+        let payload = dir.write_str("payload.json", r#"{"age": "not-a-number"}"#);
 
         cmd()
             .args([
@@ -345,9 +329,8 @@ mod validate_command {
 
     #[test]
     fn validate_additional_property_rejected() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -359,7 +342,7 @@ mod validate_command {
             }"#,
         );
         // Try to send "id" which is omitted - should be rejected as additional property
-        let payload = write_temp_file(&dir, "payload.json", r#"{"name": "test", "id": "123"}"#);
+        let payload = dir.write_str("payload.json", r#"{"name": "test", "id": "123"}"#);
 
         cmd()
             .args([
@@ -377,9 +360,8 @@ mod validate_command {
 
     #[test]
     fn validate_json_output_valid() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -388,7 +370,7 @@ mod validate_command {
                 }
             }"#,
         );
-        let payload = write_temp_file(&dir, "payload.json", r#"{"name": "test"}"#);
+        let payload = dir.write_str("payload.json", r#"{"name": "test"}"#);
 
         cmd()
             .args([
@@ -408,9 +390,8 @@ mod validate_command {
 
     #[test]
     fn validate_json_output_invalid() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -419,7 +400,7 @@ mod validate_command {
                 }
             }"#,
         );
-        let payload = write_temp_file(&dir, "payload.json", r#"{}"#);
+        let payload = dir.write_str("payload.json", r#"{}"#);
 
         cmd()
             .args([
@@ -440,8 +421,8 @@ mod validate_command {
 
     #[test]
     fn validate_json_output_file_error() {
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(&dir, "payload.json", r#"{}"#);
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str("payload.json", r#"{}"#);
 
         cmd()
             .args([
@@ -470,9 +451,8 @@ mod validate_command {
 
     #[test]
     fn validate_enforces_formats_and_supports_stdin_modes() {
-        let dir = TempDir::new().unwrap();
-        let fmt_schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let fmt_schema = dir.write_str(
             "fmt.json",
             r#"{"type":"object","properties":{"endpoint":{"type":"string","format":"uri"},"ts":{"type":"string","format":"date-time"},"email":{"type":"string","format":"email"}}}"#,
         );
@@ -498,8 +478,7 @@ mod validate_command {
                 .stderr(predicate::str::contains("Validation failed"));
         }
 
-        let blob_schema = write_temp_file(
-            &dir,
+        let blob_schema = dir.write_str(
             "blob.json",
             r#"{"type":"object","properties":{"blob":{"type":"string"}},"required":["blob"]}"#,
         );
@@ -527,15 +506,11 @@ mod validate_command {
         )
         .success();
 
-        let checkout_dir = dir.path().join("schemas/shopping");
-        fs::create_dir_all(&checkout_dir).unwrap();
-        fs::copy(
-            "tests/fixtures/compose/schemas/shopping/checkout.json",
-            checkout_dir.join("checkout.json"),
-        )
-        .unwrap();
-        write_temp_file(
-            &dir,
+        dir.copy_from(
+            fixture_schemas_dir().join("shopping/checkout.json"),
+            "schemas/shopping/checkout.json",
+        );
+        dir.write_str(
             "profile.json",
             r#"{"ucp":{"version":"2026-01-11","capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-01-11","schema":"https://ucp.dev/schemas/shopping/checkout.json"}]}}}"#,
         );
@@ -572,7 +547,7 @@ mod validate_command {
         .code(2)
         .stderr(predicate::str::contains("invalid JSON"));
 
-        write_temp_file(&dir, "-", r#"{"blob":"on-disk"}"#);
+        dir.write_str("-", r#"{"blob":"on-disk"}"#);
         cmd()
             .current_dir(dir.path())
             .args([
@@ -612,8 +587,8 @@ mod error_handling {
 
     #[test]
     fn invalid_json_schema() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(&dir, "bad.json", r#"{ not valid json"#);
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str("bad.json", r#"{ not valid json"#);
 
         cmd()
             .args([
@@ -629,9 +604,8 @@ mod error_handling {
 
     #[test]
     fn invalid_annotation_type() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -656,9 +630,8 @@ mod error_handling {
 
     #[test]
     fn unknown_visibility_value() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -687,8 +660,8 @@ mod required_args {
 
     #[test]
     fn missing_direction_flag() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(&dir, "schema.json", r#"{"type":"object"}"#);
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str("schema.json", r#"{"type":"object"}"#);
 
         cmd()
             .args(["resolve", schema.to_str().unwrap(), "--op", "create"])
@@ -701,8 +674,8 @@ mod required_args {
 
     #[test]
     fn missing_op_flag() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(&dir, "schema.json", r#"{"type":"object"}"#);
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str("schema.json", r#"{"type":"object"}"#);
 
         cmd()
             .args(["resolve", schema.to_str().unwrap(), "--request"])
@@ -713,8 +686,8 @@ mod required_args {
 
     #[test]
     fn conflicting_direction_flags() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(&dir, "schema.json", r#"{"type":"object"}"#);
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str("schema.json", r#"{"type":"object"}"#);
 
         cmd()
             .args([
@@ -824,9 +797,8 @@ mod fixtures {
 
     #[test]
     fn validate_checkout_create_valid() {
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str(
             "payload.json",
             r#"{
                 "line_items": [
@@ -852,9 +824,9 @@ mod fixtures {
 
     #[test]
     fn validate_checkout_create_missing_required() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
         // Missing line_items which is required for create
-        let payload = write_temp_file(&dir, "payload.json", r#"{}"#);
+        let payload = dir.write_str("payload.json", r#"{}"#);
 
         cmd()
             .args([
@@ -878,19 +850,16 @@ mod bundle {
 
     #[test]
     fn bundle_resolves_external_ref() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
 
         // Create a referenced type schema
-        fs::create_dir_all(dir.path().join("types")).unwrap();
-        fs::write(
-            dir.path().join("types/buyer.json"),
+        dir.write_str(
+            "types/buyer.json",
             r#"{"type":"object","properties":{"email":{"type":"string"}}}"#,
-        )
-        .unwrap();
+        );
 
         // Create main schema with $ref
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -925,20 +894,15 @@ mod bundle {
     // drive-letter half only reproduces on Windows.
     #[test]
     fn bundle_resolves_external_ref_from_a_percent_encoded_path() {
-        let dir = TempDir::new().unwrap();
-        let spaced = dir.path().join("schema dir");
-        fs::create_dir_all(spaced.join("types")).unwrap();
-        fs::write(
-            spaced.join("types/buyer.json"),
+        let dir = TempSchemaDir::new();
+        dir.write_str(
+            "schema dir/types/buyer.json",
             r#"{"type":"object","properties":{"email":{"type":"string"}}}"#,
-        )
-        .unwrap();
-        let schema = spaced.join("schema.json");
-        fs::write(
-            &schema,
+        );
+        let schema = dir.write_str(
+            "schema dir/schema.json",
             r#"{"type":"object","properties":{"buyer":{"$ref":"types/buyer.json"}}}"#,
-        )
-        .unwrap();
+        );
 
         cmd()
             .args([
@@ -956,12 +920,11 @@ mod bundle {
 
     #[test]
     fn bundle_resolves_fragment_ref() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
 
         // Create schema with $defs
-        fs::create_dir_all(dir.path().join("types")).unwrap();
-        fs::write(
-            dir.path().join("types/common.json"),
+        dir.write_str(
+            "types/common.json",
             r#"{
                 "$defs": {
                     "address": {
@@ -972,12 +935,10 @@ mod bundle {
                     }
                 }
             }"#,
-        )
-        .unwrap();
+        );
 
         // Reference specific $def with fragment
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -1004,12 +965,11 @@ mod bundle {
 
     #[test]
     fn bundle_preserves_self_root_ref() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
 
         // Create schema with self-root ref (recursive type)
-        fs::create_dir_all(dir.path().join("types")).unwrap();
-        fs::write(
-            dir.path().join("types/node.json"),
+        dir.write_str(
+            "types/node.json",
             r##"{
                 "type": "object",
                 "properties": {
@@ -1020,11 +980,9 @@ mod bundle {
                     }
                 }
             }"##,
-        )
-        .unwrap();
+        );
 
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -1051,12 +1009,11 @@ mod bundle {
 
     #[test]
     fn bundle_resolves_internal_refs_in_external_files() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
 
         // External file with internal $defs reference
-        fs::create_dir_all(dir.path().join("types")).unwrap();
-        fs::write(
-            dir.path().join("types/wrapper.json"),
+        dir.write_str(
+            "types/wrapper.json",
             r##"{
                 "$defs": {
                     "inner": {
@@ -1069,11 +1026,9 @@ mod bundle {
                     "data": { "$ref": "#/$defs/inner" }
                 }
             }"##,
-        )
-        .unwrap();
+        );
 
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -1100,11 +1055,10 @@ mod bundle {
 
     #[test]
     fn bundle_resolves_internal_defs_in_root_schema() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
 
         // Root schema with $defs and an internal $ref — the ref should be inlined
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r##"{
                 "$defs": {
@@ -1156,25 +1110,21 @@ mod bundle {
 
     #[test]
     fn bundle_retains_cross_file_recursion_as_refs() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
 
         // Mutual recursion across files: legal JSON Schema (e.g. trees, graphs).
         // The bundler must retain the cycle as a `$ref` with resource identity
         // intact instead of erroring, and the result must validate correctly.
-        fs::create_dir_all(dir.path().join("types")).unwrap();
-        fs::write(
-            dir.path().join("types/a.json"),
+        dir.write_str(
+            "types/a.json",
             r#"{"$id":"https://example.test/types/a.json","type":"object","properties":{"b":{"$ref":"b.json"}},"additionalProperties":false}"#,
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("types/b.json"),
+        );
+        dir.write_str(
+            "types/b.json",
             r#"{"$id":"https://example.test/types/b.json","type":"object","properties":{"a":{"$ref":"a.json"}},"additionalProperties":false}"#,
-        )
-        .unwrap();
+        );
 
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -1210,17 +1160,14 @@ mod bundle {
 
     #[test]
     fn bundle_output_is_valid_json() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
 
-        fs::create_dir_all(dir.path().join("types")).unwrap();
-        fs::write(
-            dir.path().join("types/item.json"),
+        dir.write_str(
+            "types/item.json",
             r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
-        )
-        .unwrap();
+        );
 
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "type": "object",
@@ -1328,8 +1275,8 @@ mod remote {
             .with_body(r#"{"type": "object", "properties": {"name": {"type": "string"}}}"#)
             .create();
 
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(&dir, "payload.json", r#"{"name": "test"}"#);
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str("payload.json", r#"{"name": "test"}"#);
 
         cmd()
             .args([
@@ -1416,9 +1363,8 @@ mod compose {
         // Test that --schema-remote-base strips URL prefix when mapping to local
         // Fixture has schema URL like https://ucp.dev/schemas/shopping/checkout.json
         // With remote base, this maps to tests/fixtures/compose/schemas/shopping/checkout.json
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str(
             "payload.json",
             r#"{
                 "ucp": {
@@ -1478,9 +1424,9 @@ mod compose {
 
     #[test]
     fn not_self_describing_requires_schema() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
         // Payload without UCP metadata
-        let payload = write_temp_file(&dir, "payload.json", r#"{"name": "test"}"#);
+        let payload = dir.write_str("payload.json", r#"{"name": "test"}"#);
 
         cmd()
             .args(["validate", payload.to_str().unwrap(), "--op", "create"])
@@ -1491,14 +1437,13 @@ mod compose {
 
     #[test]
     fn explicit_schema_overrides_self_describing() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
         // Self-describing payload but we override with explicit schema
-        let schema = write_temp_file(
-            &dir,
+        let schema = dir.write_str(
             "schema.json",
             r#"{"type": "object", "properties": {"custom": {"type": "string"}}}"#,
         );
-        let payload = write_temp_file(&dir, "payload.json", r#"{"custom": "value"}"#);
+        let payload = dir.write_str("payload.json", r#"{"custom": "value"}"#);
 
         cmd()
             .args([
@@ -1535,9 +1480,8 @@ mod compose {
 
     #[test]
     fn empty_capabilities_error() {
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str(
             "payload.json",
             r#"{
                 "ucp": {
@@ -1564,10 +1508,9 @@ mod compose {
 
     #[test]
     fn orphan_extension_error() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
         // Extension has no active path to the declared root.
-        let payload = write_temp_file(
-            &dir,
+        let payload = dir.write_str(
             "payload.json",
             r#"{
                 "ucp": {
@@ -1605,9 +1548,8 @@ mod compose {
 
     #[test]
     fn json_output_compose_error() {
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str(
             "payload.json",
             r#"{
                 "ucp": {
@@ -1639,9 +1581,8 @@ mod lint_command {
 
     #[test]
     fn valid_schema_succeeds() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1660,9 +1601,8 @@ mod lint_command {
 
     #[test]
     fn broken_internal_ref_fails_with_diagnostic_code() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r##"{
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1680,20 +1620,20 @@ mod lint_command {
 
     #[test]
     fn json_pointer_refs_resolve_in_local_and_sibling_schemas() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
         let target = serde_json::json!({
             "$id": "https://example.com/target.json",
             "allOf": [{ "type": "string" }],
             "": { "type": "number" },
             "$defs": { "a/b~c": { "type": "integer" } }
         });
-        write_temp_file(&dir, "target.json", &target.to_string());
+        dir.write_json("target.json", &target);
 
         for reference in ["#/allOf/0", "#/", "#/$defs/a~1b~0c"] {
             for prefix in ["", "target.json"] {
                 let mut schema = target.clone();
                 schema["$ref"] = serde_json::json!(format!("{prefix}{reference}"));
-                let path = write_temp_file(&dir, "schema.json", &schema.to_string());
+                let path = dir.write_json("schema.json", &schema);
                 let result = cmd()
                     .args(["lint", path.to_str().unwrap(), "--format", "json"])
                     .assert()
@@ -1707,14 +1647,14 @@ mod lint_command {
 
     #[test]
     fn json_pointer_refs_reject_missing_empty_keys_and_invalid_indexes() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
         for reference in ["#/", "#/allOf/1", "#/allOf/00", "#/allOf/-"] {
             let schema = serde_json::json!({
                 "$id": "https://example.com/schema.json",
                 "allOf": [{ "type": "string" }],
                 "$ref": reference
             });
-            let path = write_temp_file(&dir, "schema.json", &schema.to_string());
+            let path = dir.write_json("schema.json", &schema);
             cmd()
                 .args(["lint", path.to_str().unwrap()])
                 .assert()
@@ -1725,9 +1665,8 @@ mod lint_command {
 
     #[test]
     fn json_output_is_parseable() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1750,9 +1689,8 @@ mod lint_command {
 
     #[test]
     fn unsupported_format_fails_before_linting() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str(
             "schema.json",
             r#"{
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1897,8 +1835,8 @@ mod compose_command {
 
     #[test]
     fn compose_non_payload_error() {
-        let dir = TempDir::new().unwrap();
-        let schema = write_temp_file(&dir, "schema.json", r#"{"name": "test"}"#);
+        let dir = TempSchemaDir::new();
+        let schema = dir.write_str("schema.json", r#"{"name": "test"}"#);
 
         // compose requires a self-describing payload; plain schema should error
         cmd()
@@ -1910,8 +1848,8 @@ mod compose_command {
 
     #[test]
     fn compose_empty_capabilities_error() {
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(&dir, "payload.json", r#"{"ucp": {"capabilities": {}}}"#);
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str("payload.json", r#"{"ucp": {"capabilities": {}}}"#);
 
         cmd()
             .args(["compose", payload.to_str().unwrap()])
@@ -1936,7 +1874,7 @@ mod compose_command {
 
     #[test]
     fn compose_with_output_file() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempSchemaDir::new();
         let output = dir.path().join("composed.json");
 
         cmd()
@@ -1974,9 +1912,8 @@ mod compose_command {
 
     #[test]
     fn compose_schema_remote_base() {
-        let dir = TempDir::new().unwrap();
-        let payload = write_temp_file(
-            &dir,
+        let dir = TempSchemaDir::new();
+        let payload = dir.write_str(
             "payload.json",
             r#"{
                 "ucp": {
