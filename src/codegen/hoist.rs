@@ -315,6 +315,50 @@ fn vendor_prefix_from_id(id_str: &str) -> Option<String> {
     (!label.is_empty() && label != "ucp").then(|| to_pascal_case(label))
 }
 
+/// Directory names that never carry a vendor or vertical identity.
+const GENERIC_SCHEMA_DIRS: &[&str] = &[
+    "schemas",
+    "types",
+    "common",
+    "transports",
+    "src",
+    "source",
+    "tmp",
+];
+
+/// UCP vertical directory names. A vendor tree that mirrors them (`acme/shopping/checkout.json`)
+/// takes its prefix from the vendor directory, not the vertical.
+const UCP_VERTICAL_DIRS: &[&str] = &["shopping", "food", "lodging"];
+
+/// The vertical a UCP-owned schema belongs to (`Shopping`, `Food`), read from its canonical
+/// `$id` (`https://ucp.dev/schemas/<vertical>/...`), its `dev.ucp.<vertical>.*` name, or its path
+/// inside `--schema-dir`, in that order. Never reads directories above the schema root.
+fn ucp_vertical_prefix(item: &LoadedSchema) -> Option<String> {
+    let first_specific = |segments: Vec<&str>| -> Option<String> {
+        let (_, dirs) = segments.split_last()?;
+        dirs.iter()
+            .find(|s| !s.is_empty() && !GENERIC_SCHEMA_DIRS.contains(s))
+            .map(|s| to_pascal_case(s))
+    };
+    if let Some(parsed) = item
+        .schema
+        .get("$id")
+        .and_then(Value::as_str)
+        .and_then(|id| url::Url::parse(id).ok())
+        .filter(|u| u.host_str() == Some("ucp.dev"))
+    {
+        return first_specific(parsed.path().split('/').collect());
+    }
+    if let Some(name) = item.name.as_deref() {
+        let segs: Vec<&str> = name.split('.').collect();
+        if segs.len() >= 4 && segs[0] == "dev" && segs[1] == "ucp" {
+            return first_specific(segs[2..].to_vec());
+        }
+    }
+    let rel = item.schema_rel_path.as_deref()?;
+    first_specific(rel.iter().filter_map(|c| c.to_str()).collect())
+}
+
 fn derive_vendor_prefix(item: &LoadedSchema) -> Option<String> {
     for ns in [item.owner_namespace.as_deref(), item.name.as_deref()]
         .into_iter()
@@ -324,6 +368,9 @@ fn derive_vendor_prefix(item: &LoadedSchema) -> Option<String> {
         if !seg.is_empty() && seg != "ucp" {
             return Some(to_pascal_case(seg));
         }
+    }
+    if is_ucp_owned(item) {
+        return ucp_vertical_prefix(item);
     }
     if item.owner_namespace.is_none() {
         if let Some(prefix) = item
@@ -335,22 +382,13 @@ fn derive_vendor_prefix(item: &LoadedSchema) -> Option<String> {
             return Some(prefix);
         }
     }
-    for ancestor in item.path.ancestors().skip(1) {
+    // Walk up from the file, but only within --schema-dir when the schema came from one.
+    let base = item.schema_rel_path.as_deref().unwrap_or(&item.path);
+    for ancestor in base.ancestors().skip(1) {
         let Some(dir_name) = ancestor.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if matches!(
-            dir_name,
-            "schemas"
-                | "types"
-                | "common"
-                | "shopping"
-                | "lodging"
-                | "transports"
-                | "src"
-                | "source"
-                | "tmp"
-        ) {
+        if GENERIC_SCHEMA_DIRS.contains(&dir_name) || UCP_VERTICAL_DIRS.contains(&dir_name) {
             continue;
         }
         return Some(to_pascal_case(dir_name));
@@ -628,6 +666,52 @@ fn insert_ucp_def(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn loaded_from_schema_dir(root: &str, rel: &str, schema: Value) -> LoadedSchema {
+        let mut item = LoadedSchema::from_file(format!("{root}/{rel}"), schema);
+        item.schema_rel_path = Some(std::path::PathBuf::from(rel));
+        item
+    }
+
+    #[test]
+    fn derive_vendor_prefix_names_ucp_verticals_independent_of_checkout_path() {
+        for root in [
+            "/home/a/ucp/source/schemas",
+            "/srv/other-name/source/schemas",
+        ] {
+            for (rel, expected) in [
+                ("shopping/checkout.json", "Shopping"),
+                ("food/checkout.json", "Food"),
+                ("food/types/fulfillment_method.json", "Food"),
+            ] {
+                let item = loaded_from_schema_dir(
+                    root,
+                    rel,
+                    json!({ "$id": format!("https://ucp.dev/schemas/{rel}") }),
+                );
+                assert_eq!(
+                    derive_vendor_prefix(&item).as_deref(),
+                    Some(expected),
+                    "{rel}"
+                );
+            }
+            let common = loaded_from_schema_dir(
+                root,
+                "common/types/postal_address.json",
+                json!({ "$id": "https://ucp.dev/schemas/common/types/postal_address.json" }),
+            );
+            assert_eq!(derive_vendor_prefix(&common), None);
+        }
+    }
+
+    #[test]
+    fn derive_vendor_prefix_never_walks_above_the_schema_dir() {
+        let vendor = loaded_from_schema_dir("/work/acme", "acme/shopping/checkout.json", json!({}));
+        assert_eq!(derive_vendor_prefix(&vendor).as_deref(), Some("Acme"));
+
+        let top_level = loaded_from_schema_dir("/work/parent", "shopping/checkout.json", json!({}));
+        assert_eq!(derive_vendor_prefix(&top_level), None);
+    }
 
     #[test]
     fn hoist_defs_qualifies_colliding_local_defs_and_skips_pure_reexports() {

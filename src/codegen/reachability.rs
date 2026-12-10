@@ -23,6 +23,10 @@ pub(super) const AMBIENT_ROOT_STEMS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedSchema {
     pub path: PathBuf,
+    /// Path relative to the `--schema-dir` root, when loaded from a schema directory. Name
+    /// derivation never looks above this root, so output does not depend on where the corpus
+    /// is checked out.
+    pub schema_rel_path: Option<PathBuf>,
     pub stem: String,
     pub stem_pascal: String,
     pub name: Option<String>,
@@ -66,6 +70,7 @@ impl LoadedSchema {
             && (name.is_some() || is_container);
         Self {
             path,
+            schema_rel_path: None,
             stem,
             stem_pascal,
             name,
@@ -134,7 +139,11 @@ pub(super) fn load_all_schemas(
                 .and_then(|c| c.as_os_str().to_str())
                 .is_some_and(|top| top == "common" || top == "transports" || top == v)
         })
-        .map(|p| Ok(LoadedSchema::from_file(&p, load_schema(&p)?)))
+        .map(|p| {
+            let mut item = LoadedSchema::from_file(&p, load_schema(&p)?);
+            item.schema_rel_path = p.strip_prefix(schema_dir).ok().map(Path::to_path_buf);
+            Ok(item)
+        })
         .collect()
 }
 
