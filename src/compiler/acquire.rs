@@ -540,4 +540,34 @@ mod receipt_tests {
         let incomplete = SourceReceipt(vec![root, left.clone()]);
         assert!(!cached.agrees(&incomplete));
     }
+
+    #[test]
+    fn http_resource_denies_file_ref_under_keyword_named_property() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = d.path().join("secret.json");
+        std::fs::write(&secret, json!({"type":"string"}).to_string()).unwrap();
+        let file_uri = Url::from_file_path(&secret).unwrap().to_string();
+        std::fs::write(
+            d.path().join("evil.json"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "const": { "$ref": file_uri }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let a = Acquirer::new(
+            AcquisitionPolicy::new([d.path().into()], false)
+                .unwrap()
+                .with_mirror("https://a.test/", d.path())
+                .unwrap(),
+        );
+        let err = a
+            .acquire("https://a.test/evil.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot reference file resources"), "{err}");
+    }
 }

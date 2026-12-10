@@ -229,6 +229,14 @@ const INSTANCE_REF_SENTINEL: &str = "__ucp_instance_ref__";
 /// Keywords whose values are instance data, not subschemas.
 pub(crate) const INSTANCE_DATA_KEYWORDS: &[&str] = &["const", "enum", "default", "examples"];
 
+const SCHEMA_MAP_KEYWORDS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
 /// Turns resolved reference URIs back into fetchable locations.
 ///
 /// Schemas declare `$id` under an HTTP authority (`https://ucp.dev/...`) while
@@ -793,7 +801,16 @@ pub(crate) fn for_each_schema_object_mut(
         Value::Object(obj) => {
             f(obj);
             for (key, child) in obj.iter_mut() {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values_mut() {
+                            for_each_schema_object_mut(entry, f);
+                        }
+                    }
+                } else {
                     for_each_schema_object_mut(child, f);
                 }
             }
@@ -823,7 +840,16 @@ fn for_each_own_schema_object_mut(
             }
             f(obj);
             for (key, child) in obj.iter_mut() {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values_mut() {
+                            for_each_own_schema_object_mut(entry, false, f);
+                        }
+                    }
+                } else {
                     for_each_own_schema_object_mut(child, false, f);
                 }
             }
@@ -843,7 +869,16 @@ pub(crate) fn for_each_schema_object(schema: &Value, f: &mut impl FnMut(&Map<Str
         Value::Object(obj) => {
             f(obj);
             for (key, child) in obj {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values() {
+                            for_each_schema_object(entry, f);
+                        }
+                    }
+                } else {
                     for_each_schema_object(child, f);
                 }
             }
@@ -914,7 +949,16 @@ fn unwrap_transparent_wrappers(schema: &mut Value) {
     match schema {
         Value::Object(obj) => {
             for (key, child) in obj.iter_mut() {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values_mut() {
+                            unwrap_transparent_wrappers(entry);
+                        }
+                    }
+                } else {
                     unwrap_transparent_wrappers(child);
                 }
             }
