@@ -123,6 +123,17 @@ pub struct AcquiredDocument {
     value: Value,
 }
 impl AcquiredDocument {
+    /// Compare canonical acquired resources, independently of retrieval aliases.
+    pub fn same_resource(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    /// Parsed bytes may be shared by physical identity; resolved graphs may
+    /// only be reused when the logical resolution base also agrees.
+    pub(crate) fn same_resolution(&self, other: &Self) -> bool {
+        self.same_resource(other) && self.logical_uri == other.logical_uri
+    }
+
     pub fn logical_uri(&self) -> &str {
         &self.logical_uri
     }
@@ -267,12 +278,41 @@ impl Acquirer {
 
     /// Bundle using the legacy runtime transform, never the static linker.
     pub fn bundle(&self, document: &AcquiredDocument) -> Result<Value, LinkError> {
-        let mut value = document.value.clone();
+        self.bundle_value(
+            document,
+            document.value.clone(),
+            document.logical_uri.clone(),
+        )
+    }
+
+    /// Bind a fragment against its raw owning resource BEFORE materialization
+    /// removes IDs/anchors and relocates pointers. A selecting wrapper keeps the
+    /// whole authorized resource available (including sibling definitions and
+    /// recursive references); this is never a detached fragment clone.
+    pub fn bundle_selection(
+        &self,
+        document: &AcquiredDocument,
+        fragment: &str,
+    ) -> Result<Value, LinkError> {
+        self.bundle_value(
+            document,
+            serde_json::json!({"$ref": format!("{}#{fragment}", document.logical_uri)}),
+            "urn:ucp-schema:bundle-selection".into(),
+        )
+    }
+
+    fn bundle_value(
+        &self,
+        document: &AcquiredDocument,
+        mut value: Value,
+        base: String,
+    ) -> Result<Value, LinkError> {
         let physical_dir = match &document.id {
             PhysicalId::Local(p) => p.parent().map(Path::to_path_buf),
             PhysicalId::Remote(_) => None,
         };
-        let logical_dir = value
+        let logical_dir = document
+            .value
             .get("$id")
             .and_then(Value::as_str)
             .and_then(|s| Url::parse(s).ok())
@@ -284,8 +324,7 @@ impl Acquirer {
             allow_file: document.logical_uri.starts_with("file:"),
             relocation: logical_dir.zip(physical_dir),
         };
-        crate::loader::bundle_with_retriever(&mut value, document.logical_uri.clone(), retriever)
-            .map_err(error)?;
+        crate::loader::bundle_with_retriever(&mut value, base, retriever).map_err(error)?;
         Ok(value)
     }
 }

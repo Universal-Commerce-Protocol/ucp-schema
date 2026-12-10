@@ -70,20 +70,46 @@ pub(crate) fn bind<T>(
     while store.contains_key(&marker) {
         marker.push('_');
     }
-    let shadows: Vec<_> = store
-        .registrations
-        .iter()
-        .map(|r| shadow(store, r.root, &marker))
-        .collect();
+    // Several explicitly registered regions may belong to one container URI.
+    // Keep their original document pointers in a non-schema indexing carrier;
+    // only the registered schema regions receive coordinate markers.
+    let mut grouped = std::collections::BTreeMap::<String, Value>::new();
+    for registration in &store.registrations {
+        let pointer = &store.nodes[registration.root.0].pointer;
+        let value = shadow(store, registration.root, &marker);
+        let container = grouped
+            .entry(registration.uri.clone())
+            .or_insert_with(|| serde_json::json!({}));
+        insert_region(container, pointer, value);
+    }
+    for registration in &store.registrations {
+        if !store.nodes[registration.root.0].pointer.is_empty() {
+            // Standard-vocabulary discovery copies index IDs/anchors inside
+            // opaque transport positions. They carry the same owned coordinates
+            // as the pointer copies; neither indexing copy is emitted.
+            let container = grouped
+                .get_mut(&registration.uri)
+                .expect("registered container");
+            let pool = container
+                .as_object_mut()
+                .expect("container")
+                .entry("$defs")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .ok_or_else(|| error("container $defs carrier must be an object"))?;
+            let mut name = "registered-region".to_owned();
+            while pool.contains_key(&name) {
+                name.push('_');
+            }
+            pool.insert(name, shadow(store, registration.root, &marker));
+        }
+    }
     let mut builder = Registry::new()
         .draft(Draft::Draft202012)
         .retriever(DenyRetrieval);
-    for (registration, value) in store.registrations.iter().zip(&shadows) {
+    for (uri, value) in &grouped {
         builder = builder
-            .add(
-                &registration.uri,
-                Draft::Draft202012.create_resource_ref(value),
-            )
+            .add(uri, Draft::Draft202012.create_resource_ref(value))
             .map_err(error)?;
     }
     let registry = builder.prepare().map_err(error)?;
@@ -92,6 +118,29 @@ pub(crate) fn bind<T>(
         registry: &registry,
         marker: &marker,
     })
+}
+
+fn insert_region(container: &mut Value, pointer: &str, value: Value) {
+    if pointer.is_empty() {
+        *container = value;
+        return;
+    }
+    let mut current = container;
+    let tokens = pointer[1..]
+        .split('/')
+        .map(|t| t.replace("~1", "/").replace("~0", "~"))
+        .collect::<Vec<_>>();
+    for token in &tokens[..tokens.len() - 1] {
+        current = current
+            .as_object_mut()
+            .expect("container coordinate")
+            .entry(token.clone())
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    current
+        .as_object_mut()
+        .expect("container coordinate")
+        .insert(tokens.last().expect("nonempty pointer").clone(), value);
 }
 
 fn shadow(store: &SourceStore, node: NodeId, marker: &str) -> Value {
@@ -138,6 +187,14 @@ pub(crate) struct Binder<'a, 'r> {
     marker: &'a str,
 }
 
+/// A missing resource may be acquired by an authorized caller. A bad target
+/// inside an owned resource is an error, never a retrieval opportunity.
+#[derive(Debug)]
+pub(crate) enum ReferenceTarget {
+    Owned(NodeId),
+    MissingExternal(String),
+}
+
 impl Binder<'_, '_> {
     pub(crate) fn check(&self, node: NodeId) -> Result<(), LinkError> {
         let mut ancestor = Some(node);
@@ -177,6 +234,44 @@ impl Binder<'_, '_> {
     /// pointer decoding (percent escapes, ~0, ~1 and empty tokens) to upstream.
     /// Only expose an encoded leading slash for its pointer dispatch.
     pub(crate) fn resolve(&self, node: NodeId, reference: &str) -> Result<NodeId, LinkError> {
+        match self.classify(node, reference)? {
+            ReferenceTarget::Owned(target) => Ok(target),
+            ReferenceTarget::MissingExternal(uri) => Err(error(format!(
+                "cannot resolve reachable $ref {reference:?} at {} (closed registry; missing resource {uri})",
+                self.store.describe(node)
+            ))),
+        }
+    }
+
+    pub(crate) fn classify(
+        &self,
+        node: NodeId,
+        reference: &str,
+    ) -> Result<ReferenceTarget, LinkError> {
+        let base = uri::from_str(&self.store.nodes[node.0].base).map_err(error)?;
+        let absolute = uri::resolve_against(&base.borrow(), reference).map_err(error)?;
+        let (resource, fragment) = absolute
+            .as_str()
+            .split_once('#')
+            .unwrap_or((absolute.as_str(), ""));
+        let Some((source, root)) = self.store.resources.get(resource) else {
+            return Ok(ReferenceTarget::MissingExternal(absolute.to_string()));
+        };
+        let decoded = percent_encoding::percent_decode_str(fragment)
+            .decode_utf8()
+            .map_err(error)?;
+        // Validate pointers in the ORIGINAL resource, not merely via a private
+        // marker returned from a discovery shadow. Its synthetic $defs paths
+        // must never become additional authored schema coordinates.
+        let expected = if decoded.is_empty() || decoded.starts_with('/') {
+            Some(
+                self.store
+                    .select(*source, &format!("{root}{decoded}"))?
+                    .node,
+            )
+        } else {
+            None
+        };
         let normalized;
         let reference = if let Some((base, fragment)) = reference.rsplit_once('#') {
             if fragment
@@ -216,8 +311,13 @@ impl Binder<'_, '_> {
                 ))
             })?;
         let target = NodeId(usize::try_from(coordinate).map_err(error)?);
+        if expected.is_some_and(|expected| expected != target) {
+            return Err(error(format!(
+                "$ref does not resolve to its original source coordinate: {reference:?}"
+            )));
+        }
         self.check(target)?;
-        Ok(target)
+        Ok(ReferenceTarget::Owned(target))
     }
 }
 

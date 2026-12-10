@@ -105,10 +105,20 @@ impl SourceStoreBuilder {
             nodes: Vec::new(),
             registrations: Vec::new(),
             coordinates: HashMap::new(),
+            resources: HashMap::new(),
             carriers: self.carriers,
         };
         let mut identities = HashMap::new();
         for (source, pointer, logical_uri) in self.registrations {
+            if store.registrations.iter().any(|r| {
+                let existing = &store.nodes[r.root.0];
+                existing.source == source
+                    && (existing.pointer == pointer
+                        || pointer.starts_with(&format!("{}/", existing.pointer))
+                        || existing.pointer.starts_with(&format!("{pointer}/")))
+            }) {
+                return Err(error("overlapping schema registrations"));
+            }
             // `uri::from_str` accepts relative references by adding a default
             // base. Parse as an absolute URI first so registration cannot do so.
             let absolute = referencing::Uri::parse(logical_uri.as_str()).map_err(error)?;
@@ -124,7 +134,21 @@ impl SourceStoreBuilder {
                 false,
                 &mut identities,
             )?;
-            claim(&mut identities, parsed.as_str().to_owned(), root)?;
+            let shared_container = !store.nodes[root.0].pointer.is_empty()
+                && store.registrations.iter().any(|r| {
+                    r.uri == parsed.as_str()
+                        && store.nodes[r.root.0].source == source
+                        && !store.nodes[r.root.0].pointer.is_empty()
+                });
+            if !shared_container {
+                claim(&mut identities, parsed.as_str().to_owned(), root)?;
+            }
+            // Retrieval aliases for container regions start at the original
+            // document root, not at the synthetic discovery copy.
+            store
+                .resources
+                .entry(parsed.to_string())
+                .or_insert((source, String::new()));
             store.registrations.push(Registration {
                 root,
                 uri: parsed.to_string(),
@@ -142,6 +166,8 @@ pub struct SourceStore {
     pub(crate) nodes: Vec<Node>,
     pub(crate) registrations: Vec<Registration>,
     coordinates: HashMap<(SourceId, String), NodeId>,
+    /// Logical resource identity → its root in the original owned document.
+    pub(crate) resources: HashMap<String, (SourceId, String)>,
     carriers: bool,
 }
 
@@ -252,8 +278,10 @@ impl SourceStore {
             base = resolved.as_str().trim_end_matches('#').to_owned();
         }
         let id = NodeId(self.nodes.len());
-        if value.get("$id").is_some() || parent.is_none() {
+        if value.get("$id").is_some() {
             claim(identities, base.clone(), id)?;
+            self.resources
+                .insert(base.clone(), (source, pointer.clone()));
         }
         for keyword in ["$anchor", "$dynamicAnchor"] {
             if let Some(anchor) = value.get(keyword) {

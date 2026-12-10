@@ -5,7 +5,7 @@ mod graph;
 pub(crate) mod link;
 mod operation;
 mod relocate;
-mod source;
+pub(crate) mod source;
 
 pub use acquire::{AcquiredDocument, Acquirer, AcquisitionPolicy, Mapping};
 pub use operation::{compile_activation, compile_operation, compile_profile, ExactOperation};

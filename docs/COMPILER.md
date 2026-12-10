@@ -310,9 +310,9 @@ and retained recursive slots; no resource-budget guarantee is claimed. Choose a
 more compact representation only after profiling, and a broader conformance suite
 before claiming more dialect/vocabulary coverage. Default-open runtime carriers
 are a UCP compatibility rule, not standard custom-vocabulary support in the static
-linker. No universal equivalence proof, MCP adapter, layered factorization,
+linker. No universal equivalence proof, layered factorization,
 hostile-filesystem protection, or hostile-input size/depth budget is supplied.
-Optional lossless compaction is described below; MCP adaptation remains a later grain.
+Optional lossless compaction and the MCP adapter are described below.
 
 ## Commit 2: optional conservative compaction
 
@@ -487,3 +487,226 @@ tests/compiler_compact_test.rs docs/COMPILER.md`: passed after formatter fixes.
 - The mutation's failing exit was **101**; `cmp` verified restoration. The final
   implementation snapshot before/after mutation had SHA-256
   `aa0c05afd169efe25c0dab4c36990441db7b0678e07483f71250b288ef2929de`.
+
+## Commit 3: exact MCP adapter
+
+`mcp::compile_service` accepts an acquired OpenRPC service, explicit per-method
+`MethodContext` values, and admitted `Activation` values. Arbitrary operation
+names are supported; an absent/empty context is an error. An activation retains
+its acquired root, capability declarations, and acquired sources. Root matching
+uses `AcquiredDocument::same_resource`, not a filename or inferred type name.
+`generate_profile` acquires advertised capabilities/services relative to the
+profile through the commit-1 boundary. `generate_directory` discovers canonical
+`schemas/{vertical,common}` source declarations and
+`services/{vertical,common}/mcp.openrpc.json`.
+
+```sh
+ucp-schema generate-mcp --profile profile.json --omit-meta -o tools.json
+ucp-schema generate-mcp --schema-dir /path/to/spec/source --vertical shopping \
+  --schema-local-base /path/to/spec/source --schema-remote-base https://ucp.dev/ \
+  --include-output-schemas --no-compact -o tools.json
+```
+
+The modes are mutually exclusive. Directory selectors `--capability` and
+`--extension` use exact declared names. Directory identity comes from source
+`name`; extension ancestry comes from capability-named `$defs` entries other
+than the source's own name. This is an explicit source-declaration convention,
+not namespace authority evidence. Unversioned directory declarations use an
+empty version, not an invented negotiated version. Runtime version checks may
+reject them. Default directory discovery excludes extensions without an active
+root path; explicitly selected orphan extensions and profile orphans fail.
+Every admitted activation goes through the runtime composer, including active
+alternative ancestry and version checks, even if no argument references it.
+
+`ucp_method_context` is an explicit naming adapter: create/update/complete/cancel,
+search/lookup, `ask_business`, `get_product`, and known read methods
+(get checkout/cart/order/booking session). Unknown methods require API context,
+never silently become read. Capability container fragments must match the
+explicit operation and direction; conflicts are errors. Non-conventional
+capability fragments are currently unsupported. This restriction does not
+apply to OpenRPC component pointers, whose decoding remains in the shared binder.
+
+The adapter registers components, selected params, and selected results as
+explicit schema regions. Multiple disjoint regions of one owned container can
+now share a retrieval URI. The closed registry indexes their original pointers
+and adds standard-vocabulary discovery copies for IDs/anchors. Both copies have
+the same private owned coordinate; neither is emitted. Unregistered container
+fields remain non-schema targets. Distinct-source identity conflicts and
+registration overlap remain errors. This corrects the previous single-region
+container limitation; the initial shopping run failed with duplicate OpenRPC
+retrieval identity before this change.
+
+Reachability is computed through that binder before adaptation. Unused
+components do not cause retrieval. Capability refs become exact runtime
+compose → resolve → select → link bodies; auxiliary refs use contained bundling
+and retain fragment lookup through the same linker. Auxiliary sources are cached
+by canonical acquired resource, separately from fragment selection. Each final
+argument/result graph uses the same linker; inline declarations, ref siblings,
+recursive roots, descriptions, and evaluation scopes are not flattened or
+subtracted. `--omit-meta` removes the transport argument, not a body field.
+The synthetic argument root is an open object: the adapter does not invent
+`additionalProperties:false` absent a transport closure contract. Nested source
+closures remain exact. Output roots require a
+conservative object-only proof: an existing object type, an object-only reference
+or intersection conjunct, or all branches of a union. Cycles alone do not prove
+object semantics. Only after proof is `type:object` made explicit. Untyped or
+nonobject unions receive a diagnostic rather than narrowing.
+`--no-compact` disables optional compaction; otherwise only commit 2's two
+proven rules are used.
+
+### Evidence and remaining gaps
+
+The focused tests are `compiler_mcp_test`, `compiler_mcp_boundary_test`, and
+`compiler_mcp_alias_test`. They cover paired profile/directory output, raw/compact
+runtime verdicts with format assertions, required negotiated fields, annotation
+interaction, integer bounds, date/pattern, contains, nested closure, relative CLI
+paths in a child process, escaped/deep/encoded component pointers versus literal
+slash keys, inline declarations, recursion, output ref siblings, explicit custom
+contexts, nonobject-output rejection, same-basename auxiliary resources,
+absolute/relative aliases, multi-fragment resource collisions, unknown selectors,
+and direct/transitive denied local escapes. The offline MCP oracle panics on
+retrieval. Existing linker/operation boundary tests remain authoritative for
+mapped aliases, URL-origin authority, symlinks and ancestry/version cases.
+
+Bounded #116 reproducer families were inspected from `02107c0` without importing
+its implementation: `mcp_guards_fragment_stem_misbinding_output_siblings_and_template_path_traversal`
+and `generate_mcp_preserves_component_siblings_recursion_auxiliary_types_and_offline_fallback`.
+The new focused tests replay their pointer/stem/sibling/recursion/escape mechanisms;
+the historical test files were not compiled wholesale against the replacement API.
+No old fallback or layered tool tables are imported.
+
+The opt-in `real_corpus_inputs_outputs_compile_offline` test was executed against
+`/Users/igrigorik/cortex/ucp/spec/source` in **release mode**, with `omit_meta:true`
+and outputs enabled: shopping **16 tools**, lodging **8**, food **8**, including
+three common tools per vertical. All **64 schemas per mode** have explicit object
+roots and compile offline with format assertions and a denying retriever. All
+**640 paired validator verdicts** agree (ten deterministic scalar/object/array
+witnesses per schema). These witnesses are not exhaustive or necessarily positive
+for each real schema; the synthetic runtime and compound-rewrite tests explicitly
+require positive/negative witnesses and actual shrink.
+
+Final replay (wall elapsed seconds; no build time in individual measurements):
+
+| Vertical | Raw generation | Compact generation | Paired oracle | Schema bytes raw → compact |
+| -------- | -------------: | -----------------: | ------------: | -------------------------: |
+| shopping |          8.516 |             11.912 |         0.125 |      7,262,980 → 2,475,856 |
+| lodging  |          1.192 |              2.766 |         0.049 |      2,752,217 → 1,010,377 |
+| food     |          0.896 |              2.167 |         0.039 |        2,122,615 → 894,303 |
+
+Test elapsed **27.68s**, passed, under a 120s command bound (release rebuild
+10.50s separately). Total compact JSON schema-body bytes **12,137,812 → 4,380,536**
+(**63.9% reduction**); not a 5 KB-all-tools claim. This is one local replay,
+not an isolated throughput benchmark or an old-compactor equivalence comparison.
+
+Separate release CLI invocations, `/usr/bin/time -l`, same options/source, writing
+JSON to `/tmp`, each bounded to 120s, all exited zero:
+
+| Vertical | Elapsed raw / compact (s) | Peak RSS raw / compact (bytes) | Peak physical footprint raw / compact (bytes) |
+| -------- | ------------------------: | -----------------------------: | --------------------------------------------: |
+| shopping |            8.988 / 12.002 |      393,756,672 / 355,368,960 |                     192,676,632 / 172,163,816 |
+| lodging  |             1.258 / 2.787 |       114,966,528 / 95,485,952 |                       71,205,440 / 63,259,176 |
+| food     |             0.946 / 2.309 |        88,866,816 / 75,563,008 |                       49,283,624 / 45,859,344 |
+
+Repeated output variants still occupy separate tool bodies. The following counts
+and compact UTF-8 JSON bytes compare that serialized retained footprint with
+unique variants; they are **not** Rust heap-allocation measurements. Process
+peaks above include acquisition, composition, caches, linking and JSON writing.
+No shared cross-tool output table or DTO factoring was added.
+
+| Vertical | Outputs / unique | Raw total / unique bytes | Compact total / unique bytes |
+| -------- | ---------------: | -----------------------: | ---------------------------: |
+| shopping |           16 / 9 |    6,617,727 / 2,586,539 |          2,230,271 / 948,734 |
+| lodging  |            8 / 4 |      2,466,878 / 627,926 |            880,969 / 259,629 |
+| food     |            8 / 4 |      1,943,848 / 523,320 |            801,939 / 243,823 |
+
+### Measured compaction cost and unchanged guards
+
+Before optimization, an unoptimized shopping invocation was sampled with macOS
+`sample`: 949/3,732 main-thread samples were under compaction and 1,408/3,732
+under operation adaptation/building. Compaction repeatedly walked reference-free
+subtrees, cloned full trial schemas and serialized both sides for candidate
+acceptance. A subsequent sample isolated the inliner's per-definition full-node
+reference search (775/1,394 samples under `inline_one`); it now makes one reference
+census per pass. Samples diagnose work, not stable CPU percentages.
+
+The two-rule whitelist is unchanged. Sharing computes reference freedom bottom-up
+with the shared schema-position table, groups whole exact serializations, and
+uses an exact local size bound before moving anything: occurrence savings must
+exceed the complete new target/key/pool/comma overhead. Only profitable disjoint
+occurrences are replaced; no full-schema trial clone or trial serialization is
+needed. Inlining still requires a reference-free target, exactly one reference
+use, and a pure reference object. The target bytes move unchanged; deleting the
+pure reference plus declaration key (and possibly pool wrapper) strictly shrinks
+bytes, so the accepted rewrite moves the target in place. Outer rounds still
+relink and require strict total serialized-byte descent; sizes are retained once
+per round. No rule precondition, whole-schema semantic fallback, or general
+rewrite was introduced. Compound allOf/anyOf/oneOf plus evaluated closure tests
+exercise **both** rewrites and assert shrink, verdict agreement and fixed points.
+
+Release compaction adds measured generation time of 3.396s / 1.574s / 1.271s for
+the three verticals in the final paired replay. Debug builds remain expensive:
+the earlier 120s compact timeout is not reclassified as a pass. Intermediate
+debug profiling replays were stopped after sampling; a later debug run measured
+shopping raw at 70.414s before being stopped during compaction. No debug compact
+completion or hostile-input work bound is claimed. Release results supply the
+completed bounded all-32 replay, not a promise about all build profiles.
+
+Subset activations omit a method as a whole when an acquired capability's
+exact identity/name is not in the active set. Both parameter and result references
+are inspected, even with output emission disabled. Acquisition and fragment
+validation precede classification; unknown/denied paths and invalid fragments
+remain errors, including on otherwise inactive methods. Equal basenames do not
+bind capabilities. A name matching an active declaration at a different acquired
+resource is an error. HTTP namespace authority is checked before classification.
+Direct references to active extension resources receive an explicit diagnostic:
+reference their activation root instead; they are never loaded as plain data.
+Auxiliary dependency inspection follows reachable schema references through the
+same binder, with cycle detection by acquired identity, logical base and fragment.
+It also filters transitive inactive capabilities and diagnoses active extension
+references. An active base referenced through an auxiliary schema is explicitly
+unsupported rather than silently bundled raw; reference its activation root
+directly from the transport. This is inspection/diagnosis, not another rewrite.
+Directory root and extension selectors independently restrict their declared
+sets. An unrelated active extension contributes only to its own activation.
+
+The per-service build cache is scoped to the immutable acquired activation slice.
+Its key includes activation identity (and thus the exact extension set), direction,
+operation, strictness, future visibility, and explicit definition selection.
+Compositions are cached per activation; exact compiled operation bodies are
+reused for repeated bindings. Synthetic tests compare shared-cache results with
+isolated builds across operation/options/direction changes. No global or
+cross-profile cache, DTO dependency, or new linker is introduced.
+
+Remaining gaps: directory source ancestry is a documented convention, not a
+complete declaration parser; non-conventional capability selection fragments
+are rejected; exhaustive profile/version/mapped-alias MCP metamorphisms and
+independent non-Rust MCP validator replay have not been added. No fresh
+independent review was available (no delegation requested). Tool-core, layered
+DTOs, and host-portable output profiles remain later work. Root `$ref` alongside
+proved `type:object` is deliberately retained as exact JSON Schema.
+
+Trade-off: the design optimizes fail-closed binding, exact runtime semantics and
+avoiding repeated builds, at the cost of retaining composed/compiled bodies for
+the service's lifetime. Transport/indexing copies and shared-linker work remain.
+Choose a bounded/evicting cache only with evidence that retained memory dominates;
+choose a richer declaration adapter when directory conventions are insufficient.
+No new dependency, network client, hostile-input work budget, or concurrent-
+filesystem sandbox is introduced.
+
+Commit 3 checks (no commit created):
+
+- `cargo fmt --all -- --check` and `git diff --check`: passed.
+- `cargo test --locked --offline`: **581 passed, two ignored**; the MCP
+  real-corpus test was separately executed in release mode as described above.
+- `cargo test --locked --offline --no-default-features`: the same four existing
+  CLI remote-expectation failures listed earlier; not a full-suite pass.
+- The no-default suite rerun with exactly those four `--skip` filters:
+  **568 passed, two ignored**.
+- Both `cargo clippy --locked --offline --all-targets -- -D warnings` and its
+  `--no-default-features` variant: passed.
+- Scoped `pre-commit run --files` over all changed/new paths: passed,
+  without disabled hooks. Focused MCP suites: **ten passed, one ignored**;
+  compactor: **14 passed**.
+- Corpus command: `UCP_COMPILER_CORPUS=/Users/igrigorik/cortex/ucp/spec/source
+cargo test --locked --offline --release --test compiler_mcp_test real_corpus --
+--ignored --nocapture`: **one passed**, 16/8/8 tools, 64 offline schemas per mode.
