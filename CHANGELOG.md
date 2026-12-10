@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.2](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.1.1...v2.1.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **linter:** accept cancel in VALID_OPERATIONS ([#126](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/126)) ([b3a3e6e](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/b3a3e6e5c380da98ec19dee6f5cba388d124c50e))
+
 ## [2.1.1](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.1.0...v2.1.1) (2026-12-04)
 
 
