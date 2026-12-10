@@ -193,22 +193,30 @@ Options:
   --quiet, -q           Suppress per-file progress; keep the final summary
 ```
 
-| Code | Category    | Issue                                                          | Severity |
-| ---- | ----------- | -------------------------------------------------------------- | -------- |
-| E001 | Syntax      | Invalid JSON                                                   | Error    |
-| E002 | References  | `$ref` to missing file                                         | Error    |
-| E003 | References  | `$ref` to missing anchor (`#/$defs/foo`)                       | Error    |
-| E004 | Annotations | Invalid visibility value or schema transition                  | Error    |
-| E005 | Annotations | Invalid `ucp_*` type (must be string or object)                | Error    |
-| E006 | Requires    | Invalid `requires` structure (wrong types, bad version format) | Error    |
-| E007 | Requires    | `requires.capabilities` key not found in `$defs`               | Error    |
-| E008 | Examples    | An `examples` entry does not validate against its own schema   | Error    |
-| W002 | Hygiene     | Missing `$id` field                                            | Warning  |
-| W003 | Hygiene     | Unknown operation in annotation (e.g., `{"delete": "omit"}`)   | Warning  |
-| W004 | Requires    | Version constraint has `min` > `max`                           | Warning  |
-| W005 | Requires    | Unknown key in `requires` or version constraint                | Warning  |
-| W006 | Examples    | `examples` not validated: sub-schema could not be compiled     | Warning  |
-| W007 | Annotations | Unrecognized `ucp_*` key (reserved prefix, inert)              | Warning  |
+| Code | Category    | Issue                                                                                 | Severity |
+| ---- | ----------- | ------------------------------------------------------------------------------------- | -------- |
+| E001 | Syntax      | Invalid JSON                                                                          | Error    |
+| E002 | References  | `$ref` to missing file                                                                | Error    |
+| E003 | References  | `$ref` to missing anchor (`#/$defs/foo`)                                              | Error    |
+| E004 | Annotations | Invalid visibility value or schema transition                                         | Error    |
+| E005 | Annotations | Invalid `ucp_*` type (must be string or object)                                       | Error    |
+| E006 | Requires    | Invalid `requires` structure (wrong types, bad version format)                        | Error    |
+| E007 | Requires    | `requires.capabilities` key not found in `$defs`                                      | Error    |
+| E008 | Examples    | An `examples` entry does not validate against its own schema                          | Error    |
+| W002 | Hygiene     | Missing `$id` field                                                                   | Warning  |
+| W003 | Hygiene     | Unknown operation in annotation (e.g., `{"delete": "omit"}`)                          | Warning  |
+| W004 | Requires    | Version constraint has `min` > `max`                                                  | Warning  |
+| W005 | Requires    | Unknown key in `requires` or version constraint                                       | Warning  |
+| W006 | Examples    | `examples` not validated: sub-schema could not be compiled                            | Warning  |
+| W007 | Annotations | Unrecognized `ucp_*` key (reserved prefix, inert)                                     | Warning  |
+| W008 | Portability | `if` with `properties` missing matching `if.required` (vacuously matches `{}`)        | Warning  |
+| W009 | Portability | `if`/`then` carrying `else` (breaks third-party `allOf` composability)                | Warning  |
+| W010 | Portability | Property key outside portable 64-char ASCII pattern `^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$` | Warning  |
+| W011 | Portability | Legacy Draft-07 `definitions` instead of Draft 2020-12 `$defs`                        | Warning  |
+| W012 | Portability | `$ref` carrying non-annotation validation/default siblings                            | Warning  |
+| W013 | Portability | `anyOf`/`oneOf` co-located with sibling `properties` or `required`                    | Warning  |
+
+For the target LLM/MCP tool-schema subset and Platform conformance kit, see [`tool-schema-profile/README.md`](tool-schema-profile/README.md).
 
 ```bash
 # Lint a directory of schemas
