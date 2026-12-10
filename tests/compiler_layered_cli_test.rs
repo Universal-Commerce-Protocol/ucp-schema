@@ -29,7 +29,11 @@ fn documents(root: &Path) -> Vec<(String, Value)> {
                 walk(root, &p, result);
             } else {
                 result.push((
-                    p.strip_prefix(root).unwrap().to_str().unwrap().into(),
+                    p.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .replace('\\', "/"),
                     serde_json::from_slice(&fs::read(p).unwrap()).unwrap(),
                 ));
             }

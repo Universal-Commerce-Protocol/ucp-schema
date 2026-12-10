@@ -118,6 +118,10 @@ fn check_target(root: &Path, relative: &str) -> Result<(), LinkError> {
     };
     let mut current = std::path::PathBuf::new();
     for component in full.components() {
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            current.push(component);
+            continue;
+        }
         if let Component::Normal(name) = component {
             if current.is_dir() {
                 for child in std::fs::read_dir(&current).map_err(error)? {

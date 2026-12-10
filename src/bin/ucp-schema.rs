@@ -462,6 +462,26 @@ fn main() -> ExitCode {
     }
 }
 
+fn local_profile_path(source: &str) -> Result<Option<PathBuf>, &'static str> {
+    if cfg!(windows)
+        && !source.get(1..).is_some_and(|rest| rest.starts_with("://"))
+        && matches!(
+            Path::new(source).components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return Ok(Some(PathBuf::from(source)));
+    }
+    match url::Url::parse(source) {
+        Ok(uri) if uri.scheme() == "file" => Ok(Some(
+            uri.to_file_path()
+                .map_err(|()| "invalid profile file URI")?,
+        )),
+        Ok(_) => Ok(None),
+        Err(_) => Ok(Some(PathBuf::from(source))),
+    }
+}
+
 fn run_generate_mcp(args: McpArgs) -> Result<(), u8> {
     use ucp_schema::{
         compiler::{Acquirer, AcquisitionPolicy},
@@ -476,15 +496,7 @@ fn run_generate_mcp(args: McpArgs) -> Result<(), u8> {
             roots.push(dir.clone());
         }
         if let Some(profile) = &args.profile {
-            let local = match url::Url::parse(profile) {
-                Ok(uri) if uri.scheme() == "file" => Some(
-                    uri.to_file_path()
-                        .map_err(|()| "invalid profile file URI")?,
-                ),
-                Ok(_) => None,
-                Err(_) => Some(PathBuf::from(profile)),
-            };
-            if let Some(path) = local {
+            if let Some(path) = local_profile_path(profile)? {
                 let path = path.canonicalize()?;
                 roots.push(path.parent().ok_or("profile has no parent")?.to_path_buf());
             }
@@ -959,14 +971,7 @@ fn run_layered_types(
             roots.push(base.canonicalize()?);
         }
         if let Some(source) = &profile {
-            let path = match url::Url::parse(source) {
-                Ok(uri) if uri.scheme() == "file" => {
-                    Some(uri.to_file_path().map_err(|()| "invalid file URI")?)
-                }
-                Ok(_) => None,
-                Err(_) => Some(PathBuf::from(source)),
-            };
-            if let Some(path) = path {
+            if let Some(path) = local_profile_path(source)? {
                 roots.push(
                     path.canonicalize()?
                         .parent()

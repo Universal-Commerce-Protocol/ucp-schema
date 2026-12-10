@@ -78,16 +78,9 @@ impl AcquisitionPolicy {
                 return Mapping::AccessDenied(url.to_string());
             }
             if let Some(suffix) = url.path().strip_prefix(prefix.path()) {
-                // Decode URL path segments through the existing URL implementation;
-                // containment below checks decoded traversal and symlinks as well.
-                let encoded = format!("file:///{}", suffix);
-                let Ok(path) = Url::parse(&encoded).and_then(|u| {
-                    u.to_file_path()
-                        .map_err(|()| url::ParseError::InvalidDomainCharacter)
-                }) else {
-                    return Mapping::AccessDenied(url.to_string());
-                };
-                let Ok(relative) = path.strip_prefix("/") else {
+                // Decode URL path segments portably across OSes; containment
+                // below checks canonicalized traversal and symlinks as well.
+                let Some(relative) = decode_mirror_suffix(suffix) else {
                     return Mapping::AccessDenied(url.to_string());
                 };
                 let candidate = local.join(relative);
@@ -200,43 +193,59 @@ impl Acquirer {
         parent: &AcquiredDocument,
         reference: &str,
     ) -> Result<Url, LinkError> {
+        if parent.logical_uri().starts_with("file:")
+            && is_windows_local_path(reference)
+            && Path::new(reference).is_absolute()
+        {
+            return Url::from_file_path(Path::new(reference))
+                .map_err(|()| error("invalid file path"));
+        }
         Url::parse(parent.logical_uri())
             .and_then(|base| base.join(reference))
             .map_err(error)
     }
 
     fn read(&self, source: &str, allow_file: bool) -> Result<AcquiredDocument, LinkError> {
-        let (id, logical_uri) = match Url::parse(source) {
-            Ok(mut url) => {
-                url.set_fragment(None);
-                match url.scheme() {
-                    "http" | "https" => match self.policy.map_url(&url) {
-                        Mapping::Local(path) => (PhysicalId::Local(path), url.to_string()),
-                        Mapping::AccessDenied(why) => {
-                            return Err(error(format!("access denied: {why}")))
+        let (id, logical_uri) = if is_windows_local_path(source) {
+            if allow_file {
+                self.local(Path::new(source))?
+            } else {
+                return Err(error(format!("access denied: local reference: {source}")));
+            }
+        } else {
+            match Url::parse(source) {
+                Ok(mut url) => {
+                    url.set_fragment(None);
+                    match url.scheme() {
+                        "http" | "https" => match self.policy.map_url(&url) {
+                            Mapping::Local(path) => (PhysicalId::Local(path), url.to_string()),
+                            Mapping::AccessDenied(why) => {
+                                return Err(error(format!("access denied: {why}")))
+                            }
+                            Mapping::NotApplicable if self.policy.remote => {
+                                (PhysicalId::Remote(url.to_string()), url.to_string())
+                            }
+                            Mapping::NotApplicable => {
+                                return Err(error(format!(
+                                    "access denied: remote retrieval disabled: {url}"
+                                )))
+                            }
+                        },
+                        "file" if allow_file => {
+                            let path =
+                                url.to_file_path().map_err(|()| error("invalid file URL"))?;
+                            self.local(&path)?
                         }
-                        Mapping::NotApplicable if self.policy.remote => {
-                            (PhysicalId::Remote(url.to_string()), url.to_string())
-                        }
-                        Mapping::NotApplicable => {
+                        _ => {
                             return Err(error(format!(
-                                "access denied: remote retrieval disabled: {url}"
+                                "access denied: URI scheme or file reference: {url}"
                             )))
                         }
-                    },
-                    "file" if allow_file => {
-                        let path = url.to_file_path().map_err(|()| error("invalid file URL"))?;
-                        self.local(&path)?
-                    }
-                    _ => {
-                        return Err(error(format!(
-                            "access denied: URI scheme or file reference: {url}"
-                        )))
                     }
                 }
+                Err(_) if allow_file => self.local(Path::new(source))?,
+                Err(_) => return Err(error(format!("access denied: local reference: {source}"))),
             }
-            Err(_) if allow_file => self.local(Path::new(source))?,
-            Err(_) => return Err(error(format!("access denied: local reference: {source}"))),
         };
         let mut cache = self.cache.lock().map_err(error)?;
         let value = if let Some(value) = cache.docs.get(&id) {
@@ -263,9 +272,10 @@ impl Acquirer {
             let mut file_reference = false;
             crate::loader::for_each_schema_object(&value, &mut |obj| {
                 if ["$ref", "$id"].iter().any(|key| {
-                    obj.get(*key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|r| Url::parse(r).is_ok_and(|u| u.scheme() == "file"))
+                    obj.get(*key).and_then(Value::as_str).is_some_and(|r| {
+                        is_windows_local_path(r)
+                            || Url::parse(r).is_ok_and(|u| u.scheme() == "file")
+                    })
                 }) {
                     file_reference = true;
                 }
@@ -417,10 +427,78 @@ impl jsonschema::Retrieve for CheckedRetriever {
     }
 }
 
+/// Recognize Windows drive/UNC path prefixes (`C:\...`, `C:/...`, `\\?\C:\...`,
+/// `\\server\share\...`) before `Url::parse`, which otherwise interprets a
+/// single-letter drive prefix (`C:`) as a URI scheme.
+fn is_windows_local_path(source: &str) -> bool {
+    cfg!(windows) && has_windows_path_prefix(source)
+}
+
+fn has_windows_path_prefix(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    (bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !source[1..].starts_with("://"))
+        || source.starts_with(r"\\")
+}
+
+fn decode_mirror_suffix(suffix: &str) -> Option<PathBuf> {
+    if suffix.is_empty() {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for segment in suffix.split('/') {
+        if segment.is_empty() {
+            return None;
+        }
+        let decoded = percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .ok()?;
+        if decoded.contains(['/', '\\', '\0']) || has_windows_path_prefix(&decoded) {
+            return None;
+        }
+        let mut components = Path::new(decoded.as_ref()).components();
+        match (components.next(), components.next()) {
+            (Some(std::path::Component::Normal(part)), None) => relative.push(part),
+            _ => return None,
+        }
+    }
+    Some(relative)
+}
+
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn windows_path_prefix_and_mirror_suffix_decoding() {
+        assert!(has_windows_path_prefix(r"C:\Users\runner\root.json"));
+        assert!(has_windows_path_prefix("c:/Users/runner/root.json"));
+        assert!(has_windows_path_prefix(r"\\?\C:\Users\runner\root.json"));
+        assert!(has_windows_path_prefix(r"\\server\share\root.json"));
+        assert!(!has_windows_path_prefix("https://ucp.dev/schema.json"));
+        assert!(!has_windows_path_prefix("file:///C:/Users/root.json"));
+        assert!(!has_windows_path_prefix("x://evil.example/schema.json"));
+
+        assert_eq!(
+            decode_mirror_suffix("sub/my%20file.json"),
+            Some(PathBuf::from("sub").join("my file.json"))
+        );
+        for denied in [
+            "",
+            "/ok.json",
+            "a//b.json",
+            "%2e%2e/secret.json",
+            "a%2f..%2fsecret.json",
+            "a%5c..%5csecret.json",
+            "C:/secret.json",
+            "bad%00.json",
+        ] {
+            assert_eq!(decode_mirror_suffix(denied), None, "{denied}");
+        }
+    }
 
     #[test]
     fn snapshots_keep_all_cached_logical_contexts_of_one_physical_source() {
