@@ -1,4 +1,4 @@
-# Schema compiler (commit 1)
+# Schema compiler
 
 The static linker is followed by contained acquisition and runtime operation
 APIs. Runtime bundling now relocates raw resource identities before
@@ -312,4 +312,178 @@ before claiming more dialect/vocabulary coverage. Default-open runtime carriers
 are a UCP compatibility rule, not standard custom-vocabulary support in the static
 linker. No universal equivalence proof, MCP adapter, layered factorization,
 hostile-filesystem protection, or hostile-input size/depth budget is supplied.
-Optional lossless compaction remains commit 2, not part of this grain.
+Optional lossless compaction is described below; MCP adaptation remains a later grain.
+
+## Commit 2: optional conservative compaction
+
+Public APIs in `compiler`:
+
+- `compact_schema(&LinkedSchema, CompactOptions) -> Result<CompactResult, LinkError>`
+  accepts the shared linker's checked output, including multi-source selections.
+- `compact_mcp_schema(&Value, CompactOptions) -> Result<CompactResult, LinkError>`
+  is the single-document convenience facade, using export's synthetic logical
+  base. Despite its forward-compatible name, it does **not** adapt an MCP argument
+  envelope, prove root-object compatibility, or insert `type:object`.
+- Options `share_subtrees` and `inline_single_use` default to true. Linking still
+  happens with both disabled. `CompactResult` exposes `schema: Value` and
+  `disposition: CompactDisposition::{Compacted, Unchanged}`. Unchanged is exact
+  JSON-value identity; Compacted requires strictly fewer compact UTF-8 JSON bytes
+  than the caller's input, including all declarations and refs.
+
+Both APIs use the shared static linker, including on subsequent optimization
+rounds. Reachable unsupported dialect/dynamic/custom-vocabulary features are
+**errors** in this implementation; there is no unsupported passthrough mode and
+no catch-all export-failure fallback. Dangling, unauthorized, conflicting-identity
+and non-schema reference targets remain errors. Unreachable declarations follow
+export's reachability policy. Like the linker, this API assumes valid standard
+keyword shapes, a static Draft 2020-12 dialect, and that unknown keywords are
+opaque annotations, not undeclared custom applicators. It is not meta-validation
+of arbitrary invalid JSON Schema. A `LinkedSchema` is an enforced boundary for
+static binding, not a universal semantic theorem.
+
+### Exact whitelist and local preservation argument
+
+The compactor operates only after references have been bound and rewritten to
+`#` or root-pool definition references. Resource metadata and nested declaration
+pools have already been handled by the linker. The shared `source::child_paths`
+table is the only schema-position walker; no pass recursively scans generic JSON
+objects. `const`, `default`, `examples`, unknown annotation values and data maps
+such as `dependentRequired` remain opaque. Property names including `default`
+and `$id` are ordinary map tokens, not keyword dispatch positions.
+
+Only these two rewrites are admitted:
+
+1. **Share exact, reference-free proper schema subtrees.** Serialize the entire
+   subtree, including assertions, applicators, description and other annotations;
+   group only identical serializations. Replace occurrences by pure static refs
+   to one fresh root definition containing the complete original subtree. This
+   is deliberately narrower than all structurally equal graphs: differing object
+   member order may prevent sharing, and subtrees containing any schema `$ref`
+   are excluded. The selected document root is never a candidate. In the
+   canonical no-resource scope, the added static edge evaluates the same subtree
+   at the same instance location and returns its evaluated-property/item effects
+   to the original enclosing applicator. Nothing is merged with the target or
+   a use site's sibling context. The complete annotation values survive; absolute
+   keyword/error locations and annotation reporting paths may change, just as
+   with linking. This is not an annotation-output-path fidelity guarantee.
+2. **Inline a reference-free root-pool target with exactly one schema ref use,
+   at a pure `$ref` object only.** Remove that declaration and copy its entire
+   target to the use site, preserving the instance location and evaluation
+   structure. Reference-free implies acyclic; no bindings or declaration
+   coordinates move inside the target. A use site with any sibling (including
+   an annotation) is excluded, rather than merging, overriding or discarding it.
+   Root refs with the declaration pool as a sibling are conservatively retained.
+
+No subset factoring, generic field subtraction, additionalProperties merge,
+conditional lowering, oneOf/anyOf algebra, number comparison/conversion, or
+Boolean-equivalent substitution exists. For example, `additionalProperties:true`
+and `{}` accept the same standalone instances, but only the former contributes
+property evaluation under outer `unevaluatedProperties:false`. The analogous
+`items:true` witness matters for arrays. Neither can be replaced by the other.
+The substitution claim is about acceptance **and evaluated-location effects** in
+these supported contexts, not merely standalone Boolean acceptance.
+
+Recursive `#` edges are never renamed to a new shared definition: reference-bearing
+subtrees cannot move, and the selected root cannot be shared. The linker, not the
+compactor, distinguishes a selected root from a selection's original source root
+or an embedded resource's recursive root. Frozen resource bindings precede
+content comparison, so identical unresolved text in distinct resources does not
+imply interchangeable edges.
+
+Every individual rewrite must strictly reduce total serialized size, including
+pool overhead. Each outer round starts from the current value, links it, attempts
+the whitelist, and adopts it only on strict total byte descent. Equal-byte changes
+are discarded, not treated as proof of structural equality. Thus rounds terminate
+and repeating this deterministic function with the same options returns the same
+JSON value: the stopping test replays the same candidate from the same input.
+No iteration cap hides unfinished work; this is a greedy fixed point of the
+implemented transition, not a minimum-size schema or every possible rewrite.
+
+### Counterexample trace and falsification evidence
+
+The turn's `counterexample-matrix.md` is the source of these family IDs. Existing
+linker regressions continue to own binding, while compaction adds contextual and
+size/fixed-point checks in `tests/compiler_compact_test.rs`:
+
+| Family  | Eliminated guard-bug mechanism and executable evidence                                                                                                                                                                                                                                                                                                                                           |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| F02–F03 | Bind before comparison; same unresolved helper text in distinct resource aliases keeps string/integer witnesses distinct. Physical-source renaming leaves typed compaction unchanged. Recursive document and embedded resource roots retain independent acceptance.                                                                                                                              |
+| F04     | Link before structural motion: deep/empty/escaped/percent-encoded defs retain their reachable edges. Encoded-leading-slash variants replay the known canonical link and compile offline. Existing source/link regression tests cover selection back to original source roots and deep hidden IDs/anchors. Non-indexed opaque targets still error, rather than guessing a custom carrier grammar. |
+| F05–F06 | Shared schema-position table preserves keyword-named properties and ref-like const/default/examples data. Invalid refs, non-schema data targets, duplicate IDs, dynamic refs, custom vocabulary and enclosing legacy dialects remain errors.                                                                                                                                                     |
+| F07     | Nullable/untyped scalar and contradictory-discriminator witnesses survive; no object injection or conditional lowering is implemented.                                                                                                                                                                                                                                                           |
+| F08     | Hand-derived object/array evaluation witnesses explicitly kill Boolean-only substitution. Two-successful-branch anyOf with evaluated closure is generated; target-local closed/evaluated scopes cannot borrow sibling evaluations. Pure-reference guard preserves use-site assertions/annotations.                                                                                               |
+| F09     | Large adjacent integer bounds, sibling-local prefixItems/items, Boolean schemas, 2/9/10/11/17 definitions, deterministic byte output and non-vacuous shrink/fixed-point checks. No numeric algebra is needed.                                                                                                                                                                                    |
+
+Generated tests exhaust a bounded product of **8 semantic leaves × 5 logical
+contexts × 2 placements = 80 variants**, each evaluated against 20 schema-guided
+positive/negative candidate instances (wrapped for nested placement). Leaves
+cover scalar integer/format constraints, closed/evaluated properties, evaluated
+items and contains; contexts include identity, anyOf, oneOf, not and if/then/else.
+Each variant asserts at least one actual positive, one actual negative, strict
+shrink, idempotence and deterministic serialization. Another bounded product
+covers **3 empty/escaped/encoded pointer tokens × 3 declaration depths = 9 variants**
+with independent document/resource recursion, pointer/anchor aliases and ref-like
+const/default data under keyword-named properties. Its five witnesses per variant
+include nested positives and negatives. Hand-written tests supplement these
+products; they are not arbitrary generated graphs. No random dependency or
+shrinker is added.
+Failures print the source, output and concrete witness for deterministic replay.
+All output oracles use Draft 2020-12, format assertions enabled and a retriever
+that panics on **every** request. A valid date accepts and an impossible date
+rejects explicitly. This is a genuinely offline closed oracle, not a `true`
+retrieval placeholder.
+
+Mutation executed (then restored byte-identically): change the inliner's
+`use_site.as_object().is_none_or(|o| o.len() != 1)` guard to only reject non-objects.
+`cargo test --locked --offline --test compiler_compact_test
+f08_inline_requires_a_pure_reference_use_site` fails with source false / output
+true for `{"v":{}}`: target copying drops the use site's `minProperties:1` (and
+its description). Restoring the guard makes it pass. The separate evaluation
+witness also performs its Boolean-equivalent fragment mutation inside the test
+and requires rejection. These are falsification controls, not universal proofs.
+
+### Size, complexity and remaining gaps
+
+The design optimizes a small auditable semantic surface and exact annotations,
+not a promised MCP size budget. Repeated large descriptions can now be shared;
+unused declaration/resource metadata removal comes from the shared linker.
+Compared with #116's broader compactor, this retains conditionals, union branches,
+all assertion-bearing `$ref` siblings, differing annotations and any repeated
+reference-bearing trees. In particular, no 5 KB-all-tools claim is made. No
+controlled old-versus-new tool-corpus size benchmark was run in this grain, and
+old compactor output is not an equivalence oracle. The retained-size cost of
+omitting its algebra is intentionally unquantified rather than estimated as a
+semantic guarantee. The printable test example shares three identical described
+string properties: **1,309 → 536 bytes** (59.1% smaller), retaining the full
+description once. This synthetic result is not a tool-corpus size estimate.
+
+Cost: cloning/linking and serializing trial candidates repeatedly, ordered
+serialization groups, and repeated schema walks favor inspectability over CPU
+and allocation efficiency. There is no measured throughput/memory claim or
+hostile-input depth/size/work budget. Choose a graph-indexed implementation only
+if profiling shows this optional compilation step is material; expand the rewrite
+surface only with a named contextual preservation argument and killed mutations.
+No I/O, runtime, DTO, MCP transport or tool-profile behavior is changed. Independent
+review remains a caller acceptance gate; this seat did not delegate. These Rust
+checks share serde/jsonschema/referencing with the implementation: no new
+independent-validator or old-compactor corpus replay was performed for commit 2.
+The bounded witnesses do not exhaust arbitrary schemas, instances or annotation
+reporting behavior.
+
+Commit 2 final checks (no commit created):
+
+- `cargo test --locked --offline`: **569 passed, one ignored** (the existing
+  opt-in real-corpus replay was not rerun for this grain).
+- `cargo test --locked --offline --no-default-features`: fails the same four
+  existing CLI remote-expectation tests listed above; not a full-suite pass.
+  Rerun with exactly those four `--skip` filters: **556 passed, one ignored**.
+- `cargo test --locked --offline --test compiler_compact_test -- --nocapture`:
+  **12 passed**, including all 89 generated variants and the size example.
+- `cargo clippy --locked --offline --all-targets -- -D warnings` and the same
+  command with `--no-default-features`: passed.
+- `cargo fmt --all -- --check`, `git diff --check`, and
+  `pre-commit run --files src/compiler/mod.rs src/compiler/compact.rs
+tests/compiler_compact_test.rs docs/COMPILER.md`: passed after formatter fixes.
+- The mutation's failing exit was **101**; `cmp` verified restoration. The final
+  implementation snapshot before/after mutation had SHA-256
+  `aa0c05afd169efe25c0dab4c36990441db7b0678e07483f71250b288ef2929de`.

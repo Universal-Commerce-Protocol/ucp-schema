@@ -1,6 +1,8 @@
 //! Static, closed-registry Draft 2020-12 linking over explicitly owned sources.
 mod acquire;
-mod link;
+mod compact;
+mod graph;
+pub(crate) mod link;
 mod operation;
 mod relocate;
 mod source;
@@ -8,6 +10,9 @@ mod source;
 pub use acquire::{AcquiredDocument, Acquirer, AcquisitionPolicy, Mapping};
 pub use operation::{compile_activation, compile_operation, compile_profile, ExactOperation};
 
+pub use compact::{
+    compact_mcp_schema, compact_schema, CompactDisposition, CompactOptions, CompactResult,
+};
 pub use link::{link, LinkedSchema};
 pub(crate) use relocate::{canonical_identity, external_references, relocate, Arena};
 pub use source::{SelectedEntry, SourceId, SourceStore, SourceStoreBuilder};
