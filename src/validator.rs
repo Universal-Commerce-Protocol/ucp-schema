@@ -137,6 +137,23 @@ fn select_def(schema: &Value, name: &str, mode: SelectMode) -> Result<Value, Res
     Ok(selected)
 }
 
+/// Refusing retriever installed on post-bundle validation and linting so
+/// schema compilation stays strictly offline even if a downstream crate
+/// enables `jsonschema/resolve-http` or `resolve-file` via feature unification.
+pub(crate) struct OfflineRetriever;
+
+impl jsonschema::Retrieve for OfflineRetriever {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(
+            format!("external schema retrieval is disabled during offline validation: {uri}")
+                .into(),
+        )
+    }
+}
+
 /// Validate a payload against an already-resolved schema.
 ///
 /// Use this when you've already resolved the schema and want to validate
@@ -144,6 +161,7 @@ fn select_def(schema: &Value, name: &str, mode: SelectMode) -> Result<Value, Res
 /// assertions while ignoring unrecognized custom format names.
 pub fn validate_against_schema(schema: &Value, payload: &Value) -> Result<(), ValidateError> {
     let validator = jsonschema::options()
+        .with_retriever(OfflineRetriever)
         .should_validate_formats(true)
         .build(schema)
         .map_err(|e| {
@@ -453,5 +471,48 @@ mod tests {
                 "expected format validation failure for {bad}"
             );
         }
+    }
+
+    // `jsonschema` must stay built with `default-features = false` AND bound to
+    // `OfflineRetriever` so compilation cannot silently perform `file://` or
+    // HTTP retrieval behind UcpRetriever, `namespace::validate_binding`, or
+    // `--no-default-features` (even under Cargo feature unification).
+    #[test]
+    fn validate_rejects_unbundled_file_ref() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut temp, br#"{"type":"string"}"#).unwrap();
+        let file_uri = url::Url::from_file_path(temp.path()).unwrap().to_string();
+        let schema = json!({ "$ref": file_uri });
+
+        let err = validate_against_schema(&schema, &json!("ok")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ValidateError::Resolve(ResolveError::InvalidSchema { .. })
+            ),
+            "expected InvalidSchema when resolving unbundled file:// ref, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_unbundled_http_ref() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/secret.json")
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"type":"string"}"#)
+            .expect(0)
+            .create();
+        let schema = json!({ "$ref": format!("{}/secret.json", server.url()) });
+
+        let err = validate_against_schema(&schema, &json!("ok")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ValidateError::Resolve(ResolveError::InvalidSchema { .. })
+            ),
+            "expected InvalidSchema when resolving unbundled http:// ref, got {err:?}"
+        );
+        mock.assert();
     }
 }
