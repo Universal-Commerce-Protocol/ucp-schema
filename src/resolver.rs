@@ -294,6 +294,11 @@ fn resolve_object(
 
     let mut new_required: Vec<String> = original_required.clone();
 
+    // Properties this direction/operation omits. A conditional whose `if`
+    // requires one of them reads a field the payload does not carry, so it
+    // is pruned from `allOf` below instead of constraining the payload.
+    let omitted = omitted_property_names(map, options, path)?;
+
     for (key, value) in map {
         // Skip UCP annotations in output
         if UCP_ANNOTATIONS.contains(&key.as_str()) {
@@ -322,6 +327,10 @@ fn resolve_object(
                 // propagate to earlier branches (last-writer-wins), enabling
                 // extension schemas to control visibility of inherited fields.
                 let resolved = resolve_allof(value, options, &child_path)?;
+                let resolved = prune_conditionals_on_omitted(resolved, &omitted);
+                if resolved.as_array().is_some_and(|a| a.is_empty()) {
+                    continue;
+                }
                 result.insert(key.clone(), resolved);
             }
             "anyOf" | "oneOf" => {
@@ -369,6 +378,72 @@ fn resolve_object(
     }
 
     Ok(Value::Object(result))
+}
+
+/// Names of this object's own properties that resolve to `omit` (and are not
+/// surfaced as future fields) for the current direction and operation.
+fn omitted_property_names(
+    map: &Map<String, Value>,
+    options: &ResolveOptions,
+    path: &str,
+) -> Result<Vec<String>, ResolveError> {
+    let mut out = Vec::new();
+    let Some(props) = map.get("properties").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    for (name, prop) in props {
+        let prop_path = format!("{}/properties/{}", path, name);
+        let (vis, transition) =
+            get_visibility(prop, options.direction, &options.operation, &prop_path)?;
+        let is_future =
+            options.include_future && transition.as_ref().is_some_and(|t| t.to != "omit");
+        if vis == Visibility::Omit && !is_future {
+            out.push(name.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Drop `allOf` branches of the form `{ "if": { "required": [..] }, ... }`
+/// whose `if` requires an omitted property, descending into branches that are
+/// pure `allOf` wrappers. Such a conditional can only fire when the payload
+/// carries a field this direction omits, so it describes the other direction.
+fn prune_conditionals_on_omitted(value: Value, omitted: &[String]) -> Value {
+    if omitted.is_empty() {
+        return value;
+    }
+    let Value::Array(branches) = value else {
+        return value;
+    };
+    let mut kept = Vec::new();
+    for branch in branches {
+        let Value::Object(mut obj) = branch else {
+            kept.push(branch);
+            continue;
+        };
+        let reads_omitted = obj
+            .get("if")
+            .and_then(|i| i.get("required"))
+            .and_then(Value::as_array)
+            .is_some_and(|req| {
+                req.iter()
+                    .filter_map(Value::as_str)
+                    .any(|r| omitted.iter().any(|o| o == r))
+            });
+        if reads_omitted {
+            continue;
+        }
+        if obj.len() == 1 && obj.contains_key("allOf") {
+            let inner = obj.remove("allOf").unwrap_or(Value::Null);
+            let inner = prune_conditionals_on_omitted(inner, omitted);
+            if inner.as_array().is_some_and(|a| a.is_empty()) {
+                continue;
+            }
+            obj.insert("allOf".to_string(), inner);
+        }
+        kept.push(Value::Object(obj));
+    }
+    Value::Array(kept)
 }
 
 fn resolve_properties(
@@ -930,6 +1005,62 @@ mod tests {
 
         assert!(result["properties"].get("id").is_none());
         assert!(result["properties"].get("name").is_some());
+    }
+
+    #[test]
+    fn resolve_omit_prunes_conditionals_that_require_the_omitted_field() {
+        // Lodging's booking.json: `status` is response-only, and
+        // `if status == completed then required confirmation` is a response
+        // invariant. In a create request it must not make a payload that
+        // happens to carry `status` invalid.
+        let schema = json!({
+            "type": "object",
+            "required": ["status", "property"],
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "confirmation": { "type": "object", "ucp_request": "omit" },
+                "property": { "type": "object" }
+            },
+            "allOf": [
+                {
+                    "if": { "required": ["status"], "properties": { "status": { "const": "completed" } } },
+                    "then": { "required": ["confirmation"] }
+                }
+            ]
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert!(
+            req.get("allOf").is_none(),
+            "conditional on omitted `status` survived: {req}"
+        );
+
+        // The response keeps it.
+        let resp = resolve(&schema, &ResolveOptions::new(Direction::Response, "create")).unwrap();
+        assert_eq!(resp["allOf"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_keeps_conditionals_on_visible_fields() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "mode": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "allOf": [
+                { "if": { "required": ["mode"], "properties": { "mode": { "const": "x" } } }, "then": { "required": ["note"] } },
+                { "allOf": [ { "if": { "required": ["status"] }, "then": { "required": ["mode"] } } ] }
+            ]
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        let all_of = req["allOf"].as_array().unwrap();
+        assert_eq!(
+            all_of.len(),
+            1,
+            "only the nested status conditional is pruned: {req}"
+        );
+        assert_eq!(all_of[0]["if"]["required"], json!(["mode"]));
     }
 
     #[test]
