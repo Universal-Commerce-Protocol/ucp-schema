@@ -5,15 +5,18 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
     detect_direction, extract_capabilities, extract_capabilities_from_profile,
-    extract_jsonrpc_payload, generate_openapi, generate_types, is_url, lint, load_schema,
-    load_schema_auto, load_schema_str, resolve, select_operation_schema, validate, CodegenError,
-    ComposeError, DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions,
-    GenerateTypesOptions, ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
+    extract_jsonrpc_payload, generate_openapi, generate_types, lint, load_schema, load_schema_auto,
+    load_schema_str, resolve, select_operation_schema, validate, CodegenError, ComposeError,
+    DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions, GenerateTypesOptions,
+    ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
 };
+
+#[cfg(feature = "remote")]
+use ucp_schema::{bundle_refs_remote, is_url};
 
 /// Errors with associated CLI exit codes.
 trait CliExitCode {
@@ -75,9 +78,6 @@ fn determine_direction(
     }
 }
 
-#[cfg(feature = "remote")]
-use ucp_schema::bundle_refs_remote;
-
 #[derive(Parser)]
 #[command(name = "ucp-schema")]
 #[command(about = "Resolve and validate UCP schema annotations")]
@@ -91,369 +91,278 @@ struct Cli {
 enum Commands {
     /// Resolve a schema for a specific direction and operation.
     /// Accepts a schema file or a self-describing payload (auto-composes if payload detected).
-    Resolve {
-        /// Schema or payload source: file path or URL (http:// or https://)
-        schema: String,
-
-        /// Resolve for request direction (auto-inferred for payloads)
-        #[arg(long, conflicts_with = "response")]
-        request: bool,
-
-        /// Resolve for response direction (auto-inferred for payloads)
-        #[arg(long, conflicts_with = "request")]
-        response: bool,
-
-        /// Operation to resolve for (e.g., create, update, read)
-        #[arg(long, short)]
-        op: String,
-
-        /// Select an explicit $defs entry to output (e.g. search_response,
-        /// business_schema, error_response), overriding the {op}_{direction}
-        /// derivation for container-shaped schemas.
-        #[arg(long)]
-        def: Option<String>,
-
-        /// Output file (stdout if not specified)
-        #[arg(long)]
-        output: Option<PathBuf>,
-
-        /// Pretty-print JSON output
-        #[arg(long)]
-        pretty: bool,
-
-        /// Materialize external $refs into a self-contained schema; recursive
-        /// references are retained with their resource identity (schema input only)
-        #[arg(long)]
-        bundle: bool,
-
-        /// Local directory containing schema files (used when input is a payload)
-        #[arg(long)]
-        schema_local_base: Option<PathBuf>,
-
-        /// URL prefix to strip when mapping to local (e.g., https://ucp.dev/draft)
-        #[arg(long, requires = "schema_local_base")]
-        schema_remote_base: Option<String>,
-
-        /// Strict mode: set additionalProperties=false to reject unknown fields (default: false)
-        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-        strict: bool,
-
-        /// Include future fields: omit-visibility fields with a transition targeting
-        /// non-omit (planned additions). Surfaces them with x-ucp-schema-transition
-        /// metadata but does not add to required.
-        #[arg(long)]
-        include_future: bool,
-
-        /// Print pipeline stages to stderr for debugging
-        #[arg(long, short)]
-        verbose: bool,
-    },
+    Resolve(ResolveArgs),
 
     /// Validate a payload against a resolved schema
-    Validate {
-        /// Payload file to validate, or '-' to read from stdin
-        payload: PathBuf,
-
-        /// Explicit schema (default: infer from payload's UCP metadata)
-        #[arg(long)]
-        schema: Option<String>,
-
-        /// Local directory containing schema files
-        #[arg(long)]
-        schema_local_base: Option<PathBuf>,
-
-        /// URL prefix to strip when mapping to local (e.g., https://ucp.dev/draft)
-        #[arg(long, requires = "schema_local_base")]
-        schema_remote_base: Option<String>,
-
-        /// Agent profile URL (REST pattern: profile via header, payload is raw object)
-        #[arg(long, conflicts_with = "schema")]
-        profile: Option<String>,
-
-        /// Validate as request (auto-inferred if omitted)
-        #[arg(long, conflicts_with = "response")]
-        request: bool,
-
-        /// Validate as response (auto-inferred if omitted)
-        #[arg(long, conflicts_with = "request")]
-        response: bool,
-
-        /// Operation to validate for (e.g., create, update, read)
-        #[arg(long, short)]
-        op: String,
-
-        /// Validate against an explicit $defs entry (e.g. search_response,
-        /// business_schema, error_response), overriding the {op}_{direction}
-        /// derivation. Works on any schema that defines the named $def.
-        #[arg(long)]
-        def: Option<String>,
-
-        /// Output results as JSON (for automation)
-        #[arg(long)]
-        json: bool,
-
-        /// Strict mode: reject unknown fields (default: false)
-        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-        strict: bool,
-
-        /// Print pipeline stages to stderr for debugging
-        #[arg(long, short)]
-        verbose: bool,
-    },
+    Validate(ValidateArgs),
 
     /// Compose capability schemas from a self-describing payload (annotations preserved)
-    Compose {
-        /// Payload file with UCP capabilities metadata
-        payload: PathBuf,
-
-        /// Local directory containing schema files
-        #[arg(long)]
-        schema_local_base: Option<PathBuf>,
-
-        /// URL prefix to strip when mapping to local (e.g., https://ucp.dev/draft)
-        #[arg(long, requires = "schema_local_base")]
-        schema_remote_base: Option<String>,
-
-        /// Output file (stdout if not specified)
-        #[arg(long)]
-        output: Option<PathBuf>,
-
-        /// Pretty-print JSON output
-        #[arg(long)]
-        pretty: bool,
-
-        /// Print pipeline stages to stderr for debugging
-        #[arg(long, short)]
-        verbose: bool,
-    },
+    Compose(ComposeArgs),
 
     /// Lint schema files for errors (syntax, broken refs, invalid annotations)
-    Lint {
-        /// File or directory to lint
-        path: PathBuf,
-
-        /// Output format: text (default) or json
-        #[arg(long, default_value = "text")]
-        format: String,
-
-        /// Treat warnings as errors
-        #[arg(long)]
-        strict: bool,
-
-        /// Suppress per-file progress output; the final summary is still printed
-        #[arg(long, short)]
-        quiet: bool,
-    },
+    Lint(LintArgs),
 
     /// Generate a self-contained JSON Schema 2020-12 type bundle ($defs) from a UCP profile or capability set
     #[command(name = "generate-types")]
-    GenerateTypes {
-        /// Path or URL to a UCP discovery profile (e.g. profile.json or https://allbirds.com/.well-known/ucp)
-        #[arg(long, short = 'p')]
-        profile: Option<String>,
-
-        /// Explicit capability FQDN to include in directory mode (repeatable or comma-separated, e.g. dev.ucp.shopping.checkout)
-        #[arg(
-            long = "capability",
-            alias = "capabilities",
-            value_delimiter = ',',
-            conflicts_with = "profile"
-        )]
-        capabilities: Vec<String>,
-
-        /// Explicit capability extension FQDN to include and compose in directory mode (repeatable or comma-separated, e.g. dev.ucp.shopping.fulfillment)
-        #[arg(
-            long = "extension",
-            alias = "extensions",
-            value_delimiter = ',',
-            conflicts_with = "profile"
-        )]
-        extensions: Vec<String>,
-
-        /// Local directory containing UCP JSON schema files (mutually exclusive with --profile)
-        #[arg(
-            long,
-            short = 's',
-            conflicts_with = "profile",
-            required_unless_present = "profile"
-        )]
-        schema_dir: Option<PathBuf>,
-
-        /// Scope --schema-dir to one vertical (e.g. shopping, food, lodging) plus common/ and transports/
-        #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
-        vertical: Option<String>,
-
-        /// Output file path (emits JSON to stdout if omitted)
-        #[arg(long, short = 'o')]
-        output: Option<PathBuf>,
-
-        /// Pretty-print JSON output (defaults to true; use --pretty=false for compact)
-        #[arg(
-            long,
-            default_value_t = true,
-            num_args = 0..=1,
-            default_missing_value = "true",
-            action = clap::ArgAction::Set
-        )]
-        pretty: bool,
-    },
+    GenerateTypes(GenerateTypesArgs),
 
     /// Generate an OpenAPI 3.1.0 specification from a UCP discovery profile or vertical schema directory
     #[command(
         name = "generate-openapi",
         group(clap::ArgGroup::new("src").required(true).args(["profile", "schema_dir"]))
     )]
-    GenerateOpenapi {
-        /// Path or URL to a UCP discovery profile declaring a REST service binding
-        #[arg(long, short = 'p')]
-        profile: Option<String>,
+    GenerateOpenapi(GenerateOpenapiArgs),
+}
 
-        /// Local directory containing UCP JSON schema files (mutually exclusive with --profile)
-        #[arg(long, short = 's', requires = "vertical")]
-        schema_dir: Option<PathBuf>,
+#[derive(Args)]
+struct ResolveArgs {
+    /// Schema or payload source: file path or URL (http:// or https://)
+    schema: String,
 
-        /// Vertical directory slug to compile with --schema-dir (e.g. shopping, food, lodging)
-        #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
-        vertical: Option<String>,
+    /// Resolve for request direction (auto-inferred for payloads)
+    #[arg(long, conflicts_with = "response")]
+    request: bool,
 
-        /// Optional service FQDN filter when multiple REST services are present (e.g. dev.ucp.shopping)
-        #[arg(long)]
-        service: Option<String>,
+    /// Resolve for response direction (auto-inferred for payloads)
+    #[arg(long, conflicts_with = "request")]
+    response: bool,
 
-        /// Base server URL injected into servers (overrides the REST service endpoint)
-        #[arg(long)]
-        server_url: Option<String>,
+    /// Operation to resolve for (e.g., create, update, read)
+    #[arg(long, short)]
+    op: String,
 
-        /// Output file path (emits JSON to stdout if omitted)
-        #[arg(long, short = 'o')]
-        output: Option<PathBuf>,
+    /// Select an explicit $defs entry to output (e.g. search_response,
+    /// business_schema, error_response), overriding the {op}_{direction}
+    /// derivation for container-shaped schemas.
+    #[arg(long)]
+    def: Option<String>,
 
-        /// Pretty-print JSON output (defaults to true; use --pretty=false for compact)
-        #[arg(
-            long,
-            default_value_t = true,
-            num_args = 0..=1,
-            default_missing_value = "true",
-            action = clap::ArgAction::Set
-        )]
-        pretty: bool,
-    },
+    /// Output file (stdout if not specified)
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Pretty-print JSON output
+    #[arg(long)]
+    pretty: bool,
+
+    /// Materialize external $refs into a self-contained schema; recursive
+    /// references are retained with their resource identity (schema input only)
+    #[arg(long)]
+    bundle: bool,
+
+    /// Local directory containing schema files (used when input is a payload)
+    #[arg(long)]
+    schema_local_base: Option<PathBuf>,
+
+    /// URL prefix to strip when mapping to local (e.g., https://ucp.dev/draft)
+    #[arg(long, requires = "schema_local_base")]
+    schema_remote_base: Option<String>,
+
+    /// Strict mode: set additionalProperties=false to reject unknown fields (default: false)
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    strict: bool,
+
+    /// Include future fields: omit-visibility fields with a transition targeting
+    /// non-omit (planned additions). Surfaces them with x-ucp-schema-transition
+    /// metadata but does not add to required.
+    #[arg(long)]
+    include_future: bool,
+
+    /// Print pipeline stages to stderr for debugging
+    #[arg(long, short)]
+    verbose: bool,
+}
+
+#[derive(Args)]
+struct ValidateArgs {
+    /// Payload file to validate, or '-' to read from stdin
+    payload: PathBuf,
+
+    /// Explicit schema (default: infer from payload's UCP metadata)
+    #[arg(long)]
+    schema: Option<String>,
+
+    /// Local directory containing schema files
+    #[arg(long)]
+    schema_local_base: Option<PathBuf>,
+
+    /// URL prefix to strip when mapping to local (e.g., https://ucp.dev/draft)
+    #[arg(long, requires = "schema_local_base")]
+    schema_remote_base: Option<String>,
+
+    /// Agent profile URL (REST pattern: profile via header, payload is raw object)
+    #[arg(long, conflicts_with = "schema")]
+    profile: Option<String>,
+
+    /// Validate as request (auto-inferred if omitted)
+    #[arg(long, conflicts_with = "response")]
+    request: bool,
+
+    /// Validate as response (auto-inferred if omitted)
+    #[arg(long, conflicts_with = "request")]
+    response: bool,
+
+    /// Operation to validate for (e.g., create, update, read)
+    #[arg(long, short)]
+    op: String,
+
+    /// Validate against an explicit $defs entry (e.g. search_response,
+    /// business_schema, error_response), overriding the {op}_{direction}
+    /// derivation. Works on any schema that defines the named $def.
+    #[arg(long)]
+    def: Option<String>,
+
+    /// Output results as JSON (for automation)
+    #[arg(long)]
+    json: bool,
+
+    /// Strict mode: reject unknown fields (default: false)
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    strict: bool,
+
+    /// Print pipeline stages to stderr for debugging
+    #[arg(long, short)]
+    verbose: bool,
+}
+
+#[derive(Args)]
+struct ComposeArgs {
+    /// Payload file with UCP capabilities metadata
+    payload: PathBuf,
+
+    /// Local directory containing schema files
+    #[arg(long)]
+    schema_local_base: Option<PathBuf>,
+
+    /// URL prefix to strip when mapping to local (e.g., https://ucp.dev/draft)
+    #[arg(long, requires = "schema_local_base")]
+    schema_remote_base: Option<String>,
+
+    /// Output file (stdout if not specified)
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Pretty-print JSON output
+    #[arg(long)]
+    pretty: bool,
+
+    /// Print pipeline stages to stderr for debugging
+    #[arg(long, short)]
+    verbose: bool,
+}
+
+#[derive(Args)]
+struct LintArgs {
+    /// File or directory to lint
+    path: PathBuf,
+
+    /// Output format: text (default) or json
+    #[arg(long, default_value = "text")]
+    format: String,
+
+    /// Treat warnings as errors
+    #[arg(long)]
+    strict: bool,
+
+    /// Suppress per-file progress output; the final summary is still printed
+    #[arg(long, short)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct CodegenOutputArgs {
+    /// Output file path (emits JSON to stdout if omitted)
+    #[arg(long, short = 'o')]
+    output: Option<PathBuf>,
+
+    /// Pretty-print JSON output (defaults to true; use --pretty=false for compact)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pretty: bool,
+}
+
+#[derive(Args)]
+struct GenerateTypesArgs {
+    /// Path or URL to a UCP discovery profile (e.g. profile.json or https://allbirds.com/.well-known/ucp)
+    #[arg(long, short = 'p')]
+    profile: Option<String>,
+
+    /// Explicit capability FQDN to include in directory mode (repeatable or comma-separated, e.g. dev.ucp.shopping.checkout)
+    #[arg(
+        long = "capability",
+        alias = "capabilities",
+        value_delimiter = ',',
+        conflicts_with = "profile"
+    )]
+    capabilities: Vec<String>,
+
+    /// Explicit capability extension FQDN to include and compose in directory mode (repeatable or comma-separated, e.g. dev.ucp.shopping.fulfillment)
+    #[arg(
+        long = "extension",
+        alias = "extensions",
+        value_delimiter = ',',
+        conflicts_with = "profile"
+    )]
+    extensions: Vec<String>,
+
+    /// Local directory containing UCP JSON schema files (mutually exclusive with --profile)
+    #[arg(
+        long,
+        short = 's',
+        conflicts_with = "profile",
+        required_unless_present = "profile"
+    )]
+    schema_dir: Option<PathBuf>,
+
+    /// Scope --schema-dir to one vertical (e.g. shopping, food, lodging) plus common/ and transports/
+    #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
+    vertical: Option<String>,
+
+    #[command(flatten)]
+    out: CodegenOutputArgs,
+}
+
+#[derive(Args)]
+struct GenerateOpenapiArgs {
+    /// Path or URL to a UCP discovery profile declaring a REST service binding
+    #[arg(long, short = 'p')]
+    profile: Option<String>,
+
+    /// Local directory containing UCP JSON schema files (mutually exclusive with --profile)
+    #[arg(long, short = 's', requires = "vertical")]
+    schema_dir: Option<PathBuf>,
+
+    /// Vertical directory slug to compile with --schema-dir (e.g. shopping, food, lodging)
+    #[arg(long, conflicts_with = "profile", requires = "schema_dir")]
+    vertical: Option<String>,
+
+    /// Optional service FQDN filter when multiple REST services are present (e.g. dev.ucp.shopping)
+    #[arg(long)]
+    service: Option<String>,
+
+    /// Base server URL injected into servers (overrides the REST service endpoint)
+    #[arg(long)]
+    server_url: Option<String>,
+
+    #[command(flatten)]
+    out: CodegenOutputArgs,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Resolve {
-            schema,
-            request,
-            response,
-            op,
-            def,
-            output,
-            pretty,
-            bundle,
-            schema_local_base,
-            schema_remote_base,
-            strict,
-            include_future,
-            verbose,
-        } => run_resolve(
-            &schema,
-            request,
-            response,
-            op,
-            def,
-            output,
-            pretty,
-            bundle,
-            schema_local_base,
-            schema_remote_base,
-            strict,
-            include_future,
-            verbose,
-        ),
-
-        Commands::Compose {
-            payload,
-            schema_local_base,
-            schema_remote_base,
-            output,
-            pretty,
-            verbose,
-        } => run_compose(
-            &payload,
-            schema_local_base,
-            schema_remote_base,
-            output,
-            pretty,
-            verbose,
-        ),
-
-        Commands::Validate {
-            payload,
-            schema,
-            schema_local_base,
-            schema_remote_base,
-            profile,
-            request,
-            response,
-            op,
-            def,
-            json,
-            strict,
-            verbose,
-        } => run_validate(ValidateArgs {
-            payload,
-            schema,
-            schema_local_base,
-            schema_remote_base,
-            profile,
-            request,
-            response,
-            op,
-            def,
-            json_output: json,
-            strict,
-            verbose,
-        }),
-
-        Commands::Lint {
-            path,
-            format,
-            strict,
-            quiet,
-        } => run_lint(&path, &format, strict, quiet),
-
-        Commands::GenerateTypes {
-            profile,
-            capabilities,
-            extensions,
-            schema_dir,
-            vertical,
-            output,
-            pretty,
-        } => run_generate_types(
-            profile,
-            capabilities,
-            extensions,
-            schema_dir,
-            vertical,
-            output,
-            pretty,
-        ),
-
-        Commands::GenerateOpenapi {
-            profile,
-            schema_dir,
-            vertical,
-            service,
-            server_url,
-            output,
-            pretty,
-        } => run_generate_openapi(
-            profile, schema_dir, vertical, service, server_url, output, pretty,
-        ),
+        Commands::Resolve(args) => run_resolve(args),
+        Commands::Compose(args) => run_compose(args),
+        Commands::Validate(args) => run_validate(args),
+        Commands::Lint(args) => run_lint(args),
+        Commands::GenerateTypes(args) => run_generate_types(args),
+        Commands::GenerateOpenapi(args) => run_generate_openapi(args),
     };
 
     match result {
@@ -467,55 +376,43 @@ fn main() -> ExitCode {
 /// Auto-detects input type: if the input is a self-describing payload (has
 /// ucp.capabilities or meta.profile), composes schemas first then resolves.
 /// Otherwise resolves the schema directly.
-#[allow(clippy::too_many_arguments)]
-fn run_resolve(
-    schema_source: &str,
-    request: bool,
-    response: bool,
-    op: String,
-    def: Option<String>,
-    output: Option<PathBuf>,
-    pretty: bool,
-    bundle: bool,
-    schema_local_base: Option<PathBuf>,
-    schema_remote_base: Option<String>,
-    strict: bool,
-    include_future: bool,
-    verbose: bool,
-) -> Result<(), u8> {
-    if verbose {
-        eprintln!("[load] reading {}", schema_source);
+fn run_resolve(args: ResolveArgs) -> Result<(), u8> {
+    if args.verbose {
+        eprintln!("[load] reading {}", args.schema);
     }
-    let mut input = load_schema_auto(schema_source).map_err(cli_err(false))?;
+    let mut input = load_schema_auto(&args.schema).map_err(cli_err(false))?;
 
     // Auto-detect: is this a payload (needs compose) or a schema (resolve directly)?
     let detected = detect_direction(&input);
 
     // Flag validation: --bundle only applies to schema file input, not payloads
-    if detected.is_some() && bundle {
+    if detected.is_some() && args.bundle {
         report_error(false, "--bundle does not apply to payload input (schemas are auto-composed from capabilities). Remove --bundle, or pass a schema file instead of a payload.");
         return Err(2);
     }
 
     let schema = if detected.is_some() {
-        // Input is a self-describing payload — compose schemas from capabilities
+        // Input is a self-describing payload: compose schemas from capabilities
         let config = SchemaBaseConfig {
-            local_base: schema_local_base.as_deref(),
-            remote_base: schema_remote_base.as_deref(),
+            local_base: args.schema_local_base.as_deref(),
+            remote_base: args.schema_remote_base.as_deref(),
         };
-        if verbose {
+        if args.verbose {
             verbose_capabilities(&input, &config);
             eprintln!("[compose] composing schemas from payload capabilities");
         }
         compose_from_payload(&input, &config).map_err(cli_err(false))?
     } else {
-        if verbose {
+        if args.verbose {
             eprintln!("[detect] input is a schema file (no ucp.capabilities)");
         }
-        // Input is a schema file — bundle $refs if requested
-        if bundle {
-            if verbose {
-                match (schema_local_base.as_deref(), schema_remote_base.as_deref()) {
+        // Input is a schema file: bundle $refs if requested
+        if args.bundle {
+            if args.verbose {
+                match (
+                    args.schema_local_base.as_deref(),
+                    args.schema_remote_base.as_deref(),
+                ) {
                     (Some(local), Some(remote)) => eprintln!(
                         "[bundle] inlining $ref pointers (mapping {} -> {})",
                         remote,
@@ -526,9 +423,9 @@ fn run_resolve(
             }
             bundle_local_refs(
                 &mut input,
-                schema_source,
-                &schema_local_base,
-                &schema_remote_base,
+                &args.schema,
+                args.schema_local_base.as_deref(),
+                args.schema_remote_base.as_deref(),
                 false,
             )?;
         }
@@ -536,7 +433,7 @@ fn run_resolve(
     };
 
     // Direction: explicit flag > auto-inferred from payload > require explicit
-    let direction = determine_direction(request, response, detected.map(Direction::from))
+    let direction = determine_direction(args.request, args.response, detected.map(Direction::from))
         .ok_or_else(|| {
             report_error(
                 false,
@@ -545,16 +442,16 @@ fn run_resolve(
             2u8
         })?;
 
-    let options = ResolveOptions::new(direction, &op)
-        .strict(strict)
-        .include_future(include_future)
-        .def_name(def);
-    if verbose {
+    let options = ResolveOptions::new(direction, &args.op)
+        .strict(args.strict)
+        .include_future(args.include_future)
+        .def_name(args.def);
+    if args.verbose {
         let mut flags = Vec::new();
-        if strict {
+        if args.strict {
             flags.push("strict");
         }
-        if include_future {
+        if args.include_future {
             flags.push("include-future");
         }
         let suffix = if flags.is_empty() {
@@ -564,11 +461,8 @@ fn run_resolve(
         };
         eprintln!(
             "[resolve] resolving for {}/{}{}",
-            direction
-                .annotation_key()
-                .strip_prefix("ucp_")
-                .unwrap_or(direction.annotation_key()),
-            op,
+            direction.dir_str(),
+            args.op,
             suffix
         );
     }
@@ -583,23 +477,16 @@ fn run_resolve(
         resolved
     };
 
-    write_json_output(&output_value, output, pretty)
+    write_json_output(&output_value, args.output, args.pretty)
 }
 
 /// Pure composition: merge capability schemas from a self-describing payload.
 /// Output preserves UCP annotations (no resolve step).
-fn run_compose(
-    payload_path: &Path,
-    schema_local_base: Option<PathBuf>,
-    schema_remote_base: Option<String>,
-    output: Option<PathBuf>,
-    pretty: bool,
-    verbose: bool,
-) -> Result<(), u8> {
-    if verbose {
-        eprintln!("[load] reading {}", payload_path.display());
+fn run_compose(args: ComposeArgs) -> Result<(), u8> {
+    if args.verbose {
+        eprintln!("[load] reading {}", args.payload.display());
     }
-    let payload = load_schema(payload_path).map_err(cli_err_ctx(false, "loading payload"))?;
+    let payload = load_schema(&args.payload).map_err(cli_err_ctx(false, "loading payload"))?;
 
     // Verify input is a self-describing payload
     if detect_direction(&payload).is_none() {
@@ -608,85 +495,79 @@ fn run_compose(
     }
 
     let config = SchemaBaseConfig {
-        local_base: schema_local_base.as_deref(),
-        remote_base: schema_remote_base.as_deref(),
+        local_base: args.schema_local_base.as_deref(),
+        remote_base: args.schema_remote_base.as_deref(),
     };
-    if verbose {
+    if args.verbose {
         verbose_capabilities(&payload, &config);
         eprintln!("[compose] composing schemas (annotations preserved)");
     }
     let schema = compose_from_payload(&payload, &config).map_err(cli_err(false))?;
 
-    write_json_output(&schema, output, pretty)
+    write_json_output(&schema, args.output, args.pretty)
 }
 
-struct ValidateArgs {
-    payload: PathBuf,
-    schema: Option<String>,
-    schema_local_base: Option<PathBuf>,
-    schema_remote_base: Option<String>,
-    profile: Option<String>,
-    request: bool,
-    response: bool,
-    op: String,
-    def: Option<String>,
+fn bundle_explicit_schema_refs(
+    schema: &mut serde_json::Value,
+    source: &str,
+    schema_local_base: Option<&Path>,
+    schema_remote_base: Option<&str>,
     json_output: bool,
-    strict: bool,
-    verbose: bool,
+) -> Result<(), u8> {
+    #[cfg(feature = "remote")]
+    if is_url(source) {
+        return bundle_refs_remote(schema, source)
+            .map_err(cli_err_ctx(json_output, "bundling refs"));
+    }
+    bundle_local_refs(
+        schema,
+        source,
+        schema_local_base,
+        schema_remote_base,
+        json_output,
+    )
 }
 
 fn run_validate(args: ValidateArgs) -> Result<(), u8> {
-    let ValidateArgs {
-        payload: payload_path,
-        schema: schema_source,
-        schema_local_base,
-        schema_remote_base,
-        profile: profile_url,
-        request,
-        response,
-        op,
-        def,
-        json_output,
-        strict,
-        verbose,
-    } = args;
+    let json_output = args.json;
 
     // Note: --schema-local-base/--schema-remote-base apply to both modes:
     // - Self-describing: passed to compose for capability schema URL resolution
     // - Explicit --schema: used for URL-to-local mapping when bundling $ref values
 
     let config = SchemaBaseConfig {
-        local_base: schema_local_base.as_deref(),
-        remote_base: schema_remote_base.as_deref(),
+        local_base: args.schema_local_base.as_deref(),
+        remote_base: args.schema_remote_base.as_deref(),
     };
 
     // Load payload file or stdin
-    if verbose {
-        if payload_path.as_os_str() == "-" {
+    if args.verbose {
+        if args.payload.as_os_str() == "-" {
             eprintln!("[load] reading payload from stdin");
         } else {
-            eprintln!("[load] reading payload {}", payload_path.display());
+            eprintln!("[load] reading payload {}", args.payload.display());
         }
     }
     let payload_file =
-        load_payload(&payload_path).map_err(cli_err_ctx(json_output, "loading payload"))?;
+        load_payload(&args.payload).map_err(cli_err_ctx(json_output, "loading payload"))?;
 
     // Determine validation mode and extract actual payload to validate:
     // 1. --profile: REST pattern, payload is raw object
     // 2. --schema: explicit schema, payload is raw object
     // 3. JSONRPC: meta.profile in payload, extract nested payload
     // 4. Response: ucp.capabilities in payload, payload is self-describing
-    let (schema, payload, direction) = if let Some(ref profile) = profile_url {
+    let (schema, payload, direction) = if let Some(ref profile) = args.profile {
         // REST pattern: --profile flag provides profile URL, payload is raw
-        if verbose {
+        if args.verbose {
             eprintln!("[detect] REST pattern: using --profile {}", profile);
         }
-        let direction = determine_direction(request, response, None).unwrap_or(Direction::Request);
+        let direction =
+            determine_direction(args.request, args.response, None).unwrap_or(Direction::Request);
 
         let capabilities =
             extract_capabilities_from_profile(profile, &config).map_err(cli_err(json_output))?;
 
-        if verbose {
+        if args.verbose {
             eprintln!(
                 "[compose] composing {} capability schemas from profile",
                 capabilities.len()
@@ -695,44 +576,26 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
         let schema = compose_schema(&capabilities, &config).map_err(cli_err(json_output))?;
 
         (schema, payload_file, direction)
-    } else if let Some(ref source) = schema_source {
+    } else if let Some(ref source) = args.schema {
         // Explicit schema: try to infer direction from payload
-        if verbose {
+        if args.verbose {
             eprintln!("[load] using explicit schema: {}", source);
         }
         let inferred = detect_direction(&payload_file).map(Direction::from);
-        let direction =
-            determine_direction(request, response, inferred).unwrap_or(Direction::Request);
+        let direction = determine_direction(args.request, args.response, inferred)
+            .unwrap_or(Direction::Request);
 
         let mut schema =
             load_schema_auto(source).map_err(cli_err_ctx(json_output, "loading schema"))?;
 
         // Bundle refs based on source type and available mappings
-        #[cfg(feature = "remote")]
-        {
-            if is_url(source) {
-                bundle_refs_remote(&mut schema, source)
-                    .map_err(cli_err_ctx(json_output, "bundling refs"))?;
-            } else {
-                bundle_local_refs(
-                    &mut schema,
-                    source,
-                    &schema_local_base,
-                    &schema_remote_base,
-                    json_output,
-                )?;
-            }
-        }
-        #[cfg(not(feature = "remote"))]
-        {
-            bundle_local_refs(
-                &mut schema,
-                source,
-                &schema_local_base,
-                &schema_remote_base,
-                json_output,
-            )?;
-        }
+        bundle_explicit_schema_refs(
+            &mut schema,
+            source,
+            args.schema_local_base.as_deref(),
+            args.schema_remote_base.as_deref(),
+            json_output,
+        )?;
 
         (schema, payload_file, direction)
     } else {
@@ -740,20 +603,22 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
         match detect_direction(&payload_file) {
             Some(DetectedDirection::Response) => {
                 // Response: ucp.capabilities, compose and validate full payload
-                if verbose {
+                if args.verbose {
                     verbose_capabilities(&payload_file, &config);
                     eprintln!("[compose] composing schemas from payload capabilities");
                 }
-                let direction = determine_direction(request, response, Some(Direction::Response))
-                    .unwrap_or(Direction::Response);
+                let direction =
+                    determine_direction(args.request, args.response, Some(Direction::Response))
+                        .unwrap_or(Direction::Response);
                 let schema =
                     compose_from_payload(&payload_file, &config).map_err(cli_err(json_output))?;
                 (schema, payload_file, direction)
             }
             Some(DetectedDirection::Request) => {
                 // JSONRPC request: meta.profile, extract nested payload
-                let direction = determine_direction(request, response, Some(Direction::Request))
-                    .unwrap_or(Direction::Request);
+                let direction =
+                    determine_direction(args.request, args.response, Some(Direction::Request))
+                        .unwrap_or(Direction::Request);
 
                 // Get profile URL from meta.profile
                 let profile = payload_file
@@ -765,7 +630,7 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
                         2u8
                     })?;
 
-                if verbose {
+                if args.verbose {
                     eprintln!("[detect] JSONRPC request: fetching profile {}", profile);
                 }
 
@@ -776,7 +641,7 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
                 let (nested_payload, _key) = extract_jsonrpc_payload(&payload_file, &capabilities)
                     .map_err(cli_err(json_output))?;
 
-                if verbose {
+                if args.verbose {
                     eprintln!(
                         "[compose] composing {} capability schemas from profile",
                         capabilities.len()
@@ -797,16 +662,13 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
         }
     };
 
-    let options = ResolveOptions::new(direction, op)
-        .strict(strict)
-        .def_name(def);
-    if verbose {
+    let options = ResolveOptions::new(direction, args.op)
+        .strict(args.strict)
+        .def_name(args.def);
+    if args.verbose {
         eprintln!(
             "[resolve] resolving for {}/{}",
-            direction
-                .annotation_key()
-                .strip_prefix("ucp_")
-                .unwrap_or(direction.annotation_key()),
+            direction.dir_str(),
             options.operation
         );
         eprintln!("[validate] validating payload against resolved schema");
@@ -836,16 +698,9 @@ fn run_validate(args: ValidateArgs) -> Result<(), u8> {
             }
             Err(1)
         }
-        Err(ValidateError::Resolve(e)) => {
-            report_error(json_output, &e.to_string());
-            Err(e.exit_code() as u8)
-        }
-        // ValidateError is non_exhaustive: a variant added later must not stop
-        // this binary compiling. Report it and exit 2, matching the schema-error
-        // class the other arms use.
         Err(e) => {
             report_error(json_output, &e.to_string());
-            Err(2)
+            Err(e.exit_code() as u8)
         }
     }
 }
@@ -863,26 +718,18 @@ fn load_payload(path: &Path) -> Result<serde_json::Value, ResolveError> {
     load_schema(path)
 }
 
-fn run_generate_types(
-    profile: Option<String>,
-    capabilities: Vec<String>,
-    extensions: Vec<String>,
-    schema_dir: Option<PathBuf>,
-    vertical: Option<String>,
-    output: Option<PathBuf>,
-    pretty: bool,
-) -> Result<(), u8> {
-    if let (Some(dir), Some(out)) = (&schema_dir, &output) {
+fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
+    if let (Some(dir), Some(out)) = (&args.schema_dir, &args.out.output) {
         validate_output_outside_schema_dir(dir, out, false)?;
     }
     let mut options = GenerateTypesOptions::new()
-        .capabilities(capabilities)
-        .extensions(extensions);
-    options.profile = profile;
-    options.schema_dir = schema_dir;
-    options.vertical = vertical;
+        .capabilities(args.capabilities)
+        .extensions(args.extensions);
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
     let bundle = generate_types(&options).map_err(cli_err(false))?;
-    write_json_output(&bundle, output, pretty)
+    write_json_output(&bundle, args.out.output, args.out.pretty)
 }
 
 fn validate_output_outside_schema_dir(
@@ -947,30 +794,22 @@ fn resolve_path_for_prefix_check(p: &Path) -> PathBuf {
         .unwrap_or(normalized)
 }
 
-fn run_generate_openapi(
-    profile: Option<String>,
-    schema_dir: Option<PathBuf>,
-    vertical: Option<String>,
-    service: Option<String>,
-    server_url: Option<String>,
-    output: Option<PathBuf>,
-    pretty: bool,
-) -> Result<(), u8> {
-    if let (Some(dir), Some(out)) = (&schema_dir, &output) {
+fn run_generate_openapi(args: GenerateOpenapiArgs) -> Result<(), u8> {
+    if let (Some(dir), Some(out)) = (&args.schema_dir, &args.out.output) {
         validate_output_outside_schema_dir(dir, out, true)?;
     }
     let mut options = GenerateOpenApiOptions::default();
-    options.profile = profile;
-    options.schema_dir = schema_dir;
-    options.vertical = vertical;
-    if let Some(svc) = service {
+    options.profile = args.profile;
+    options.schema_dir = args.schema_dir;
+    options.vertical = args.vertical;
+    if let Some(svc) = args.service {
         options = options.service(svc);
     }
-    if let Some(url) = server_url {
+    if let Some(url) = args.server_url {
         options = options.server_url(url);
     }
     let spec = generate_openapi(&options).map_err(cli_err(false))?;
-    write_json_output(&spec, output, pretty)
+    write_json_output(&spec, args.out.output, args.out.pretty)
 }
 
 /// Shared helper: serialize JSON and write to output or stdout.
@@ -1008,13 +847,13 @@ fn write_json_output<T: serde::Serialize + ?Sized>(
 /// Best-effort: silently skips if extraction fails (errors surface later).
 fn verbose_capabilities(payload: &serde_json::Value, config: &SchemaBaseConfig) {
     if let Ok(caps) = extract_capabilities(payload, config) {
-        let roots: Vec<_> = caps.iter().filter(|c| c.extends.is_none()).collect();
-        let exts: Vec<_> = caps.iter().filter(|c| c.extends.is_some()).collect();
+        let roots = caps.iter().filter(|c| c.extends.is_none()).count();
+        let exts = caps.len() - roots;
         eprintln!(
             "[detect] payload with {} capabilities ({} root, {} extensions)",
             caps.len(),
-            roots.len(),
-            exts.len()
+            roots,
+            exts
         );
         for cap in &caps {
             let kind = if cap.extends.is_some() { "ext" } else { "root" };
@@ -1027,8 +866,8 @@ fn verbose_capabilities(payload: &serde_json::Value, config: &SchemaBaseConfig) 
 fn bundle_local_refs(
     schema: &mut serde_json::Value,
     source: &str,
-    schema_local_base: &Option<PathBuf>,
-    schema_remote_base: &Option<String>,
+    schema_local_base: Option<&Path>,
+    schema_remote_base: Option<&str>,
     json_output: bool,
 ) -> Result<(), u8> {
     let schema_dir = Path::new(source).parent().unwrap_or(Path::new("."));
@@ -1059,27 +898,30 @@ fn report_error(json_output: bool, msg: &str) {
     }
 }
 
-fn run_lint(path: &Path, format: &str, strict: bool, quiet: bool) -> Result<(), u8> {
+fn run_lint(args: LintArgs) -> Result<(), u8> {
     use ucp_schema::Severity;
 
-    if !matches!(format, "text" | "json") {
-        eprintln!("Error: unsupported lint output format: {format}. Use 'text' or 'json'.");
+    if !matches!(args.format.as_str(), "text" | "json") {
+        eprintln!(
+            "Error: unsupported lint output format: {}. Use 'text' or 'json'.",
+            args.format
+        );
         return Err(2);
     }
 
-    if !path.exists() {
-        eprintln!("Error: path not found: {}", path.display());
+    if !args.path.exists() {
+        eprintln!("Error: path not found: {}", args.path.display());
         return Err(2);
     }
 
-    let result = lint(path, strict);
+    let result = lint(&args.path, args.strict);
 
-    if format == "json" {
-        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+    if args.format == "json" {
+        write_json_output(&result, None, true)?;
     } else {
         // Text output
-        if !quiet {
-            println!("Linting {} ...\n", path.display());
+        if !args.quiet {
+            println!("Linting {} ...\n", args.path.display());
         }
 
         for file_result in &result.results {
@@ -1089,7 +931,7 @@ fn run_lint(path: &Path, format: &str, strict: bool, quiet: bool) -> Result<(), 
                 FileStatus::Error => "\x1b[31m✗\x1b[0m",
             };
 
-            if !quiet || file_result.status != FileStatus::Ok {
+            if !args.quiet || file_result.status != FileStatus::Ok {
                 println!("  {} {}", status_icon, file_result.file.display());
             }
 
@@ -1098,7 +940,7 @@ fn run_lint(path: &Path, format: &str, strict: bool, quiet: bool) -> Result<(), 
                     Severity::Error => "\x1b[31m",
                     Severity::Warning => "\x1b[33m",
                 };
-                if !quiet || diag.severity == Severity::Error {
+                if !args.quiet || diag.severity == Severity::Error {
                     println!(
                         "    {}{}[{}]\x1b[0m: {} - {}",
                         color,
@@ -1115,7 +957,7 @@ fn run_lint(path: &Path, format: &str, strict: bool, quiet: bool) -> Result<(), 
         }
 
         println!();
-        if result.is_ok() && (!strict || result.warnings == 0) {
+        if result.is_ok() && (!args.strict || result.warnings == 0) {
             // Warnings do not fail a non-strict run, but omitting them from
             // the summary lets a log tail read "all passed" while warnings
             // scroll past above it.
@@ -1136,7 +978,7 @@ fn run_lint(path: &Path, format: &str, strict: bool, quiet: bool) -> Result<(), 
         }
     }
 
-    if result.is_ok() && (!strict || result.warnings == 0) {
+    if result.is_ok() && (!args.strict || result.warnings == 0) {
         Ok(())
     } else {
         Err(1)
