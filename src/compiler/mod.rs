@@ -1,9 +1,23 @@
 //! Static, closed-registry Draft 2020-12 linking over explicitly owned sources.
 mod acquire;
+mod activation;
+pub(crate) use activation::admitted_profile_capabilities;
+pub use activation::Activation;
 mod compact;
+mod dto;
 mod graph;
+mod layer_certificate;
+mod layered;
+pub use layer_certificate::{
+    compile_independent_layers, IndependentLayers, IndependentValidationCertificate,
+};
 pub(crate) mod link;
 mod operation;
+pub use dto::{dto_view, DtoRemoval, DtoSchemas, DTO_NEUTRAL_ANY_OF_RULE};
+pub use layered::{
+    compile_layered, compile_layered_roots, LayeredSchemas, OperationKey, ReuseReceipt,
+    ShareDisposition,
+};
 mod tool_core;
 mod tool_core_check;
 pub use tool_core::{project_tool_core, ProjectionDiagnostic, ToolCoreProjection};

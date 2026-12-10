@@ -2,7 +2,7 @@
 //! No independent-layer resolution and no DTO normalization occurs here.
 use super::{acquire::Acquirer, error, link, LinkError, LinkedSchema, SourceStoreBuilder};
 use crate::{
-    compose::{capabilities_from_profile, compose_schema_with_loader, Capability},
+    compose::{compose_schema_with_loader, Capability},
     resolver::resolve,
     validator::select_operation_schema,
     ResolveOptions,
@@ -81,7 +81,7 @@ pub fn compile_profile(
     options: &ResolveOptions,
 ) -> Result<ExactOperation, LinkError> {
     let profile = acquirer.acquire(source)?;
-    let capabilities = capabilities_from_profile(profile.value()).map_err(error)?;
+    let capabilities = super::admitted_profile_capabilities(&profile)?;
     let composed = compose_schema_with_loader(&capabilities, |source| {
         acquirer
             .acquire_relative(&profile, source)

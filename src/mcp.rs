@@ -1,6 +1,6 @@
 //! Exact OpenRPC transport adaptation. No DTO normalization or schema subtraction.
 mod discovery;
-pub use discovery::{generate_directory, generate_profile};
+pub use discovery::{discover_directory, discover_profile, generate_directory, generate_profile};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,20 +12,15 @@ use crate::{
         link::{self, ReferenceTarget},
         AcquiredDocument, Acquirer, CompactOptions, LinkError, SourceStoreBuilder,
     },
-    compose_schema_with_loader, Capability, Direction, ResolveOptions,
+    compose_schema_with_loader, Direction, ResolveOptions,
 };
 
 fn error(message: impl std::fmt::Display) -> LinkError {
     crate::compiler::error(message)
 }
 
-/// One admitted capability activation and its acquired root resource. Sources
-/// must be acquired relative to their advertising profile before calling this API.
-pub struct Activation {
-    pub root: AcquiredDocument,
-    pub capabilities: Vec<Capability>,
-    pub sources: BTreeMap<String, AcquiredDocument>,
-}
+/// Compatibility re-export; the shared source model belongs to the compiler.
+pub use crate::compiler::Activation;
 
 /// Explicit operation context; arbitrary operation names are supported.
 #[derive(Clone, Debug)]
@@ -370,7 +365,7 @@ fn inspect_reference(
         .to_owned();
     validate_target(&target, &fragment)?;
     let inactive = capability_status(&target, activations)?;
-    let active = activations.iter().any(|a| a.root.same_resource(&target));
+    let active = activations.iter().any(|a| a.root().same_resource(&target));
     if inactive || active {
         if active && indirect {
             return Err(error("capability reference through auxiliary schema is unsupported; reference its activation root directly"));
@@ -425,12 +420,12 @@ fn capability_status(
             crate::validate_binding(name, target.logical_uri()).map_err(error)?;
         }
     }
-    if activations.iter().any(|a| a.root.same_resource(target)) {
+    if activations.iter().any(|a| a.root().same_resource(target)) {
         return Ok(false);
     }
     if activations.iter().any(|a| {
-        a.capabilities.iter().any(|c| {
-            a.sources
+        a.capabilities().iter().any(|c| {
+            a.sources()
                 .get(&c.schema_url)
                 .is_some_and(|d| d.same_resource(target))
         })
@@ -442,7 +437,7 @@ fn capability_status(
     if let Some(name) = target.value().get("name").and_then(Value::as_str) {
         if activations
             .iter()
-            .any(|a| a.capabilities.iter().any(|c| c.name == name))
+            .any(|a| a.capabilities().iter().any(|c| c.name == name))
         {
             return Err(error(
                 "capability name matches active declaration but acquired resource identity differs",
@@ -488,7 +483,7 @@ fn adapt_schema(
         let uri = format!("urn:ucp-schema:mcp-external:{}", external.len());
         let matching = activations
             .iter()
-            .filter(|a| a.root.same_resource(&target))
+            .filter(|a| a.root().same_resource(&target))
             .collect::<Vec<_>>();
         if matching.len() > 1 {
             return Err(error("ambiguous capability activation"));
@@ -534,9 +529,9 @@ fn adapt_schema(
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 builds.compositions.entry(activation_index)
             {
-                let composed = compose_schema_with_loader(&activation.capabilities, |source| {
+                let composed = compose_schema_with_loader(activation.capabilities(), |source| {
                     activation
-                        .sources
+                        .sources()
                         .get(source)
                         .ok_or_else(|| crate::ComposeError::SchemaFetch {
                             url: source.into(),
@@ -565,7 +560,7 @@ fn adapt_schema(
             if target.value().get("name").and_then(Value::as_str).is_some()
                 || activations
                     .iter()
-                    .any(|a| a.sources.values().any(|d| d.same_resource(&target)))
+                    .any(|a| a.sources().values().any(|d| d.same_resource(&target)))
             {
                 return Err(error("known capability is not an admitted activation root"));
             }

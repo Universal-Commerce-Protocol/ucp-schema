@@ -39,7 +39,10 @@ pub fn link(entry: SelectedEntry<'_>) -> Result<LinkedSchema, LinkError> {
         let mut linker = Linker {
             binder,
             root: entry.node,
+            entries: HashMap::new(),
+            replacements: HashMap::new(),
             names: HashMap::new(),
+            next_name: 0,
             pending: VecDeque::new(),
         };
         let mut output = linker.transform(entry.node)?;
@@ -321,29 +324,90 @@ impl Binder<'_, '_> {
     }
 }
 
+/// Internal multi-document layout. External bindings must have been checked
+/// against their declared parent; this is not a public identity constructor.
+pub(crate) struct LinkLayout<'a> {
+    pub entries: &'a [(String, NodeId)],
+    pub external: HashMap<NodeId, String>,
+}
+
+/// Emit named operation entries and checked whole-node substitutions. All
+/// coordinates belong to this binder's store; names never determine ownership.
+pub(crate) fn link_roots(
+    binder: &Binder<'_, '_>,
+    layout: LinkLayout<'_>,
+) -> Result<Value, LinkError> {
+    let roots = layout.entries;
+    let mut entries = HashMap::new();
+    let mut definitions = Map::new();
+    for (name, node) in roots {
+        if definitions.insert(name.clone(), Value::Null).is_some() || entries.contains_key(node) {
+            return Err(error("duplicate operation entry name or coordinate"));
+        }
+        entries.insert(*node, format!("#/$defs/{}", super::source::escape(name)));
+    }
+    let mut linker = Linker {
+        binder,
+        root: NodeId(usize::MAX),
+        entries,
+        replacements: layout.external,
+        names: HashMap::new(),
+        next_name: 0,
+        pending: VecDeque::new(),
+    };
+    for (name, node) in roots {
+        definitions.insert(name.clone(), linker.transform(*node)?);
+    }
+    while let Some((node, name)) = linker.pending.pop_front() {
+        if definitions.contains_key(&name) {
+            return Err(error("operation entry collides with generated definition"));
+        }
+        definitions.insert(name, linker.transform(node)?);
+    }
+    Ok(
+        serde_json::json!({"$schema":"https://json-schema.org/draft/2020-12/schema", "$defs":definitions}),
+    )
+}
+
 struct Linker<'b, 'a, 'r> {
     binder: &'b Binder<'a, 'r>,
     root: NodeId,
+    entries: HashMap<NodeId, String>,
+    replacements: HashMap<NodeId, String>,
     names: HashMap<NodeId, String>,
+    next_name: usize,
     pending: VecDeque<(NodeId, String)>,
 }
 
 impl Linker<'_, '_, '_> {
     fn reference(&mut self, target: NodeId) -> String {
+        if let Some(reference) = self.replacements.get(&target).or(self.entries.get(&target)) {
+            return reference.clone();
+        }
         if target == self.root {
             return "#".to_owned();
         }
-        let next = self.names.len();
-        let name = self.names.entry(target).or_insert_with(|| {
-            let name = format!("d{next}");
-            self.pending.push_back((target, name.clone()));
-            name
-        });
+        if let Some(name) = self.names.get(&target) {
+            return format!("#/$defs/{name}");
+        }
+        let name = loop {
+            let name = format!("d{}", self.next_name);
+            self.next_name += 1;
+            let reference = format!("#/$defs/{name}");
+            if !self.entries.values().any(|entry| entry == &reference) {
+                break name;
+            }
+        };
+        self.names.insert(target, name.clone());
+        self.pending.push_back((target, name.clone()));
         format!("#/$defs/{name}")
     }
 
     fn transform(&mut self, node: NodeId) -> Result<Value, LinkError> {
         self.binder.check(node)?;
+        if let Some(reference) = self.replacements.get(&node) {
+            return Ok(serde_json::json!({"$ref": reference}));
+        }
         let store = self.binder.store;
         let original = store.value(node);
         if original.is_boolean() {

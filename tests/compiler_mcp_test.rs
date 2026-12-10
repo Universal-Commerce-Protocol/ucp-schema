@@ -422,11 +422,12 @@ fn repeated_operation_bindings_cache_exact_options_and_keep_output_refs() {
         schema_url: "body.json".into(),
         extends: None,
     }];
-    let active = vec![ucp_schema::mcp::Activation {
-        root: root.clone(),
-        capabilities: caps,
-        sources: BTreeMap::from([("body.json".into(), root)]),
-    }];
+    let active = vec![ucp_schema::mcp::Activation::new(
+        root.clone(),
+        caps,
+        BTreeMap::from([("body.json".into(), root)]),
+    )
+    .unwrap()];
     let service = a
         .acquire(dir.path().join("service.json").to_str().unwrap())
         .unwrap();

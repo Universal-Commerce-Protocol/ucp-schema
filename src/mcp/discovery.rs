@@ -1,8 +1,7 @@
 //! Source discovery only; runtime composition remains the authority on activations.
 use super::{compile_service, error, ucp_method_context, Activation, GenerateMcpOptions};
 use crate::{
-    capabilities_from_profile,
-    compiler::{AcquiredDocument, Acquirer, LinkError},
+    compiler::{admitted_profile_capabilities, AcquiredDocument, Acquirer, LinkError},
     Capability,
 };
 use serde_json::Value;
@@ -15,23 +14,6 @@ fn activations(
     caps: Vec<Capability>,
     sources: BTreeMap<String, AcquiredDocument>,
 ) -> Result<Vec<Activation>, LinkError> {
-    let mut unique = BTreeSet::new();
-    for cap in &caps {
-        if !unique.insert(&cap.name) {
-            return Err(error(format!("duplicate capability {}", cap.name)));
-        }
-        let document = sources
-            .get(&cap.schema_url)
-            .ok_or_else(|| error("missing acquired capability"))?;
-        if document
-            .value()
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n != cap.name)
-        {
-            return Err(error("acquired capability name conflicts with declaration"));
-        }
-    }
     let mut result = Vec::new();
     let mut admitted = BTreeSet::new();
     for root in caps.iter().filter(|c| c.extends.is_none()) {
@@ -60,19 +42,8 @@ fn activations(
         let document = sources
             .get(&root.schema_url)
             .ok_or_else(|| error("missing acquired root"))?;
-        if document
-            .value()
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n != root.name)
-        {
-            return Err(error("acquired capability name conflicts with declaration"));
-        }
-        result.push(Activation {
-            root: document.clone(),
-            capabilities: selected,
-            sources: sources.clone(),
-        });
+        let activation = Activation::new(document.clone(), selected, sources.clone())?;
+        result.push(activation);
     }
     if let Some(cap) = caps.iter().find(|c| !admitted.contains(&c.name)) {
         return Err(error(format!("inactive/orphan extension {}", cap.name)));
@@ -86,11 +57,11 @@ fn emit(
     activations: &[Activation],
     options: &GenerateMcpOptions,
 ) -> Result<Value, LinkError> {
-    // Validate every admitted activation even if no emitted parameter references it.
+    // Compose every admitted activation even if no emitted parameter references it.
     for activation in activations {
-        crate::compose_schema_with_loader(&activation.capabilities, |source| {
+        crate::compose_schema_with_loader(activation.capabilities(), |source| {
             activation
-                .sources
+                .sources()
                 .get(source)
                 .ok_or_else(|| crate::ComposeError::SchemaFetch {
                     url: source.into(),
@@ -135,13 +106,9 @@ fn emit(
     Ok(serde_json::json!({"tools":tools}))
 }
 
-pub fn generate_profile(
-    acquirer: &Acquirer,
-    source: &str,
-    options: &GenerateMcpOptions,
-) -> Result<Value, LinkError> {
+pub fn discover_profile(acquirer: &Acquirer, source: &str) -> Result<Vec<Activation>, LinkError> {
     let profile = acquirer.acquire(source)?;
-    let caps = capabilities_from_profile(profile.value()).map_err(error)?;
+    let caps = admitted_profile_capabilities(&profile)?;
     let mut sources = BTreeMap::new();
     for cap in &caps {
         sources.insert(
@@ -149,7 +116,16 @@ pub fn generate_profile(
             acquirer.acquire_relative(&profile, &cap.schema_url)?,
         );
     }
-    let active = activations(caps, sources)?;
+    activations(caps, sources)
+}
+
+pub fn generate_profile(
+    acquirer: &Acquirer,
+    source: &str,
+    options: &GenerateMcpOptions,
+) -> Result<Value, LinkError> {
+    let profile = acquirer.acquire(source)?;
+    let active = discover_profile(acquirer, source)?;
     let ucp = profile.value().get("ucp").unwrap_or(profile.value());
     let mut services = Vec::new();
     for entry in ucp["services"]
@@ -180,14 +156,13 @@ pub fn generate_profile(
 /// supply identity and extension ancestry. No filename participates in binding.
 /// Unversioned declarations use an empty version; runtime `requires` checks may
 /// reject these instead of inventing a negotiated version.
-pub fn generate_directory(
+pub fn discover_directory(
     acquirer: &Acquirer,
     directory: &Path,
     vertical: &str,
     capabilities: &[String],
     extensions: &[String],
-    options: &GenerateMcpOptions,
-) -> Result<Value, LinkError> {
+) -> Result<Vec<Activation>, LinkError> {
     if vertical.is_empty() || vertical.contains(['/', '\\']) || vertical == "." || vertical == ".."
     {
         return Err(error("invalid vertical"));
@@ -262,7 +237,18 @@ pub fn generate_directory(
         }
         caps.retain(|c| names.contains(&c.name));
     }
-    let active = activations(caps, sources)?;
+    activations(caps, sources)
+}
+
+pub fn generate_directory(
+    acquirer: &Acquirer,
+    directory: &Path,
+    vertical: &str,
+    capabilities: &[String],
+    extensions: &[String],
+    options: &GenerateMcpOptions,
+) -> Result<Value, LinkError> {
+    let active = discover_directory(acquirer, directory, vertical, capabilities, extensions)?;
     let mut services = vec![acquirer.acquire(
         directory
             .join("services")

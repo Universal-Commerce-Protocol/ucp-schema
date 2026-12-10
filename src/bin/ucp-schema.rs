@@ -345,6 +345,9 @@ struct CodegenOutputArgs {
 
 #[derive(Args)]
 struct GenerateTypesArgs {
+    #[command(flatten)]
+    layered_args: LayeredArgs,
+
     /// Path or URL to a UCP discovery profile (e.g. profile.json or https://allbirds.com/.well-known/ucp)
     #[arg(long, short = 'p')]
     profile: Option<String>,
@@ -382,6 +385,35 @@ struct GenerateTypesArgs {
 
     #[command(flatten)]
     out: CodegenOutputArgs,
+}
+
+#[derive(Args, Default)]
+struct LayeredArgs {
+    /// Emit exact modular singleton views, leaving the flat default unchanged.
+    #[arg(long, requires_all = ["out_dir", "op"], conflicts_with = "output")]
+    layered: bool,
+    /// Fresh or empty destination outside all input trees.
+    #[arg(long, requires = "layered")]
+    out_dir: Option<PathBuf>,
+    /// Explicit operation, or repeat CAPABILITY=OP for heterogeneous roots.
+    #[arg(long, requires = "layered")]
+    op: Vec<String>,
+    #[arg(long, requires = "layered", conflicts_with = "response")]
+    request: bool,
+    #[arg(long, requires = "layered", conflicts_with = "request")]
+    response: bool,
+    #[arg(long = "def", requires = "layered")]
+    definition: Vec<String>,
+    /// Entry identifier; for multiple roots a declared-capability prefix is added.
+    #[arg(long, requires = "layered", default_value = "Operation")]
+    entry: String,
+    /// Select the separate neutral-anyOf DTO view instead of exact documents.
+    #[arg(long, requires = "layered")]
+    dto_view: bool,
+    #[arg(long, requires = "layered")]
+    schema_local_base: Option<PathBuf>,
+    #[arg(long, requires = "schema_local_base")]
+    schema_remote_base: Option<String>,
 }
 
 #[derive(Args)]
@@ -881,6 +913,16 @@ fn load_payload(path: &Path) -> Result<serde_json::Value, ResolveError> {
 }
 
 fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
+    if args.layered_args.layered {
+        return run_layered_types(
+            args.layered_args,
+            args.profile,
+            args.schema_dir,
+            args.vertical,
+            args.capabilities,
+            args.extensions,
+        );
+    }
     if let (Some(dir), Some(out)) = (&args.schema_dir, &args.out.output) {
         validate_output_outside_schema_dir(dir, out, false)?;
     }
@@ -892,6 +934,156 @@ fn run_generate_types(args: GenerateTypesArgs) -> Result<(), u8> {
     options.vertical = args.vertical;
     let bundle = generate_types(&options).map_err(cli_err(false))?;
     write_json_output(&bundle, args.out.output, args.out.pretty)
+}
+
+fn run_layered_types(
+    args: LayeredArgs,
+    profile: Option<String>,
+    directory: Option<PathBuf>,
+    vertical: Option<String>,
+    capabilities: Vec<String>,
+    extensions: Vec<String>,
+) -> Result<(), u8> {
+    use ucp_schema::{
+        compiler::{compile_layered_roots, dto_view, Acquirer, AcquisitionPolicy, OperationKey},
+        mcp::{discover_directory, discover_profile},
+    };
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let direction = determine_direction(args.request, args.response, None)
+            .ok_or("layered requires --request or --response")?;
+        let mut roots = Vec::new();
+        if let Some(dir) = &directory {
+            roots.push(dir.canonicalize()?);
+        }
+        if let Some(base) = &args.schema_local_base {
+            roots.push(base.canonicalize()?);
+        }
+        if let Some(source) = &profile {
+            let path = match url::Url::parse(source) {
+                Ok(uri) if uri.scheme() == "file" => {
+                    Some(uri.to_file_path().map_err(|()| "invalid file URI")?)
+                }
+                Ok(_) => None,
+                Err(_) => Some(PathBuf::from(source)),
+            };
+            if let Some(path) = path {
+                roots.push(
+                    path.canonicalize()?
+                        .parent()
+                        .ok_or("no profile parent")?
+                        .to_path_buf(),
+                );
+            }
+        }
+        let destination = args.out_dir.as_ref().ok_or("missing --out-dir")?;
+        // Resolve the existing ancestor without creating anything; reject lexical
+        // traversal first so relative and absolute destinations authorize identically.
+        let absolute = if destination.is_absolute() {
+            destination.clone()
+        } else {
+            std::env::current_dir()?.join(destination)
+        };
+        if absolute
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("output traversal denied".into());
+        }
+        let mut ancestor = absolute.as_path();
+        let mut tail = Vec::new();
+        while !ancestor.exists() {
+            tail.push(ancestor.file_name().ok_or("invalid output")?.to_owned());
+            ancestor = ancestor.parent().ok_or("invalid output")?;
+        }
+        let mut resolved = ancestor.canonicalize()?;
+        for part in tail.iter().rev() {
+            resolved.push(part);
+        }
+        for root in &roots {
+            if resolved.starts_with(root) || root.starts_with(&resolved) {
+                return Err("output must not overlap any source tree (including ancestors)".into());
+            }
+        }
+        let mut policy = AcquisitionPolicy::new(roots, cfg!(feature = "remote"))?;
+        if let (Some(remote), Some(local)) = (&args.schema_remote_base, &args.schema_local_base) {
+            policy = policy.with_mirror(remote, local)?;
+        }
+        let acquirer = Acquirer::new(policy);
+        let active = if let Some(source) = &profile {
+            discover_profile(&acquirer, source)?
+        } else {
+            discover_directory(
+                &acquirer,
+                directory.as_deref().ok_or("missing directory")?,
+                vertical
+                    .as_deref()
+                    .ok_or("layered directory requires --vertical")?,
+                &capabilities,
+                &extensions,
+            )?
+        };
+        fn mapped(
+            values: &[String],
+            capability: &str,
+        ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+            let matches: Vec<_> = values
+                .iter()
+                .filter_map(|value| match value.split_once('=') {
+                    Some((name, v)) if name == capability => Some(v),
+                    Some(_) => None,
+                    None => Some(value.as_str()),
+                })
+                .collect();
+            if matches.len() > 1 || matches.first().is_some_and(|v| v.is_empty()) {
+                return Err("duplicate or empty selector mapping".into());
+            }
+            Ok(matches.first().map(|v| (*v).to_owned()))
+        }
+        for selector in args.op.iter().chain(&args.definition) {
+            if let Some((name, _)) = selector.split_once('=') {
+                if !active.iter().any(|a| {
+                    a.capabilities()
+                        .iter()
+                        .any(|c| c.extends.is_none() && c.name == name)
+                }) {
+                    return Err(format!("selector has no selected base capability: {name}").into());
+                }
+            }
+        }
+        let mut operations = Vec::new();
+        for activation in &active {
+            let base = activation
+                .capabilities()
+                .iter()
+                .find(|c| c.extends.is_none())
+                .ok_or("missing root")?;
+            let operation = mapped(&args.op, &base.name)?
+                .ok_or_else(|| format!("missing explicit operation for {}", base.name))?;
+            let mut options = ResolveOptions::new(direction, operation);
+            options.def_name = mapped(&args.definition, &base.name)?;
+            operations.push(OperationKey {
+                capability: base.name.clone(),
+                version: base.version.clone(),
+                entry: if active.len() == 1 {
+                    args.entry.clone()
+                } else {
+                    format!("{}__{}", base.name.replace('.', "_"), args.entry)
+                },
+                options,
+            });
+        }
+        let exact = compile_layered_roots(&acquirer, &active, &operations)?;
+        if args.dto_view {
+            dto_view(&exact).write(destination)?;
+        } else {
+            exact.write(destination)?;
+        }
+        Ok(())
+    };
+    run().map_err(|e| {
+        eprintln!("Error: {e}");
+        1
+    })
 }
 
 fn validate_output_outside_schema_dir(

@@ -200,6 +200,55 @@ mod tests {
         })
     }
     #[test]
+    fn named_multi_root_recursion() {
+        let mut builder = SourceStoreBuilder::new();
+        let id = builder.add_document(
+            "operation",
+            json!({"type":"object","properties":{"next":{"$ref":"#"}}}),
+        );
+        builder.register_schema(id, "", "urn:test:operation");
+        let store = builder.build().unwrap();
+        let output = bind(&store, |binder| {
+            crate::compiler::link::link_roots(
+                binder,
+                crate::compiler::link::LinkLayout {
+                    entries: &[("Complete".into(), store.select(id, "")?.node)],
+                    external: std::collections::HashMap::new(),
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            output["$defs"]["Complete"]["properties"]["next"]["$ref"],
+            "#/$defs/Complete"
+        );
+    }
+    #[test]
+    fn operation_entry_cannot_collide_with_generated_definition() {
+        let mut builder = SourceStoreBuilder::new();
+        let id = builder.add_document(
+            "d0.json",
+            json!({"properties":{"x":{"$ref":"#/$defs/d0"}},"$defs":{"d0":{"type":"integer"}}}),
+        );
+        builder.register_schema(id, "", "urn:test:collision");
+        let store = builder.build().unwrap();
+        let output = bind(&store, |binder| {
+            crate::compiler::link::link_roots(
+                binder,
+                crate::compiler::link::LinkLayout {
+                    entries: &[("d0".into(), store.select(id, "")?.node)],
+                    external: std::collections::HashMap::new(),
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            output["$defs"]["d0"]["properties"]["x"]["$ref"],
+            "#/$defs/d1"
+        );
+        assert_eq!(output["$defs"]["d1"]["type"], "integer");
+    }
+    #[test]
     fn bound_recursive_alpha_graph_and_pure_indirection() {
         assert!(compare(json!({"type":"object","properties":{"next":{"$ref":"#"}}}),json!({"$ref":"#/$defs/renamed","$defs":{"renamed":{"type":"object","properties":{"next":{"$ref":"#/$defs/renamed"}}}}})).unwrap());
         assert!(!compare(

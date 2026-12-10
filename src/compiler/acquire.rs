@@ -142,6 +142,22 @@ impl AcquiredDocument {
     }
 }
 
+/// Complete parsed documents observed by one scoped bundle traversal. Neither
+/// unrelated cache entries nor unacquired filesystem contents participate.
+#[derive(Default)]
+pub(super) struct SourceReceipt(Vec<AcquiredDocument>);
+impl SourceReceipt {
+    pub(super) fn agrees(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().all(|a| {
+                other
+                    .0
+                    .iter()
+                    .any(|b| a.same_resolution(b) && a.value == b.value)
+            })
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     docs: HashMap<PhysicalId, Value>,
@@ -175,9 +191,18 @@ impl Acquirer {
         parent: &AcquiredDocument,
         reference: &str,
     ) -> Result<AcquiredDocument, LinkError> {
-        let base = Url::parse(parent.logical_uri()).map_err(error)?;
-        let source = base.join(reference).map_err(error)?;
-        self.read(source.as_str(), base.scheme() == "file")
+        let source = Self::relative_uri(parent, reference)?;
+        self.read(source.as_str(), parent.logical_uri().starts_with("file:"))
+    }
+
+    /// Resolve before retrieval so admission and acquisition use the same base.
+    pub(crate) fn relative_uri(
+        parent: &AcquiredDocument,
+        reference: &str,
+    ) -> Result<Url, LinkError> {
+        Url::parse(parent.logical_uri())
+            .and_then(|base| base.join(reference))
+            .map_err(error)
     }
 
     fn read(&self, source: &str, allow_file: bool) -> Result<AcquiredDocument, LinkError> {
@@ -221,21 +246,19 @@ impl Acquirer {
                 PhysicalId::Local(path) => crate::loader::load_schema(path).map_err(error)?,
                 PhysicalId::Remote(url) => crate::loader::load_schema_auto(url).map_err(error)?,
             };
-            if let Some(claim) = value.get("$id").and_then(Value::as_str) {
-                let claim = Url::parse(&logical_uri)
-                    .and_then(|u| u.join(claim))
-                    .map_err(error)?
-                    .to_string();
-                if cache.claims.get(&claim).is_some_and(|first| first != &id) {
-                    return Err(error(format!(
-                        "distinct sources claim logical identity {claim}"
-                    )));
-                }
-                cache.claims.insert(claim, id.clone());
-            }
             cache.docs.insert(id.clone(), value.clone());
             value
         };
+        // Physical parsed-content reuse never skips logical-context admission.
+        // Use the same root identity semantics as the bundler/static binder,
+        // including retrieval identity for documents without a root `$id`.
+        let claim = super::canonical_identity(&value, &logical_uri)?;
+        if cache.claims.get(&claim).is_some_and(|first| first != &id) {
+            return Err(error(format!(
+                "distinct sources claim logical identity {claim}"
+            )));
+        }
+        cache.claims.insert(claim, id.clone());
         if logical_uri.starts_with("http:") || logical_uri.starts_with("https:") {
             let mut file_reference = false;
             crate::loader::for_each_schema_object(&value, &mut |obj| {
@@ -282,7 +305,25 @@ impl Acquirer {
             document,
             document.value.clone(),
             document.logical_uri.clone(),
+            None,
         )
+    }
+
+    /// Bundle and retain the full acquired dependency closure, before the
+    /// bundler projects referenced fragments or strips storage-only content.
+    pub(super) fn bundle_snapshot(
+        &self,
+        document: &AcquiredDocument,
+    ) -> Result<(Value, SourceReceipt), LinkError> {
+        let receipt = Arc::new(Mutex::new(SourceReceipt(vec![document.clone()])));
+        let bundled = self.bundle_value(
+            document,
+            document.value.clone(),
+            document.logical_uri.clone(),
+            Some(receipt.clone()),
+        )?;
+        let receipt = std::mem::take(&mut *receipt.lock().map_err(error)?);
+        Ok((bundled, receipt))
     }
 
     /// Bind a fragment against its raw owning resource BEFORE materialization
@@ -298,6 +339,7 @@ impl Acquirer {
             document,
             serde_json::json!({"$ref": format!("{}#{fragment}", document.logical_uri)}),
             "urn:ucp-schema:bundle-selection".into(),
+            None,
         )
     }
 
@@ -306,6 +348,7 @@ impl Acquirer {
         document: &AcquiredDocument,
         mut value: Value,
         base: String,
+        receipt: Option<Arc<Mutex<SourceReceipt>>>,
     ) -> Result<Value, LinkError> {
         let physical_dir = match &document.id {
             PhysicalId::Local(p) => p.parent().map(Path::to_path_buf),
@@ -323,6 +366,7 @@ impl Acquirer {
             // (including a mirrored one) cannot acquire it through a child ref.
             allow_file: document.logical_uri.starts_with("file:"),
             relocation: logical_dir.zip(physical_dir),
+            receipt,
         };
         crate::loader::bundle_with_retriever(&mut value, base, retriever).map_err(error)?;
         Ok(value)
@@ -333,6 +377,7 @@ struct CheckedRetriever {
     acquirer: Acquirer,
     allow_file: bool,
     relocation: Option<(Url, PathBuf)>,
+    receipt: Option<Arc<Mutex<SourceReceipt>>>,
 }
 impl jsonschema::Retrieve for CheckedRetriever {
     fn retrieve(
@@ -361,7 +406,60 @@ impl jsonschema::Retrieve for CheckedRetriever {
         } else {
             self.acquirer.read(source, false)?
         };
+        if let Some(receipt) = &self.receipt {
+            let mut receipt = receipt.lock().map_err(error)?;
+            if !receipt.0.iter().any(|d| d.same_resolution(&doc)) {
+                receipt.0.push(doc.clone());
+            }
+        }
         // No data transformation here: the loader prepares every fetched doc.
         Ok(std::mem::take(&mut doc.value))
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn snapshots_keep_all_cached_logical_contexts_of_one_physical_source() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("shared.json"),
+            json!({"$id":"child.json","type":"string"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(d.path().join("root.json"), json!({"allOf":[{"$ref":"https://a.test/shared.json"},{"$ref":"https://b.test/shared.json"}]}).to_string()).unwrap();
+        let a = Acquirer::new(
+            AcquisitionPolicy::new([d.path().into()], false)
+                .unwrap()
+                .with_mirror("https://a.test/", d.path())
+                .unwrap()
+                .with_mirror("https://b.test/", d.path())
+                .unwrap(),
+        );
+        let root = a
+            .acquire(d.path().join("root.json").to_str().unwrap())
+            .unwrap();
+        let (_, first) = a.bundle_snapshot(&root).unwrap();
+        let (_, cached) = a.bundle_snapshot(&root).unwrap();
+        assert!(first.agrees(&cached));
+        assert_eq!(cached.0.len(), 3);
+        let left = cached
+            .0
+            .iter()
+            .find(|d| d.logical_uri() == "https://a.test/shared.json")
+            .unwrap();
+        let right = cached
+            .0
+            .iter()
+            .find(|d| d.logical_uri() == "https://b.test/shared.json")
+            .unwrap();
+        assert!(left.same_resource(right));
+        assert!(!left.same_resolution(right));
+        // Omitting either alias changes the receipt even though bytes agree.
+        let incomplete = SourceReceipt(vec![root, left.clone()]);
+        assert!(!cached.agrees(&incomplete));
     }
 }
