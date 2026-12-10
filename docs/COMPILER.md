@@ -710,3 +710,251 @@ Commit 3 checks (no commit created):
 - Corpus command: `UCP_COMPILER_CORPUS=/Users/igrigorik/cortex/ucp/spec/source
 cargo test --locked --offline --release --test compiler_mcp_test real_corpus --
 --ignored --nocapture`: **one passed**, 16/8/8 tools, 64 offline schemas per mode.
+
+## Commit 4: sound `ucp-tool-core` advertisement
+
+- `compiler::project_tool_core(&LinkedSchema) -> Result<ToolCoreProjection, LinkError>`
+  returns `advertised: Value` and `diagnostics: Vec<ProjectionDiagnostic>`.
+  Each diagnostic has `pointer`, `keyword`, and `reason`. Pointers identify the
+  linked exact schema; expanded references report their use-site expansion and
+  target-local losses. `keyword:"*"` covers **every constraint in that region**,
+  not merely its immediate children. Repeated target diagnostics are intentional.
+- `compiler::validate_tool_core(&Value) -> Vec<String>` is a positive checker,
+  independent of lowering. It checks root object/properties, keyword shapes,
+  portable keys, declared required keys, scalar enums, isolated nested unions,
+  null-branch ordering, direct escaped local refs, description-only ref siblings,
+  acyclicity, 16 ref occurrences and ref-chain depth 2. Empty nested `{}` is valid.
+  Draft keyword compilation uses a denying retriever, never network fallback.
+- `mcp::project_tool_core_tools(Value) -> Result<Value, LinkError>` accepts exact
+  generated tools and returns the opt-in envelope. It relinks each complete schema,
+  projects atomically, and pairs exact schemas with advertised JSON pointers.
+
+```sh
+ucp-schema generate-mcp --schema-dir "$SOURCE" --vertical shopping \
+  --omit-meta --include-output-schemas --tool-profile ucp-tool-core -o tools.json
+```
+
+The existing top-level `tools` output is retained. With `--tool-profile
+ucp-tool-core` only, `compilationReport` additionally contains `toolProfile`,
+`exactValidation`, and `schemas`. Each `schemas` entry names the tool and pairs
+its `inputSchema`/optional `outputSchema` with `{exact, advertisedPointer,
+diagnostics}`. Exact generation bypasses optional compaction in this mode, so the
+report retains the exact pre-projection linked schema. Without the flag, the
+exact MCP output and compaction default are unchanged. No version suffix,
+profile registry, cross-tool table, report sidecar, or byte-budget clipping exists.
+This report **does not install a validator or prove execution safety**: external
+exact wire validation is required before side effects.
+
+### Local containment arguments
+
+The target is `Valid(exact) ⊆ Valid(advertised)`, with an object root. These are
+acceptance arguments, not evaluated-location or annotation-output equivalence:
+all evaluation-sensitive closure/conditional constraints are either retained in
+an unchanged local primitive context or explicitly omitted as whole regions.
+
+| Rewrite                        | Local argument and deliberate loss                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unsupported validation algebra | Drop the whole `not`, `if`/`then`/`else`, dependencies, `contains`/`minContains`/`maxContains`, pattern/evaluated closure, uniqueness or tuple region. Deletion widens only when surviving siblings keep their application domains (see the scope-dependency table below). Tuple omission also omits local tail `items`; pattern omission also omits local `additionalProperties:false`. Never independently weaken a child under a negative, conditional or counting operator. Unknown annotations are also diagnosed and omitted; custom dialects/vocabularies remain linker errors. |
+| Positive union                 | Abstract every branch, preserving their union. Replace `oneOf` with `anyOf` **before** weakening branches: a source-valid exact-one witness can satisfy several weakened branches. Never keep weakened branches under unchanged `oneOf`. Singleton unions unwrap; direct null branches are grouped last in a two-branch nullable union.                                                                                                                                                                                                                                                |
+| Positive intersection          | Merge property maps, recursively intersect same-property projections, union required keys, and merge item constraints. Missing required-only properties become `{}`. Conflicting scalar constraints retain one operand, diagnosing the other: the intersection is contained in either operand. Adding property declarations can only widen retained `additionalProperties:false` closure, not narrow it. Schema-valued additional properties are dropped wholesale.                                                                                                                    |
+| Union with siblings            | Description-only siblings attach to the isolated union. With an explicit object conjunct, use an object hull. Otherwise retain one whole conjunct and diagnose omission of the other, avoiding distributive expansion. Branch properties are never interpreted as unconditional typed assertions.                                                                                                                                                                                                                                                                                      |
+| Root object hull               | First prove the exact root object-only. Hull fields are optional unless required in every branch. Each property's alternatives include `{}` when a branch permits an undeclared arbitrary value; closed branches that prohibit it contribute no alternative. Closure is retained only if every branch is closed. All other branch constraints are diagnosed as region loss.                                                                                                                                                                                                            |
+| Conditional field visibility   | Expose branch-only properties as optional top values, retaining descriptions and directly authored nested `properties`/`items` paths with top descendants. These annotation-only shapes accept **every JSON value**, including scalars. Do not attach branch-only type/enum/required/bounds. Thus `mode:"pickup", destinations:42` remains accepted. Conditional refs or other applicator-only descendants are not exhaustively surfaced.                                                                                                                                              |
+| Literals                       | Scalar `const` becomes singleton enum, preserving JSON numbers, booleans, null and strings without coercion. Structured enums/consts are diagnosed and dropped wholesale. Root enum constraints are omitted.                                                                                                                                                                                                                                                                                                                                                                           |
+| Recursion and limits           | Expand positive references and schema nodes with a depth limit of 12 and a shared 100,000-node visit budget. At exhaustion emit top with a whole-region diagnostic. No truncation occurs under negative/conditional/counting operators: those regions were already dropped. The root object proof separately has depth 128 / 100,000 visits; failure rejects. Syntactic source depth over 128 and nonportable property keys anywhere in the linked graph reject, including conditionals.                                                                                               |
+
+#### Scope-dependency rules for omission
+
+Deletion is **not** deletion of an independent conjunct when a sibling's application
+domain changes. These rules run on each source object before intersection/union
+lowering, not on a flattened output. No arbitrary single-key deletion is justified
+without classifying its scope dependencies here; unknown keywords are assumed
+opaque annotations, never custom applicators.
+
+| Omitted region                                                                                                        | Scope dependencies / surviving constraint policy                                                                                                                                                                                                                                                                                  |
+| --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `prefixItems`                                                                                                         | Local `items` applies only after the prefix in the source. Removing the prefix would make retained tail constraints apply to all positions. Omit both, even for Boolean tails, diagnosing each existing keyword. Keep local `minItems`/`maxItems`: array length domains do not change. Do not remove `items` in another conjunct. |
+| `patternProperties`                                                                                                   | Local `additionalProperties` excludes pattern matches. Omit local `additionalProperties:false` with the patterns; `true` can stay, schema-valued AP is already omitted wholesale. Keep explicit `properties` and `required`. Do not remove closure in another conjunct.                                                           |
+| `contains`, `minContains`, `maxContains`                                                                              | Omit the entire counting region. No weakened child is evaluated under a retained count.                                                                                                                                                                                                                                           |
+| `not`, `if`/`then`/`else`, `dependentSchemas`, `dependentRequired`                                                    | Omit whole negative/conditional/dependency assertions. Only annotation-like optional top shapes are exposed. Do not retain typed conditional children as unconditional restrictions.                                                                                                                                              |
+| `unevaluatedProperties`, `unevaluatedItems`                                                                           | Omit evaluated-location closure rather than preserving it after changing evaluation effects in any sibling.                                                                                                                                                                                                                       |
+| `propertyNames`, `minProperties`/`maxProperties`, uniqueness, structured/root literals, schema-valued AP, annotations | No surviving primitive's application domain depends on these regions. Omit whole regions; preserve scalar literal JSON types via enum conversion.                                                                                                                                                                                 |
+| Positive intersections/unions, refs, budget exhaustion                                                                | Use the local rules above before merging. Diagnose omitted conjuncts/hulls/expanded exhausted subtrees as whole source regions; never invent projected keyword coordinates.                                                                                                                                                       |
+
+Meet diagnostics use `keyword:"*"` at the existing source schema scope supplied to
+that meet, including recursive child meets. A projected `p/type` or `p/minimum`
+is not an origin when the authored constraint lived at `p/allOf/i`. Hull/root
+literal losses likewise use whole-region coverage. If the MCP report's relinking
+changes coordinates, all its diagnostics explicitly cover the original paired
+exact root (pointer `""`, keyword `"*"`); the exact value is not replaced with the
+relinked value. This deliberately sacrifices pinpoint attribution, without
+claiming that every covered constraint was lost. No provenance framework is added.
+
+The soundness claim assumes static Draft 2020-12 and the linked schema boundary.
+Input keyword compilation rejects invalid recognized shapes; this is not a new
+full JSON Schema meta-validator or an undeclared custom-applicator interpreter.
+The budgets bound the abstraction/proof traversals, **not** linker/indexing,
+input validator compilation, preflight breadth, serialization or total process
+memory. Unsupported binding, dialect, shape, root proof and identifier failures
+never return a successful narrower advertisement.
+
+### Evidence, size and trade-offs
+
+`tests/compiler_tool_core_test.rs` uses 34 bounded fixture copies under
+`tests/fixtures/tool-core/`, sourced read-only from #117's profile kit. All 17 core
+fixtures (including five local-def fixtures) and three size probes pass the native
+checker; all 14 compatibility/hazard fixtures fail it. Negative mutations include
+invalid bounds/items/required/description/union/ref shapes, root combinators,
+validation siblings, dangling/cyclic/over-budget refs and nonportable keys.
+Core fixtures are also projected and their source-valid witnesses replayed.
+
+Hand-derived source-valid witnesses cover negation, exact-one branch overlap
+introduced by weakening, conditional pickup with scalar destinations, dependencies,
+contains maximum counting, schema-valued additional properties, evaluated closure,
+JSON-typed literals, nullable unions, recursive and 20-level trees, and open root
+unions. CLI tests verify opt-in behavior, exact pairing and the safety notice.
+The corpus test refuses vacuous witness sets, requiring at least one exact-valid
+witness for **each** of 32 real tools' input and output schemas:
+
+```sh
+UCP_COMPILER_CORPUS="$SOURCE" UCP_TOOL_CORE_EVIDENCE=/tmp/tool-core-evidence \
+  cargo test --locked --offline --release --test compiler_tool_core_test all_32 \
+  -- --ignored --nocapture
+UCP_TOOL_CORE_KIT_SUBMISSION=/tmp/tool-core-submission.json \
+  cargo test --locked --offline --test compiler_tool_core_test
+python3 -B "$PROFILE_KIT/verify.py" --corpus core --provider anthropic \
+  /tmp/tool-core-submission.json
+```
+
+One measured release replay (raw generation + projection + validators):
+
+| Vertical | Tools / schemas | Exact-valid implications | Exact → advertised schema bytes | Elapsed |
+| -------- | --------------: | -----------------------: | ------------------------------: | ------: |
+| shopping |         16 / 32 |                      117 |             7,262,644 → 204,297 |  9.596s |
+| lodging  |          8 / 16 |                       48 |             2,752,049 → 110,656 |  1.643s |
+| food     |          8 / 16 |                       49 |             2,122,447 → 106,705 |  1.256s |
+
+These are schema-body bytes, **excluding** retained exact schemas and diagnostics
+in the report. They are not lossless savings, per-tool 5 KB compliance, peak-memory
+measurements or a throughput benchmark. Independent Python `jsonschema==4.26.0`
+with a denying registry replayed all **214** positive implications across 64 schemas.
+Its environment lacks the optional date-time checker, as documented above. The
+unmodified external #117 verifier, scoped to `core`, passed for anthropic, gemini
+and openai static routes: **11 ACCEPT_EXACT + 6 ACCEPT_ALLOWED_TRANSFORM** each.
+These are offline kit checks, not actual provider calls or harness fidelity claims.
+#117 was not modified; its typed conditional Before/After example was not copied.
+
+This approach optimizes inspectable containment, visible fields and explicit exact
+pairing. It sacrifices branch precision, conditional typing, deep recursive detail
+and ref-reuse size savings. The report deliberately costs more total bytes than
+advertisement alone. No SMT solver, witness-selected lowering, dependency or real
+commerce/authentication/collector traffic is added. Choose exact MCP when the
+consumer faithfully supports it; choose a more precise abstraction only with
+additional local proofs and falsification tests. Independent engineering review
+remains a caller gate; no delegation was performed.
+
+Coverage gaps: no exhaustive JSON Schema/instance proof, random graph exploration,
+full meta-validation, hostile-process memory bound, or real model/provider tests.
+Corpus output positives are primarily the common error envelope; many success
+branches and deep optional real fields remain unexercised. Native checker and
+lowering share Rust JSON/schema libraries, mitigated but not eliminated by the
+independent Python replay and #117 kit.
+
+Commit 4 checks (no commit created):
+
+- `cargo test --locked --offline`: **597 passed, three ignored**. The new ignored
+  all-32 projection replay was separately run in release mode: **one passed**,
+  64 schemas with 214 positive implications. Focused tool-core suite: **six passed,
+  one ignored**.
+- `cargo clippy --locked --offline --all-targets -- -D warnings` and the same
+  command with `--no-default-features`: passed.
+- `cargo test --locked --offline --no-default-features --lib --test
+compiler_tool_core_test --test compiler_mcp_test --test
+compiler_mcp_boundary_test --test compiler_mcp_alias_test`: **246 passed,
+  two ignored**. This is targeted evidence, not a no-default full-suite pass.
+- Format, diff whitespace and scoped pre-commit checks cover all changed/new paths.
+  No hooks are disabled.
+
+### Commit 4 review repair replay
+
+Regression-first commands, before implementation changes:
+
+```sh
+cargo test --locked --offline --test compiler_tool_core_test omission_ -- --nocapture
+cargo test --locked --offline --test compiler_tool_core_test meet_diagnostic -- --nocapture
+```
+
+Both exited **101**: the first had **two containment failures**, rejecting
+source-valid `{"v":["a"]}` after dropping the string prefix but retaining integer
+tail items, and `{"v":{"x":1}}` after dropping `^x` patterns but retaining local
+closure. The second failed on nonexistent `/properties/v/type`, synthesized from
+constraints at `/properties/v/allOf/0` and `/properties/v/allOf/1`. All three now
+pass, including the second tuple witness `{"v":["a",2]}`. Independent Python
+replayed the two actual serialized failures from the pre-fix log, confirming
+source=true / advertisement=false for both. Separate tests retain
+independent-conjunct items/closure and check output-scoped original exact pairing
+when relinking renames a definition pool. The native positive checker is unchanged.
+
+The generated product is **2 prefix states × 3 tail forms (false/true/integer) ×
+4 open/closed, pattern/no-pattern property configurations × 3 min/max pairs ×
+5 contexts (direct, allOf, anyOf, oneOf, conditional) = 360 variants**. All 348
+satisfiable variants have positives: **2,804 source-valid → advertised-valid
+implications**. The other 12 require contradictory object bodies (no prefix,
+`items:false`, `minItems:1`) without a nullable alternative; they are not credited
+as positive coverage. Independent review caught an earlier test classifying eight
+nullable variants as contradictory merely because their object branch was; null
+witnesses now check the complete schema rather than that branch. Every generated
+and corpus diagnostic pointer resolves in its paired exact schema. This checks
+coordinate existence; whole-region diagnostics intentionally provide coarser
+coverage, not exact attribution or an exhaustive dropped-constraint census.
+
+Corpus replay remains **32 tools / 64 schemas**, all native-conformant and offline
+Draft-2020-12 compilable. Nonempty existing checkout fixtures (priced line items,
+totals, links) and derived cart counterparts add **nine success implications**;
+all nine are asserted exact-valid, not silently candidate-filtered. Catalog and
+location outputs retain empty-result success witnesses. Success-covered outputs
+improve **11/32 → 20/32**; **12/32 still only exercise error envelopes**. Nonempty
+catalog/location, lodging/food checkout and deep optional success fields remain
+gaps, not exhaustive coverage claims.
+
+| Vertical | Implications | Success-covered outputs | Exact → advertised bytes | Elapsed |
+| -------- | -----------: | ----------------------: | -----------------------: | ------: |
+| shopping |          126 |                   14/16 |      7,262,644 → 204,297 |  9.657s |
+| lodging  |           48 |                     3/8 |      2,752,049 → 110,656 |  1.706s |
+| food     |           49 |                     3/8 |      2,122,447 → 106,705 |  1.268s |
+
+Advertisement bytes are unchanged on this corpus; it did not expose the blockers.
+These elapsed times are one release replay, not a throughput comparison. The
+existing report retains exact schemas and has additional diagnostic byte cost;
+no total-envelope size or memory reduction is claimed.
+
+Independent replay command:
+
+```sh
+/tmp/ucp-runtime-boundary-validator/bin/python \
+  tests/independent_tool_core_oracle.py /tmp/ucp-tool-core-final.o6J3jn
+```
+
+Python `jsonschema==4.26.0`, denying registry, format assertions: **424 schema
+pairs, 3,027 positive implications / 6,054 verdicts, 28,130 resolved diagnostic
+pointers**, zero failures. Its optional date-time checker remains absent. Native
+checker versus the **17 #117 core fixtures** passes; the unchanged external kit's
+static core verifier passes **17/17** for each of anthropic, gemini and openai,
+with no silent mutation/drop. No actual provider traffic or other-tree source
+paths are embedded in shipping tests.
+
+Repair gates: `cargo test --locked --offline`: **603 passed, three ignored**;
+focused tool-core **12 passed, one ignored**; separately executed release corpus
+**one passed**. Both feature modes of `cargo clippy --locked --offline
+--all-targets -- -D warnings` pass. The targeted `--no-default-features --lib
+--test compiler_tool_core_test --test compiler_mcp_test --test
+compiler_mcp_boundary_test --test compiler_mcp_alias_test` run passes **252 tests,
+two ignored**; no no-default full-suite pass is claimed. Format, whitespace and
+scoped pre-commit checks pass without disabled hooks.
+
+This repair optimizes a small context-rule proof and auditability, sacrificing
+tuple/tail and pattern-closed object precision and precise meet/report origins.
+It adds no dependency, retrieval, whitelist entry or execution authority. Choose
+a prefix-and-tail union abstraction only if that precision is worth additional
+proof/tests; choose provenance tracking only if coarse existing-scope coverage
+is insufficient. Existing hostile-input and exhaustive-semantic limits remain.

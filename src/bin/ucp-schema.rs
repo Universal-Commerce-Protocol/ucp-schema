@@ -146,6 +146,9 @@ struct McpArgs {
     include_output_schemas: bool,
     #[arg(long)]
     no_compact: bool,
+    /// Advertise a sound tool-core projection and pair exact schemas in compilationReport
+    #[arg(long, value_parser = ["ucp-tool-core"])]
+    tool_profile: Option<String>,
     #[arg(long, short)]
     output: Option<PathBuf>,
 }
@@ -462,9 +465,9 @@ fn run_generate_mcp(args: McpArgs) -> Result<(), u8> {
         let options = GenerateMcpOptions {
             omit_meta: args.omit_meta,
             include_output_schemas: args.include_output_schemas,
-            compact: !args.no_compact,
+            compact: !args.no_compact && args.tool_profile.is_none(),
         };
-        Ok(if let Some(profile) = &args.profile {
+        let exact = if let Some(profile) = &args.profile {
             generate_profile(&acquirer, profile, &options)?
         } else {
             generate_directory(
@@ -475,6 +478,11 @@ fn run_generate_mcp(args: McpArgs) -> Result<(), u8> {
                 &args.extension,
                 &options,
             )?
+        };
+        Ok(if args.tool_profile.is_some() {
+            ucp_schema::mcp::project_tool_core_tools(exact)?
+        } else {
+            exact
         })
     };
     let value = compile().map_err(|e| {
