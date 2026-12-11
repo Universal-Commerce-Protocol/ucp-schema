@@ -992,7 +992,7 @@ mod bundle {
             }"#,
         );
 
-        cmd()
+        let output = cmd()
             .args([
                 "resolve",
                 schema.to_str().unwrap(),
@@ -1003,8 +1003,19 @@ mod bundle {
             ])
             .assert()
             .success()
-            // Self-root ref should be preserved (can't inline recursive)
-            .stdout(predicate::str::contains(r##""$ref":"#""##));
+            .get_output()
+            .stdout
+            .clone();
+        // The recursion is retained as a reference (it cannot be inlined) and
+        // still denotes node.json's root, not the bundling document's root.
+        // Asserted as verdicts: the retained ref's text is a bundling detail.
+        let bundled: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert!(bundled.to_string().contains(r##""$ref":"#/definitions/"##));
+        let validator = jsonschema::validator_for(&bundled).unwrap();
+        let deep = |value: serde_json::Value| serde_json::json!({"tree":{"children":[{"children":[{"value": value}]}]}});
+        assert!(validator.is_valid(&deep(serde_json::json!("leaf"))));
+        assert!(!validator.is_valid(&deep(serde_json::json!(1))));
+        assert!(validator.is_valid(&serde_json::json!({"tree":{"children":[{"tree":1}]}})));
     }
 
     #[test]
@@ -1201,6 +1212,7 @@ mod bundle {
 }
 
 /// Remote schema loading tests — use local mock server (no external dependencies)
+#[cfg(feature = "remote")]
 mod remote {
     use super::*;
 
@@ -2156,7 +2168,8 @@ mod url_mapping {
             .stdout(predicate::str::contains("checkout").and(predicate::str::contains("status")));
     }
 
-    // resolve --bundle without mapping fails for absolute URL refs (no network in CI)
+    // Remote fallback is only available when the remote feature is enabled.
+    #[cfg(feature = "remote")]
     #[test]
     fn resolve_bundle_absolute_url_without_mapping_uses_remote_fallback() {
         // Without --schema-remote-base, an absolute URL ref will attempt HTTP fetch.
@@ -2179,6 +2192,33 @@ mod url_mapping {
                     .or(predicate::str::contains("network"))
                     .or(predicate::str::contains("error")),
             );
+    }
+
+    #[cfg(not(feature = "remote"))]
+    #[test]
+    fn remote_disabled_rejects_root_and_transitive_urls_without_fetching() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/schema.json")
+            .with_status(200)
+            .with_body(r#"{"type":"string"}"#)
+            .expect(0)
+            .create();
+        let url = format!("{}/schema.json", server.url());
+        cmd()
+            .args(["resolve", &url, "--request", "--op", "create"])
+            .assert()
+            .failure();
+        let tmp = TempSchemaDir::new();
+        let schema = tmp.write_json("root.json", &serde_json::json!({"$ref":url}));
+        cmd()
+            .arg("resolve")
+            .arg(schema)
+            .args(["--bundle", "--request", "--op", "create"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot retrieve"));
+        mock.assert();
     }
 
     // resolve --bundle verbose output shows mapping info
