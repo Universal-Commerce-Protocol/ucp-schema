@@ -48,6 +48,71 @@ impl Default for GenerateMcpOptions {
     }
 }
 
+/// Opt-in projection envelope. Each report entry pairs an exact schema with
+/// its advertised JSON pointer and local diagnostics. This does not install a
+/// runtime validator or authorize executing generated calls.
+pub fn project_tool_core_tools(mut exact: Value) -> Result<Value, LinkError> {
+    let tools = exact
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| error("tool-core: tools must be an array"))?;
+    let mut report = Vec::new();
+    let mut names = BTreeSet::new();
+    for (i, tool) in tools.iter_mut().enumerate() {
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| error("tool-core: tool requires a name"))?;
+        if !names.insert(name.to_owned()) || tool.get("inputSchema").is_none() {
+            return Err(error(format!(
+                "tool-core {name}: duplicate name or missing inputSchema"
+            )));
+        }
+        let mut entry = json!({"tool":name});
+        for key in ["inputSchema", "outputSchema"] {
+            if let Some(schema) = tool.get(key) {
+                let mut store = SourceStoreBuilder::new();
+                let source = store.add_document("exact MCP schema", schema.clone());
+                store.register_schema(
+                    source,
+                    "",
+                    "https://ucp-schema.invalid/exact-tool/root.json",
+                );
+                let store = store.build()?;
+                let linked = crate::compiler::link(store.select(source, "")?)?;
+                let mut projection = crate::compiler::project_tool_core(&linked)?;
+                if linked.as_value() != schema {
+                    // Relinking may rename pools or relocate source scopes. The
+                    // report pairs the original exact value, not that relinked
+                    // coordinate space; do not guess a precise correspondence.
+                    for diagnostic in &mut projection.diagnostics {
+                        diagnostic.pointer.clear();
+                        diagnostic.keyword = "*".into();
+                        diagnostic.reason = format!(
+                            "whole paired exact root coverage (relinked coordinates): {}",
+                            diagnostic.reason
+                        );
+                    }
+                }
+                entry[key] = json!({
+                    "exact":schema,
+                    "advertisedPointer":format!("/tools/{i}/{key}"),
+                    "diagnostics":projection.diagnostics
+                });
+                tool[key] = projection.advertised;
+            }
+        }
+        report.push(entry);
+    }
+    exact["compilationReport"] = json!({
+        "toolProfile":"ucp-tool-core",
+        "exactValidation":"External exact wire validation required before side effects; advertised acceptance is not execution safety.",
+        "schemas":report
+    });
+    Ok(exact)
+}
+
 /// Explicit standard UCP naming adapter. Unknown names never become `read`.
 /// Container selection clues are checked independently by the compiler.
 pub fn ucp_method_context(name: &str) -> Result<MethodContext, LinkError> {

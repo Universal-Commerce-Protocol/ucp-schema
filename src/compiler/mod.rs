@@ -13,6 +13,10 @@ pub(crate) mod link;
 mod operation;
 mod relocate;
 pub(crate) mod source;
+mod tool_core;
+mod tool_core_check;
+pub use tool_core::{project_tool_core, ProjectionDiagnostic, ToolCoreProjection};
+pub use tool_core_check::validate_tool_core;
 
 pub(crate) use acquire::{normalize_uri_key, EdgeError};
 pub use acquire::{AcquiredDocument, Acquirer, AcquisitionPolicy, Mapping};
