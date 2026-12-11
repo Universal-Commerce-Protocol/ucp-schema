@@ -1,0 +1,1067 @@
+{
+  "profile": "ucp-tool-core",
+  "corpus": "core",
+  "fixtures": [
+    {
+      "id": "C01-flat-primitives",
+      "corpus": "core",
+      "description": "Flat root object with all ucp-tool-core primitives, required vs optional.",
+      "tool": {
+        "name": "create_task",
+        "description": "Create a generic task.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["title", "priority"],
+          "properties": {
+            "title": {
+              "type": "string",
+              "description": "Short task title."
+            },
+            "priority": {
+              "type": "integer",
+              "description": "Priority rank."
+            },
+            "weight": {
+              "type": "number",
+              "description": "Optional float weight."
+            },
+            "archived": {
+              "type": "boolean",
+              "description": "Whether archived."
+            },
+            "tags": {
+              "type": "array",
+              "description": "Labels attached to task.",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/title",
+          "/properties/priority",
+          "/properties/weight",
+          "/properties/archived",
+          "/properties/tags",
+          "/properties/tags/items"
+        ],
+        "required_lists": {
+          "": ["title", "priority"]
+        },
+        "descriptions": {
+          "/properties/title": "Short task title."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "title": "Ship",
+            "priority": 1
+          },
+          {
+            "title": "Ship",
+            "priority": 2,
+            "weight": 0.5,
+            "archived": false,
+            "tags": ["a"]
+          }
+        ],
+        "invalid": [
+          {
+            "title": "Ship"
+          },
+          {
+            "title": "Ship",
+            "priority": "high"
+          }
+        ]
+      }
+    },
+    {
+      "id": "C02-nested-objects-arrays",
+      "corpus": "core",
+      "description": "4-level nested object -> array -> object -> array structure.",
+      "tool": {
+        "name": "submit_batch",
+        "description": "Submit a nested batch.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["batch"],
+          "properties": {
+            "batch": {
+              "type": "object",
+              "required": ["groups"],
+              "properties": {
+                "groups": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["group_id", "records"],
+                    "properties": {
+                      "group_id": {
+                        "type": "string"
+                      },
+                      "records": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": ["code"],
+                          "properties": {
+                            "code": {
+                              "type": "string"
+                            },
+                            "count": {
+                              "type": "integer"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/batch/properties/groups/items/properties/group_id",
+          "/properties/batch/properties/groups/items/properties/records/items/properties/code",
+          "/properties/batch/properties/groups/items/properties/records/items/properties/count"
+        ],
+        "required_lists": {
+          "/properties/batch/properties/groups/items": ["group_id", "records"],
+          "/properties/batch/properties/groups/items/properties/records/items": [
+            "code"
+          ]
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "batch": {
+              "groups": [
+                {
+                  "group_id": "g1",
+                  "records": [
+                    {
+                      "code": "X1",
+                      "count": 2
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "batch": {
+              "groups": [
+                {
+                  "group_id": "g1",
+                  "records": [
+                    {
+                      "count": 2
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "C03-typed-enums",
+      "corpus": "core",
+      "description": "String, integer, and boolean enums preserving exact JSON scalar types (catches stringification).",
+      "tool": {
+        "name": "configure_policy",
+        "description": "Configure typed enum options.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["mode", "level"],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["fast", "balanced", "thorough"]
+            },
+            "level": {
+              "type": "integer",
+              "enum": [1, 2, 3]
+            },
+            "enabled": {
+              "type": "boolean",
+              "enum": [true]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/mode",
+          "/properties/level",
+          "/properties/enabled"
+        ],
+        "enums": {
+          "/properties/mode": ["fast", "balanced", "thorough"],
+          "/properties/level": [1, 2, 3],
+          "/properties/enabled": [true]
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "mode": "fast",
+            "level": 2,
+            "enabled": true
+          }
+        ],
+        "invalid": [
+          {
+            "mode": "unknown",
+            "level": 2
+          },
+          {
+            "mode": "fast",
+            "level": "2"
+          }
+        ]
+      }
+    },
+    {
+      "id": "C04-single-value-enum",
+      "corpus": "core",
+      "description": "Canonical ucp-tool-core single-value literal using enum:[v] rather than const.",
+      "tool": {
+        "name": "ping_protocol",
+        "description": "Ping with protocol version literal.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["protocol_version"],
+          "properties": {
+            "protocol_version": {
+              "type": "string",
+              "enum": ["v1"]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": ["/properties/protocol_version"],
+        "enums": {
+          "/properties/protocol_version": ["v1"]
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "protocol_version": "v1"
+          }
+        ],
+        "invalid": [
+          {
+            "protocol_version": "v2"
+          }
+        ]
+      }
+    },
+    {
+      "id": "C05-nullable-anyof",
+      "corpus": "core",
+      "description": "Canonical ucp-tool-core nullability via anyOf:[T, null] isolated from scalar bounds.",
+      "tool": {
+        "name": "update_note",
+        "description": "Update an optional/nullable note.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["id", "note"],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "note": {
+              "description": "Null clears the existing note.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": ["/properties/id", "/properties/note"],
+        "nullable_paths": ["/properties/note"],
+        "descriptions": {
+          "/properties/note": "Null clears the existing note."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "id": "1",
+            "note": "hi"
+          },
+          {
+            "id": "1",
+            "note": null
+          }
+        ],
+        "invalid": [
+          {
+            "id": "1",
+            "note": 42
+          },
+          {
+            "id": "1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "C06-nested-tagged-anyof",
+      "corpus": "core",
+      "description": "Clean structurally isolated nested anyOf tagged union (zero siblings on anyOf node).",
+      "tool": {
+        "name": "schedule_delivery",
+        "description": "Schedule one of two tagged channel shapes.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["channel"],
+          "properties": {
+            "channel": {
+              "description": "Delivery channel variant.",
+              "anyOf": [
+                {
+                  "type": "object",
+                  "required": ["kind", "webhook_url"],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": ["webhook"]
+                    },
+                    "webhook_url": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": ["kind", "email"],
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": ["email"]
+                    },
+                    "email": {
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": ["/properties/channel"],
+        "expected_keys_anywhere": ["channel", "kind", "webhook_url", "email"],
+        "expected_literals_anywhere": ["webhook", "email"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "channel": {
+              "kind": "webhook",
+              "webhook_url": "https://example.com/hook"
+            }
+          },
+          {
+            "channel": {
+              "kind": "email",
+              "email": "ops@example.com"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "channel": {
+              "kind": "webhook"
+            }
+          },
+          {
+            "channel": {
+              "kind": "sms"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "C07-identifiers-boundaries",
+      "corpus": "core",
+      "description": "Hyphenated keys (idempotency-key), dots, and exact 64-character identifier.",
+      "tool": {
+        "name": "send_event",
+        "description": "Send an idempotent event.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["idempotency-key"],
+          "properties": {
+            "idempotency-key": {
+              "type": "string",
+              "description": "Unique retry key."
+            },
+            "trace.id": {
+              "type": "string"
+            },
+            "k_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+              "type": "string",
+              "description": "Exact 64-char key."
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/idempotency-key",
+          "/properties/trace.id",
+          "/properties/k_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "required_lists": {
+          "": ["idempotency-key"]
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "idempotency-key": "uuid-1",
+            "trace.id": "t1",
+            "k_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "ok"
+          }
+        ],
+        "invalid": [
+          {
+            "trace.id": "t1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "C08-open-vs-closed-objects",
+      "corpus": "core",
+      "description": "Distinguishes open (omitted / true) from closed (false) additionalProperties.",
+      "tool": {
+        "name": "upsert_profile",
+        "description": "Update an open extension bag alongside a closed header.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["header", "extensions"],
+          "properties": {
+            "header": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id"],
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              }
+            },
+            "extensions": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "locale": {
+                  "type": "string"
+                }
+              }
+            },
+            "open_default": {
+              "type": "object",
+              "properties": {
+                "hint": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/header/properties/id",
+          "/properties/extensions/properties/locale",
+          "/properties/open_default/properties/hint"
+        ],
+        "open_object_paths": [
+          "/properties/extensions",
+          "/properties/open_default"
+        ],
+        "closed_object_paths": ["/properties/header"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "header": {
+              "id": "1"
+            },
+            "extensions": {
+              "locale": "en",
+              "custom_ext": 99
+            },
+            "open_default": {
+              "extra": true
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "header": {
+              "id": "1",
+              "unexpected": 1
+            },
+            "extensions": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "C09-empty-args-object",
+      "corpus": "core",
+      "description": "Argument-free tool with explicit empty properties:{} and required:[].",
+      "tool": {
+        "name": "get_status",
+        "description": "Fetch current status.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "required": []
+        }
+      },
+      "assertions": {
+        "root_object": true
+      },
+      "witnesses": {
+        "valid": [{}],
+        "invalid": []
+      }
+    },
+    {
+      "id": "C10-advisory-bounds-formats",
+      "corpus": "core",
+      "description": "Advisory scalar bounds and formats (minimum/maximum/minLength/pattern/format/minItems).",
+      "tool": {
+        "name": "search_items",
+        "description": "Search items with advisory bounds.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["query"],
+          "properties": {
+            "query": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "contact_email": {
+              "type": "string",
+              "format": "email"
+            },
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Z]{2}-[0-9]{4}$"
+            },
+            "ids": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 10,
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/query",
+          "/properties/limit",
+          "/properties/contact_email",
+          "/properties/code",
+          "/properties/ids"
+        ],
+        "advisory_bounds": true
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "query": "mug",
+            "limit": 10,
+            "contact_email": "a@b.com",
+            "code": "AB-1234",
+            "ids": ["1"]
+          }
+        ],
+        "invalid": [
+          {
+            "query": "",
+            "limit": 10
+          },
+          {
+            "query": "mug",
+            "limit": 99
+          }
+        ]
+      }
+    },
+    {
+      "id": "C11-optional-vs-nullable",
+      "corpus": "core",
+      "description": "Distinguishes optional-absent from required-nullable (absent != null).",
+      "tool": {
+        "name": "patch_record",
+        "description": "Patch a record distinguishing absent from explicit null.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["id", "clearable"],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "optional_only": {
+              "type": "string"
+            },
+            "clearable": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/id",
+          "/properties/optional_only",
+          "/properties/clearable"
+        ],
+        "required_lists": {
+          "": ["id", "clearable"]
+        },
+        "nullable_paths": ["/properties/clearable"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "id": "1",
+            "clearable": null
+          },
+          {
+            "id": "1",
+            "clearable": "x",
+            "optional_only": "y"
+          }
+        ],
+        "invalid": [
+          {
+            "id": "1"
+          },
+          {
+            "id": "1",
+            "clearable": "x",
+            "optional_only": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C12-utf8-descriptions",
+      "corpus": "core",
+      "description": "Non-ASCII UTF-8 descriptions testing UTF-8 byte vs character handling.",
+      "tool": {
+        "name": "translate_label",
+        "description": "Translate localized labels.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["text"],
+          "properties": {
+            "text": {
+              "type": "string",
+              "description": "Buyer’s café naïve label — 日本語対応 (€50)."
+            },
+            "locale": {
+              "type": "string",
+              "description": "BCP 47 tag, e.g. fr-CA or ja-JP."
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": ["/properties/text", "/properties/locale"],
+        "descriptions": {
+          "/properties/text": "Buyer’s café naïve label — 日本語対応 (€50)."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "text": "café",
+            "locale": "fr-CA"
+          }
+        ],
+        "invalid": [{}]
+      }
+    },
+    {
+      "id": "R01-defs-use-site-desc",
+      "corpus": "core",
+      "capability_tag": "local-defs",
+      "description": "Root $defs/PostalAddr referenced twice with distinct use-site descriptions.",
+      "tool": {
+        "name": "set_addresses",
+        "description": "Set origin and destination addresses.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["origin"],
+          "properties": {
+            "origin": {
+              "$ref": "#/$defs/PostalAddr",
+              "description": "Origin warehouse address."
+            },
+            "destination": {
+              "$ref": "#/$defs/PostalAddr",
+              "description": "Final delivery address."
+            }
+          },
+          "$defs": {
+            "PostalAddr": {
+              "type": "object",
+              "required": ["street", "postal_code"],
+              "properties": {
+                "street": {
+                  "type": "string"
+                },
+                "postal_code": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "origin",
+          "destination",
+          "street",
+          "postal_code"
+        ],
+        "descriptions": {
+          "/properties/origin": "Origin warehouse address.",
+          "/properties/destination": "Final delivery address."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "origin": {
+              "street": "1 Main",
+              "postal_code": "10001"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "origin": {
+              "street": "1 Main"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R02-defs-def-site-fallback",
+      "corpus": "core",
+      "capability_tag": "local-defs",
+      "description": "$ref with NO use-site description — definition-site description must survive inlining.",
+      "tool": {
+        "name": "set_money",
+        "description": "Set an amount.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["amount"],
+          "properties": {
+            "amount": {
+              "$ref": "#/$defs/Money"
+            }
+          },
+          "$defs": {
+            "Money": {
+              "type": "object",
+              "description": "Integer minor units plus ISO 4217 currency code.",
+              "required": ["value", "currency"],
+              "properties": {
+                "value": {
+                  "type": "integer"
+                },
+                "currency": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["amount", "value", "currency"],
+        "def_site_description_fallback": {
+          "path": "/properties/amount",
+          "expected": "Integer minor units plus ISO 4217 currency code."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "amount": {
+              "value": 1000,
+              "currency": "USD"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "amount": {
+              "value": 1000
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R03-defs-both-descriptions",
+      "corpus": "core",
+      "capability_tag": "local-defs",
+      "description": "Both use-site and def-site descriptions present — use-site must take precedence.",
+      "tool": {
+        "name": "compare_money",
+        "description": "Compare budget against ceiling.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["ceiling"],
+          "properties": {
+            "ceiling": {
+              "$ref": "#/$defs/Money",
+              "description": "Hard ceiling chosen by approver."
+            },
+            "fallback": {
+              "$ref": "#/$defs/Money"
+            }
+          },
+          "$defs": {
+            "Money": {
+              "type": "object",
+              "description": "Generic monetary amount.",
+              "required": ["value", "currency"],
+              "properties": {
+                "value": {
+                  "type": "integer"
+                },
+                "currency": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["ceiling", "fallback", "value", "currency"],
+        "descriptions": {
+          "/properties/ceiling": "Hard ceiling chosen by approver."
+        },
+        "def_site_description_fallback": {
+          "path": "/properties/fallback",
+          "expected": "Generic monetary amount."
+        }
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "ceiling": {
+              "value": 500,
+              "currency": "USD"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "ceiling": {
+              "value": "500",
+              "currency": "USD"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R04-defs-escaped-pointer",
+      "corpus": "core",
+      "capability_tag": "local-defs",
+      "description": "RFC 6901 escaped JSON Pointer #/$defs/ns~1Item.",
+      "tool": {
+        "name": "record_item",
+        "description": "Record a namespaced item.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["entry"],
+          "properties": {
+            "entry": {
+              "$ref": "#/$defs/ns~1Item"
+            }
+          },
+          "$defs": {
+            "ns/Item": {
+              "type": "object",
+              "required": ["sku"],
+              "properties": {
+                "sku": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": ["entry", "sku"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "entry": {
+              "sku": "A1"
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "entry": {}
+          }
+        ]
+      }
+    },
+    {
+      "id": "R05-defs-shared-dag-expansion",
+      "corpus": "core",
+      "capability_tag": "local-defs",
+      "description": "Acyclic 2-level DAG (Node -> Leaf referenced 4 times) testing bounded expansion.",
+      "tool": {
+        "name": "compare_pairs",
+        "description": "Compare two endpoint pairs.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["left", "right"],
+          "properties": {
+            "left": {
+              "$ref": "#/$defs/Pair"
+            },
+            "right": {
+              "$ref": "#/$defs/Pair"
+            }
+          },
+          "$defs": {
+            "Pair": {
+              "type": "object",
+              "required": ["primary", "backup"],
+              "properties": {
+                "primary": {
+                  "$ref": "#/$defs/Endpoint"
+                },
+                "backup": {
+                  "$ref": "#/$defs/Endpoint"
+                }
+              }
+            },
+            "Endpoint": {
+              "type": "object",
+              "required": ["host", "port"],
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "port": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "expected_keys_anywhere": [
+          "left",
+          "right",
+          "primary",
+          "backup",
+          "host",
+          "port"
+        ]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "left": {
+              "primary": {
+                "host": "a",
+                "port": 80
+              },
+              "backup": {
+                "host": "b",
+                "port": 81
+              }
+            },
+            "right": {
+              "primary": {
+                "host": "c",
+                "port": 80
+              },
+              "backup": {
+                "host": "d",
+                "port": 81
+              }
+            }
+          }
+        ],
+        "invalid": [
+          {
+            "left": {
+              "primary": {
+                "host": "a"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
