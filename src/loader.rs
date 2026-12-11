@@ -107,9 +107,18 @@ pub fn load_schema_url(url: &str) -> Result<Value, ResolveError> {
         })
 }
 
-/// Check if a string looks like a URL (starts with http:// or https://).
+/// Check if a string looks like an HTTP(S) URL (`http://` or `https://`,
+/// ASCII case-insensitive with optional leading ASCII whitespace, matching
+/// WHATWG `url::Url::parse` so authority checks cannot be bypassed by scheme
+/// casing or leading whitespace).
 pub fn is_url(s: &str) -> bool {
-    s.starts_with("http://") || s.starts_with("https://")
+    let trimmed = s.trim_start_matches(|c: char| c <= ' ');
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 /// Navigate a JSON Pointer fragment (e.g., "#/$defs/foo" or "#/properties/bar").
@@ -198,30 +207,26 @@ fn collect_files_recursive(
 // Bundling (flatten) — built on the upstream `jsonschema` resolution engine.
 //
 // UCP resolution (annotations, monotonicity, strict-closing) must see through
-// external `$ref`s, so bundling materializes them. Reference *semantics* —
-// base URIs, lexical scope, fragments, cycle identity — are delegated to
-// `jsonschema::dereference`, which is tested against the official JSON Schema
-// suite. Around it run four local passes covering what upstream cannot do:
+// external `$ref`s, so bundling materializes them. Pipeline:
 //
-//   1. mask_instance_refs — hide `$ref`-shaped payload inside instance data
-//      (`const`/`enum`/`default`/`examples`) from upstream, which walks those
-//      positions as if they were schemas; restored byte-identically at the
-//      end. Removable if upstream stops traversing instance data;
-//   2. hoist_ref_siblings — Draft 2020-12 evaluates `$ref` siblings
-//      conjunctively, upstream dereference drops them; hoisting makes the
-//      conjunction structural. Removable if upstream preserves siblings;
-//   3. crawl_external_refs — upstream resolves lazily-discovered refs only
-//      at registry-build time; pre-crawl the transitive document closure so
-//      every resource is present up front. Removable if upstream retrieves
-//      transitively;
-//   4. collapse_and_strip — re-merge the hoisted one-branch conjunctions
-//      unless a constraint genuinely conflicts, and shed `$id`/`$schema`
-//      from materialized copies no retained ref needs (Draft 2020-12 §8.1.1
-//      forbids `$schema` outside a resource root).
-//
-// Cycles need no local handling: dereference retains them as `$ref`s inside
-// an embedded resource copy that keeps its `$id`, so `#` keeps denoting the
-// resource it was written in.
+//   1. crawl_external_refs — fetch the transitive document closure, *raw*,
+//      resolving each reference in its lexical scope. This is the only I/O.
+//   2. compiler::relocate — bind every static `$ref` of the raw resources
+//      with the shared scoped binder (the same one the static linker uses),
+//      give each referenced node one canonical arena slot under
+//      `#/definitions/<fresh>/$defs/n<k>`, rewrite references to those
+//      slots, and drop non-root `$id`/`$schema` and all `$anchor`s. Root
+//      declarations and carriers stay in place. Resource identity is thus
+//      fixed *before* materialization: no copy can later claim an `$id`.
+//   3. prepare_document — mask `$ref`-shaped instance data and hoist `$ref`
+//      siblings into a one-branch `allOf` (upstream drops siblings).
+//   4. `jsonschema` dereference over the relocated document, with a denying
+//      retriever: every reference is root-local, so this stage is closed.
+//      Cycles stay as root-local slot `$ref`s.
+//   5. unwrap_transparent_wrappers — inline a one-branch `allOf` only when
+//      every sibling is an annotation/declaration (validation-transparent);
+//      assertion-bearing reference conjunctions are retained;
+//   6. prune_arena — drop slots no retained `$ref` reaches; unmask.
 // ---------------------------------------------------------------------------
 
 /// Sentinel used to hide `$ref` keys inside instance data from upstream
@@ -232,6 +237,24 @@ const INSTANCE_REF_SENTINEL: &str = "__ucp_instance_ref__";
 
 /// Keywords whose values are instance data, not subschemas.
 pub(crate) const INSTANCE_DATA_KEYWORDS: &[&str] = &["const", "enum", "default", "examples"];
+
+const SCHEMA_MAP_KEYWORDS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
+pub(crate) fn is_non_schema_keyword(key: &str) -> bool {
+    INSTANCE_DATA_KEYWORDS.contains(&key)
+        || key.starts_with('$') && key != "$defs"
+        || key.starts_with("ucp_")
+        || matches!(
+            key,
+            "example" | "dependentRequired" | "required" | "requires" | "x-ucp-schema-transition"
+        )
+}
 
 /// Turns resolved reference URIs back into fetchable locations.
 ///
@@ -288,8 +311,7 @@ impl UcpRetriever {
     /// refs *it* declares (resolved against its `$id`) map back to its
     /// directory.
     fn load_and_learn(&self, path: &Path) -> Result<Value, ResolveError> {
-        let mut doc = load_schema(path)?;
-        prepare_document(&mut doc)?;
+        let doc = load_schema(path)?;
         if let (Some(id), Some(dir)) = (doc.get("$id").and_then(Value::as_str), path.parent()) {
             if let Some((id_dir, _)) = id.rsplit_once('/') {
                 let mut prefixes = self.prefixes.lock().expect("retriever mutex poisoned");
@@ -361,9 +383,7 @@ impl jsonschema::Retrieve for UcpRetriever {
         // 4. Remote fetch, when built with the `remote` feature.
         #[cfg(feature = "remote")]
         if is_url(uri) {
-            let mut doc = fetch_remote(uri, self.remote_docs.as_ref())?;
-            prepare_document(&mut doc)?;
-            return Ok(doc);
+            return Ok(fetch_remote(uri, self.remote_docs.as_ref())?);
         }
         Err(format!("cannot retrieve schema resource: {uri}").into())
     }
@@ -406,108 +426,76 @@ fn split_origin(uri: &str) -> Option<(&str, &str)> {
     Some((&uri[..path_start], &uri[path_start..]))
 }
 
-/// Depth-first crawl of every externally referenced schema document,
-/// resolving each `$ref` against its containing document's base URI
-/// (`$id` when declared, retrieval URI otherwise), fetching through the
-/// UCP retriever. Returns each document keyed by the URI it resolves under.
+/// Depth-first crawl of every externally referenced schema document, each
+/// reference resolved in its own lexical scope (nested `$id`s included) and
+/// fetched raw through the retriever. Returns each distinct fetched document
+/// with its retrieval URI; a document's declared `$id` is an identity the
+/// binder claims, not a second document. Two different retrievals claiming
+/// one canonical `$id` are rejected rather than first/last-wins.
 fn crawl_external_refs(
     root: &Value,
     root_base: &str,
-    retriever: &UcpRetriever,
+    retriever: &impl jsonschema::Retrieve,
 ) -> Result<Vec<(String, Value)>, ResolveError> {
-    use jsonschema::Retrieve;
-
-    fn refs(value: &Value, out: &mut Vec<String>) {
-        // Guided walk: `$ref`-shaped instance data inside `const`/`enum`/
-        // unknown keywords is payload, not a reference — chasing it would
-        // fetch phantom documents or fail bundling on legal schemas.
-        for_each_schema_object(value, &mut |obj| {
-            if let Some(Value::String(r)) = obj.get("$ref") {
-                if !r.starts_with('#') {
-                    out.push(r.clone());
-                }
-            }
-        });
-    }
-
-    let base = |doc: &Value, fallback: &str| -> String {
-        doc.get("$id")
-            .and_then(Value::as_str)
-            .map_or_else(|| fallback.to_string(), ToString::to_string)
+    let crawl_error = |e: crate::compiler::LinkError| ResolveError::BundleError {
+        message: e.to_string(),
     };
-
+    let root_identity =
+        crate::compiler::canonical_identity(root, root_base).map_err(crawl_error)?;
+    let mut seen = std::collections::HashSet::from([root_base.to_owned(), root_identity.clone()]);
+    let mut claimed = std::collections::HashMap::from([(root_identity, root_base.to_owned())]);
+    let (references, mut declared) =
+        crate::compiler::external_references(root, root_base).map_err(crawl_error)?;
     let mut resources = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut claimed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut queue = vec![(root.clone(), base(root, root_base))];
-    while let Some((doc, doc_base)) = queue.pop() {
-        let mut found = Vec::new();
-        refs(&doc, &mut found);
-        for reference in found {
-            let target = reference.split('#').next().unwrap_or("");
-            if target.is_empty() {
-                continue;
-            }
-            let mut joined = Url::parse(&doc_base)
-                .and_then(|b| b.join(target))
-                .map_err(|e| ResolveError::BundleError {
-                    message: format!("invalid $ref {reference:?} against {doc_base}: {e}"),
-                })?;
-            joined.set_fragment(None);
-            let uri = joined.to_string();
-            if !seen.insert(uri.clone()) {
+    let mut failures = Vec::new();
+    let mut queue = vec![references];
+    while let Some(references) = queue.pop() {
+        for uri in references {
+            if declared.contains(&uri) || !seen.insert(uri.clone()) {
                 continue;
             }
             let parsed =
                 jsonschema::Uri::parse(uri.clone()).map_err(|e| ResolveError::BundleError {
                     message: format!("invalid URI {uri}: {e:?}"),
                 })?;
-            let fetched = retriever
-                .retrieve(&parsed)
-                .map_err(|e| ResolveError::BundleError {
-                    message: format!("cannot load referenced schema {uri}: {e}"),
-                })?;
-            let fetched_base = base(&fetched, &uri);
-            queue.push((fetched.clone(), fetched_base.clone()));
-            resources.push((uri.clone(), fetched.clone()));
-            // Register under the declared `$id` too when it differs — and
-            // refuse two *different* documents claiming the same canonical
-            // `$id`: silent first-wins would bind `$id`-relative refs to
-            // whichever file the crawl happened to reach first.
-            if fetched_base != uri {
-                match claimed.get(&fetched_base) {
-                    None => {
-                        claimed.insert(fetched_base.clone(), uri.clone());
-                        seen.insert(fetched_base.clone());
-                        resources.push((fetched_base, fetched.clone()));
-                    }
-                    Some(first) if *first != uri => {
-                        return Err(ResolveError::BundleError {
-                            message: format!(
-                                "distinct schema documents claim the same canonical $id {fetched_base}: {first} and {uri}"
-                            ),
-                        });
-                    }
-                    Some(_) => {}
+            let fetched = match retriever.retrieve(&parsed) {
+                Ok(fetched) => fetched,
+                // A reference to an embedded resource may be met before the
+                // document declaring it; decide once every document is known.
+                Err(e) => {
+                    failures.push((
+                        uri.clone(),
+                        format!("cannot load referenced schema {uri}: {e}"),
+                    ));
+                    continue;
                 }
-                // `uri` is a retrieval URI that does not match this
-                // document's own `$id` — it was only reachable because a
-                // relative `$ref` in the *referrer* was written against a
-                // directory layout that does not match the referrer's
-                // declared `$id` (e.g. a sibling-on-disk directory nested
-                // one level deeper in the `$id` namespace). Upstream
-                // dereference resolves this document's *own* relative
-                // `$ref`s against the URI it retrieved the document under,
-                // not against the document's declared `$id`, so every
-                // resource this document points to must also be reachable
-                // (and registered) relative to `uri`, or upstream dereference
-                // fails with "not present in a registry" the moment it
-                // re-derives the same join independently. Crawl this
-                // document's own refs a second time under `uri` so both
-                // bases are covered.
-                queue.push((fetched, uri));
+            };
+            reject_sentinels(&fetched)?;
+            let identity =
+                crate::compiler::canonical_identity(&fetched, &uri).map_err(crawl_error)?;
+            if let Some(first) = claimed.get(&identity) {
+                return Err(ResolveError::BundleError {
+                    message: format!(
+                        "distinct schema documents claim the same canonical $id {identity}: {first} and {uri}"
+                    ),
+                });
             }
+            claimed.insert(identity.clone(), uri.clone());
+            seen.insert(identity);
+            let (references, identities) =
+                crate::compiler::external_references(&fetched, &uri).map_err(crawl_error)?;
+            declared.extend(identities);
+            resources.push((uri, fetched));
+            queue.push(references);
         }
+    }
+    // Unretrievable URIs that some fetched document declares are bound by the
+    // relocation binder; any other failure is a genuine retrieval error.
+    if let Some((_, message)) = failures
+        .into_iter()
+        .find(|(uri, _)| !declared.contains(uri))
+    {
+        return Err(ResolveError::BundleError { message });
     }
     Ok(resources)
 }
@@ -639,12 +627,8 @@ fn flatten_with(
     mapping: Option<(PathBuf, String)>,
     #[cfg(feature = "remote")] remote_docs: Option<RemoteDocs>,
 ) -> Result<(), ResolveError> {
-    // Work on a copy: the input must stay untouched on any error path.
-    let mut work = schema.clone();
-    prepare_document(&mut work)?;
-
     let mut prefixes = Vec::new();
-    if let (Some(id), Some(dir)) = (work.get("$id").and_then(Value::as_str), &base_dir) {
+    if let (Some(id), Some(dir)) = (schema.get("$id").and_then(Value::as_str), &base_dir) {
         if let Some((id_dir, _)) = id.rsplit_once('/') {
             prefixes.push((format!("{id_dir}/"), dir.clone()));
         }
@@ -657,34 +641,61 @@ fn flatten_with(
         remote_docs,
     };
 
-    // Upstream dereference resolves lazily-discovered external refs only at
-    // registry-build time; refs found *inside fetched documents* would hit a
-    // closed registry. Pre-crawl the transitive closure so every resource is
-    // present up front.
-    let resources = crawl_external_refs(&work, &base_uri, &retriever)?;
-    let mut builder = jsonschema::Registry::new();
-    for (uri, doc) in resources {
-        builder = builder
-            .add(&uri, jsonschema::Resource::from_contents(doc))
-            .map_err(|e| ResolveError::BundleError {
-                message: format!("invalid schema resource {uri}: {e}"),
-            })?;
+    flatten_with_retriever(schema, base_uri, &retriever)
+}
+
+/// Run the closed relocation + materialization pipeline over pre-crawled,
+/// already-authorized `(retrieval_uri, document)` pairs and optional URI aliases.
+pub(crate) fn bundle_pre_crawled(
+    schema: &mut Value,
+    base_uri: String,
+    resources: Vec<(String, Value)>,
+    aliases: Vec<(String, String)>,
+) -> Result<(), ResolveError> {
+    reject_sentinels(schema)?;
+    for (_, doc) in &resources {
+        reject_sentinels(doc)?;
     }
-    let registry = builder.prepare().map_err(|e| ResolveError::BundleError {
-        message: format!("building schema registry: {e}"),
-    })?;
+    let relocated = crate::compiler::relocate_with_aliases(schema, &base_uri, resources, aliases)
+        .map_err(|e| bundle_error(format!("failed to bundle schema: {e}")))?;
+    let mut work = relocated.document;
+    prepare_document(&mut work)?;
     let mut flat = jsonschema::options()
         .with_base_uri(base_uri)
-        .with_registry(&registry)
+        .with_retriever(ClosedPipeline)
         .dereference(&work)
         .map_err(|e| ResolveError::BundleError {
             message: format!("failed to bundle schema: {e}"),
         })?;
 
-    let _ = collapse_and_strip(&mut flat, true);
+    unwrap_transparent_wrappers(&mut flat);
+    if let Some(arena) = &relocated.arena {
+        prune_arena(&mut flat, arena);
+    }
     unmask_instance_refs(&mut flat);
     *schema = flat;
     Ok(())
+}
+
+struct ClosedPipeline;
+impl jsonschema::Retrieve for ClosedPipeline {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(format!("access denied: resource was not acquired by checked crawl: {uri}").into())
+    }
+}
+
+/// The input is untouched on any error path.
+fn flatten_with_retriever(
+    schema: &mut Value,
+    base_uri: String,
+    retriever: &impl jsonschema::Retrieve,
+) -> Result<(), ResolveError> {
+    reject_sentinels(schema)?;
+    let resources = crawl_external_refs(schema, &base_uri, retriever)?;
+    bundle_pre_crawled(schema, base_uri, resources, Vec::new())
 }
 
 /// Prepare a document for the pipeline. Every document — the root and every
@@ -699,6 +710,23 @@ fn prepare_document(doc: &mut Value) -> Result<(), ResolveError> {
     Ok(())
 }
 
+/// The sentinel is reserved in every raw input document, schema or instance
+/// position, because the final unmask is a blind whole-tree rename.
+fn reject_sentinels(value: &Value) -> Result<(), ResolveError> {
+    match value {
+        Value::Object(obj) => {
+            if obj.contains_key(INSTANCE_REF_SENTINEL) {
+                return Err(ResolveError::BundleError {
+                    message: format!("reserved member name: {INSTANCE_REF_SENTINEL}"),
+                });
+            }
+            obj.values().try_for_each(reject_sentinels)
+        }
+        Value::Array(arr) => arr.iter().try_for_each(reject_sentinels),
+        _ => Ok(()),
+    }
+}
+
 /// Rename `$ref` keys inside instance-data subtrees so no resolver touches
 /// them. Restored verbatim by [`unmask_instance_refs`] on the final output
 /// (fetched documents inline into it, so their masks unwind there too).
@@ -707,21 +735,6 @@ fn prepare_document(doc: &mut Value) -> Result<(), ResolveError> {
 /// instance position, root or fetched — because the final unmask is a blind
 /// whole-tree rename.
 fn mask_instance_refs(schema: &mut Value) -> Result<(), ResolveError> {
-    fn reject_sentinels(value: &Value) -> Result<(), ResolveError> {
-        match value {
-            Value::Object(obj) => {
-                if obj.contains_key(INSTANCE_REF_SENTINEL) {
-                    return Err(ResolveError::BundleError {
-                        message: format!("reserved member name: {INSTANCE_REF_SENTINEL}"),
-                    });
-                }
-                obj.values().try_for_each(reject_sentinels)
-            }
-            Value::Array(arr) => arr.iter().try_for_each(reject_sentinels),
-            _ => Ok(()),
-        }
-    }
-
     /// Rebuild objects in place so member order is preserved exactly:
     /// instance data must round-trip byte-equivalent (JSON object equality
     /// is unordered, but emitted artifacts and order-sensitive comparators
@@ -751,8 +764,8 @@ fn mask_instance_refs(schema: &mut Value) -> Result<(), ResolveError> {
 
     reject_sentinels(schema)?;
     for_each_schema_object_mut(schema, &mut |obj| {
-        for keyword in INSTANCE_DATA_KEYWORDS {
-            if let Some(v) = obj.get_mut(*keyword) {
+        for (key, v) in obj.iter_mut() {
+            if key != "$ref" && is_non_schema_keyword(key) {
                 rename(v);
             }
         }
@@ -806,7 +819,16 @@ pub(crate) fn for_each_schema_object_mut(
         Value::Object(obj) => {
             f(obj);
             for (key, child) in obj.iter_mut() {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if is_non_schema_keyword(key) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values_mut() {
+                            for_each_schema_object_mut(entry, f);
+                        }
+                    }
+                } else {
                     for_each_schema_object_mut(child, f);
                 }
             }
@@ -836,7 +858,16 @@ fn for_each_own_schema_object_mut(
             }
             f(obj);
             for (key, child) in obj.iter_mut() {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if is_non_schema_keyword(key) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values_mut() {
+                            for_each_own_schema_object_mut(entry, false, f);
+                        }
+                    }
+                } else {
                     for_each_own_schema_object_mut(child, false, f);
                 }
             }
@@ -856,7 +887,16 @@ pub(crate) fn for_each_schema_object(schema: &Value, f: &mut impl FnMut(&Map<Str
         Value::Object(obj) => {
             f(obj);
             for (key, child) in obj {
-                if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                if is_non_schema_keyword(key) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values() {
+                            for_each_schema_object(entry, f);
+                        }
+                    }
+                } else {
                     for_each_schema_object(child, f);
                 }
             }
@@ -910,87 +950,114 @@ fn hoist_ref_siblings(value: &mut Value) {
     });
 }
 
-/// Post-dereference cleanup, one guided walk over schema positions:
-/// - merge single-branch `allOf` conjunctions flat when no keyword conflicts
-///   (a one-branch `allOf` is semantically identical to inlining it);
-/// - drop non-root `$id`/`$schema` from subtrees with no retained `$ref`
-///   (nothing needs their base once materialized; §8.1.1 forbids stray
-///   `$schema`); keep them where a retained cyclic `$ref` still resolves
-///   against that base.
+/// Post-dereference cleanup, children first, over the default-open schema
+/// positions (instance data is never touched).
 ///
-/// Returns whether any schema position at or below this node still carries a
-/// `$ref`, computed bottom-up during the same walk (`$ref`-shaped instance
-/// data does not count).
-fn collapse_and_strip(schema: &mut Value, is_root: bool) -> bool {
-    let Value::Object(_) = schema else {
-        return false;
-    };
-
-    // Children first so nested one-branch allOfs collapse before parents.
-    // Same default-open traversal as the walkers: recurse everywhere except
-    // instance-data subtrees, whose values must survive byte-for-byte.
-    let mut has_ref = false;
-    {
-        let obj = schema.as_object_mut().expect("checked above");
-        for (key, child) in obj.iter_mut() {
-            if !INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
-                has_ref |= collapse_children(child);
+/// `{"allOf": [B], ...S}` is inlined into one object only when every sibling
+/// in `S` is validation-transparent: an annotation keyword (use site wins a
+/// collision, as authors annotate the occurrence) or root identity/dialect,
+/// or a declaration pool absent from (or equal in) `B`. Such a wrapper
+/// evaluates exactly like `B` plus inert keywords, so contextual
+/// `unevaluated*`, `additionalProperties`/`items` adjacency and every
+/// assertion are unchanged. Any assertion- or applicator-bearing sibling keeps
+/// the conjunction: merging even non-colliding constraints is unsound, e.g.
+/// `{"allOf":[{"additionalProperties":false}],"properties":{"x":true}}`
+/// rejects `{"x":1}` but its flattening accepts it.
+fn unwrap_transparent_wrappers(schema: &mut Value) {
+    match schema {
+        Value::Object(obj) => {
+            for (key, child) in obj.iter_mut() {
+                if is_non_schema_keyword(key) {
+                    continue;
+                }
+                if SCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+                    if let Value::Object(entries) = child {
+                        for entry in entries.values_mut() {
+                            unwrap_transparent_wrappers(entry);
+                        }
+                    }
+                } else {
+                    unwrap_transparent_wrappers(child);
+                }
+            }
+            let transparent = match obj.get("allOf") {
+                Some(Value::Array(branches)) if branches.len() == 1 => match &branches[0] {
+                    Value::Object(branch) => {
+                        !branch.is_empty()
+                            && obj.iter().filter(|(k, _)| *k != "allOf").all(|(k, v)| {
+                                is_annotation_keyword(k)
+                                    || (matches!(
+                                        k.as_str(),
+                                        "$id" | "$schema" | "$defs" | "definitions"
+                                    ) && branch.get(k).is_none_or(|b| b == v))
+                            })
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if transparent {
+                let Some(Value::Array(mut branches)) = obj.remove("allOf") else {
+                    unreachable!("checked above");
+                };
+                let Value::Object(branch) = branches.remove(0) else {
+                    unreachable!("checked above");
+                };
+                for (k, v) in branch {
+                    obj.entry(k).or_insert(v);
+                }
             }
         }
+        Value::Array(arr) => arr.iter_mut().for_each(unwrap_transparent_wrappers),
+        _ => {}
     }
-
-    let obj = schema.as_object_mut().expect("checked above");
-    // Merge {"allOf":[X], ...siblings} flat unless a *constraint* genuinely
-    // conflicts. A branch key merges when it is absent from the parent,
-    // equal-valued, or annotation-class (title, description, ucp_* …) —
-    // where the use site wins, matching how authors annotate `$ref`
-    // occurrences. Only conflicting constraints (e.g. two different
-    // `maximum`s) keep the `allOf` conjunction, which is the Draft 2020-12
-    // sibling semantics. The wrapper's own `allOf` key is being consumed,
-    // so a branch-level `allOf` takes its place rather than colliding.
-    let mergeable = match obj.get("allOf") {
-        Some(Value::Array(branches)) if branches.len() == 1 => match &branches[0] {
-            Value::Object(branch) => {
-                !branch.is_empty()
-                    && branch.iter().all(|(k, v)| {
-                        k == "allOf"
-                            || !obj.contains_key(k)
-                            || obj.get(k) == Some(v)
-                            || is_annotation_keyword(k)
-                    })
-            }
-            _ => false,
-        },
-        _ => false,
-    };
-    if mergeable {
-        let Some(Value::Array(mut branches)) = obj.remove("allOf") else {
-            unreachable!("checked above");
-        };
-        let Value::Object(branch) = branches.remove(0) else {
-            unreachable!("checked above");
-        };
-        for (k, v) in branch {
-            obj.entry(k).or_insert(v);
-        }
-    }
-    has_ref |= obj.contains_key("$ref");
-    if !is_root && !has_ref {
-        obj.remove("$id");
-        obj.remove("$schema");
-    }
-    has_ref
 }
 
-/// Recurse [`collapse_and_strip`] through arrays and objects uniformly,
-/// propagating the retained-`$ref` flag upward.
-fn collapse_children(value: &mut Value) -> bool {
-    match value {
-        Value::Object(_) => collapse_and_strip(value, false),
-        Value::Array(arr) => arr
-            .iter_mut()
-            .fold(false, |acc, v| acc | collapse_children(v)),
-        _ => false,
+/// Drop arena slots that no retained `$ref` (outside the arena, or in a live
+/// slot) reaches. Unreachable declarations cannot affect validation, and the
+/// arena key is private to bundling.
+fn prune_arena(schema: &mut Value, arena: &crate::compiler::Arena) {
+    fn collect(value: &Value, prefix: &str, out: &mut Vec<String>) {
+        for_each_schema_object(value, &mut |obj| {
+            if let Some(Value::String(r)) = obj.get("$ref") {
+                if let Some(name) = r.strip_prefix(prefix) {
+                    out.push(name.to_owned());
+                }
+            }
+        });
+    }
+    let Some(definitions) = schema.get_mut("definitions").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(Value::Object(mut slots)) = definitions
+        .remove(&arena.key)
+        .and_then(|mut entry| entry.get_mut("$defs").map(Value::take))
+    else {
+        return;
+    };
+    let prefix = arena.prefix();
+    let mut work = Vec::new();
+    collect(schema, &prefix, &mut work);
+    let mut live = std::collections::HashSet::new();
+    while let Some(name) = work.pop() {
+        if live.insert(name.clone()) {
+            if let Some(slot) = slots.get(&name) {
+                collect(slot, &prefix, &mut work);
+            }
+        }
+    }
+    slots.retain(|name, _| live.contains(name));
+    let definitions = schema
+        .get_mut("definitions")
+        .and_then(Value::as_object_mut)
+        .expect("checked above");
+    if !slots.is_empty() {
+        definitions.insert(arena.key.clone(), serde_json::json!({ "$defs": slots }));
+    } else if definitions.is_empty() && arena.created_definitions {
+        schema
+            .as_object_mut()
+            .expect("object root")
+            .remove("definitions");
     }
 }
 

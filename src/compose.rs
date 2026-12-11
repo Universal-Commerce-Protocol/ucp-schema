@@ -159,13 +159,18 @@ pub fn extract_capabilities_from_profile(
     schema_base: &SchemaBaseConfig,
 ) -> Result<Vec<Capability>, ComposeError> {
     let profile = fetch_profile(profile_url, schema_base)?;
+    capabilities_from_profile(&profile)
+}
+
+/// Parse an already acquired profile without fetching it again.
+pub fn capabilities_from_profile(profile: &Value) -> Result<Vec<Capability>, ComposeError> {
     // Bind every entity the fetched profile declares before composing.
-    verify_bindings(&profile)?;
+    verify_bindings(profile)?;
     let caps = profile
         .get("ucp")
         .and_then(|u| u.get("capabilities"))
         .ok_or_else(|| ComposeError::ProfileFetch {
-            url: profile_url.to_string(),
+            url: "<acquired profile>".to_string(),
             message: "profile missing ucp.capabilities".to_string(),
         })?;
     parse_capabilities_object(caps)
@@ -421,13 +426,21 @@ pub fn compose_schema(
     capabilities: &[Capability],
     schema_base: &SchemaBaseConfig,
 ) -> Result<Value, ComposeError> {
+    let session = RemoteSession::new();
+    compose_schema_with_loader(capabilities, |url| {
+        resolve_schema_url(url, schema_base, &session)
+    })
+}
+
+/// Compose using the runtime algorithm with a caller-owned acquisition boundary.
+/// All authority and active-parent checks run before the first loader call.
+pub fn compose_schema_with_loader(
+    capabilities: &[Capability],
+    mut load: impl FnMut(&str) -> Result<Value, ComposeError>,
+) -> Result<Value, ComposeError> {
     if capabilities.is_empty() {
         return Err(ComposeError::EmptyCapabilities);
     }
-
-    // One session for this composition: capabilities routinely `$ref` the
-    // same base types, and each document must be downloaded at most once.
-    let session = RemoteSession::new();
 
     // Authority binding: a capability's `schema` URL must originate from the
     // namespace authority encoded in its name (spec §Authority Binding). Verify
@@ -488,22 +501,18 @@ pub fn compose_schema(
     // namespace of `{op}_{direction}` shapes. The operation shape, if any, is
     // chosen downstream by `select_operation_schema`.
     if extensions.is_empty() {
-        return resolve_schema_url(&root.schema_url, schema_base, &session).map_err(|e| {
-            ComposeError::SchemaFetch {
-                url: root.schema_url.clone(),
-                message: e.to_string(),
-            }
+        return load(&root.schema_url).map_err(|e| ComposeError::SchemaFetch {
+            url: root.schema_url.clone(),
+            message: e.to_string(),
         });
     }
 
     // Load the root schema to classify the capability (single-object vs
     // container) and, for a container, to seed the per-operation merge with the
     // base's `$defs`.
-    let root_schema = resolve_schema_url(&root.schema_url, schema_base, &session).map_err(|e| {
-        ComposeError::SchemaFetch {
-            url: root.schema_url.clone(),
-            message: e.to_string(),
-        }
+    let root_schema = load(&root.schema_url).map_err(|e| ComposeError::SchemaFetch {
+        url: root.schema_url.clone(),
+        message: e.to_string(),
     })?;
     let container = is_container_schema(&root_schema);
 
@@ -512,13 +521,10 @@ pub fn compose_schema(
     let mut ext_defs = Vec::new();
 
     for ext in &extensions {
-        let ext_schema =
-            resolve_schema_url(&ext.schema_url, schema_base, &session).map_err(|e| {
-                ComposeError::SchemaFetch {
-                    url: ext.schema_url.clone(),
-                    message: e.to_string(),
-                }
-            })?;
+        let ext_schema = load(&ext.schema_url).map_err(|e| ComposeError::SchemaFetch {
+            url: ext.schema_url.clone(),
+            message: e.to_string(),
+        })?;
 
         // Check version constraints: if requires is declared and violated, fail.
         // No requires = backwards compat (composer asserts compatibility).
