@@ -129,7 +129,7 @@ impl AcquisitionPolicy {
         }
         self.mirrors.push((prefix, local));
         self.mirrors
-            .sort_by(|a, b| b.0.path().len().cmp(&a.0.path().len()));
+            .sort_by_key(|a| std::cmp::Reverse(a.0.path().len()));
         Ok(self)
     }
 
