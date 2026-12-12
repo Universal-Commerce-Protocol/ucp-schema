@@ -169,3 +169,37 @@ pub(crate) fn admitted_profile_capabilities(
     }
     Ok(caps)
 }
+
+/// Admit all MCP service bindings in a profile before acquiring any service
+/// document, enforcing namespace authority on both raw and resolved effective URLs.
+pub(crate) fn admitted_profile_mcp_services(
+    profile: &AcquiredDocument,
+) -> Result<Vec<String>, LinkError> {
+    let ucp = profile.value().get("ucp").unwrap_or(profile.value());
+    let services_obj = ucp["services"]
+        .as_object()
+        .ok_or_else(|| error("profile services missing"))?;
+    let mut mcp_sources = Vec::new();
+    for (service_name, entry) in services_obj {
+        let entries = entry
+            .as_array()
+            .map(|a| a.iter().collect::<Vec<_>>())
+            .unwrap_or_else(|| vec![entry]);
+        for binding in entries {
+            if let Some(source) = binding.get("schema").and_then(serde_json::Value::as_str) {
+                admit_binding(service_name, source)?;
+                let effective = Acquirer::relative_uri(profile, source)?;
+                admit_binding(service_name, effective.as_str())?;
+                if binding["transport"] == "mcp" {
+                    mcp_sources.push(source.to_owned());
+                }
+            } else if binding["transport"] == "mcp" {
+                return Err(error("MCP service schema missing"));
+            }
+        }
+    }
+    if mcp_sources.is_empty() {
+        return Err(error("profile has no MCP services"));
+    }
+    Ok(mcp_sources)
+}
