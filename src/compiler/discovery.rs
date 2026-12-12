@@ -13,6 +13,12 @@ fn activations(
     caps: Vec<Capability>,
     sources: BTreeMap<String, AcquiredDocument>,
 ) -> Result<Vec<Activation>, LinkError> {
+    let mut unique_names = BTreeSet::new();
+    for cap in &caps {
+        if !unique_names.insert(&cap.name) {
+            return Err(error(format!("duplicate capability {}", cap.name)));
+        }
+    }
     let mut result = Vec::new();
     let mut admitted = BTreeSet::new();
     for root in caps.iter().filter(|c| c.extends.is_none()) {
@@ -98,14 +104,7 @@ pub fn discover_directory(
         &[vertical, "common"]
     };
     for section in sections {
-        let mut paths = Vec::new();
-        for entry in std::fs::read_dir(directory.join("schemas").join(section)).map_err(error)? {
-            let path = entry.map_err(error)?.path();
-            if path.extension().is_some_and(|e| e == "json") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
+        let paths = acquirer.list_json_files(&directory.join("schemas").join(section))?;
         for path in paths {
             let doc = acquirer.acquire(path.to_str().ok_or_else(|| error("non UTF-8 path"))?)?;
             let Some(name) = doc.value()["name"].as_str() else {

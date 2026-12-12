@@ -579,4 +579,30 @@ fn f06_invalid_and_unsupported_are_errors_not_identity_fallbacks() {
     let reordered_res = compact_mcp_schema(&reordered_dup, CompactOptions::default()).unwrap();
     assert_eq!(reordered_res.disposition, CompactDisposition::Compacted);
     assert!(reordered_res.schema.get("$defs").is_some());
+
+    // Item #9: Enclosing repeated parent subtree wins over a smaller nested child
+    // subtree that sorts lexicographically earlier (`"aaa"` < `"zzz"`).
+    let inner_child = json!({
+        "aaa": "child_desc ".repeat(6),
+        "type": "string"
+    });
+    let outer_parent = json!({
+        "zzz": "parent_desc ".repeat(16),
+        "type": "object",
+        "properties": { "leaf": inner_child }
+    });
+    let nested_dup = json!({
+        "type": "object",
+        "properties": {
+            "first": outer_parent.clone(),
+            "second": outer_parent.clone()
+        }
+    });
+    let nested_res = compact_mcp_schema(&nested_dup, CompactOptions::default()).unwrap();
+    assert_eq!(nested_res.disposition, CompactDisposition::Compacted);
+    assert_eq!(
+        nested_res.schema["$defs"]["c0"], outer_parent,
+        "max-savings selection must hoist the larger enclosing parent rather than only inner_child: {}",
+        nested_res.schema
+    );
 }

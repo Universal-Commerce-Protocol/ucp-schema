@@ -68,6 +68,70 @@ pub fn load_schema_str(content: &str) -> Result<Value, ResolveError> {
     serde_json::from_str(content).map_err(|source| ResolveError::InvalidJson { source })
 }
 
+/// Classified remote HTTP fetch failure so callers can distinguish confirmed
+/// HTTP 404/410 absence from transport, TLS, 5xx, or invalid-JSON failures.
+pub(crate) enum RemoteFetchError {
+    #[cfg(feature = "remote")]
+    AbsentStatus(ResolveError),
+    Other(ResolveError),
+}
+
+#[cfg(feature = "remote")]
+impl RemoteFetchError {
+    pub(crate) fn into_resolve_error(self) -> ResolveError {
+        match self {
+            Self::AbsentStatus(e) | Self::Other(e) => e,
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+pub(crate) fn fetch_remote_schema(url: &str) -> Result<Value, RemoteFetchError> {
+    let client = http_client().map_err(|source| {
+        RemoteFetchError::Other(ResolveError::NetworkError {
+            url: url.to_string(),
+            source,
+        })
+    })?;
+
+    let response = client.get(url).send().map_err(|source| {
+        RemoteFetchError::Other(ResolveError::NetworkError {
+            url: url.to_string(),
+            source,
+        })
+    })?;
+
+    let status = response.status();
+    let response = response.error_for_status().map_err(|source| {
+        let err = ResolveError::NetworkError {
+            url: url.to_string(),
+            source,
+        };
+        if matches!(status.as_u16(), 404 | 410) {
+            RemoteFetchError::AbsentStatus(err)
+        } else {
+            RemoteFetchError::Other(err)
+        }
+    })?;
+
+    let body = response.bytes().map_err(|source| {
+        RemoteFetchError::Other(ResolveError::NetworkError {
+            url: url.to_string(),
+            source,
+        })
+    })?;
+
+    serde_json::from_slice(&body)
+        .map_err(|source| RemoteFetchError::Other(ResolveError::InvalidJson { source }))
+}
+
+#[cfg(not(feature = "remote"))]
+pub(crate) fn fetch_remote_schema(url: &str) -> Result<Value, RemoteFetchError> {
+    Err(RemoteFetchError::Other(ResolveError::BundleError {
+        message: format!("HTTP fetching requires 'remote' feature: {url}"),
+    }))
+}
+
 /// Load a schema from an HTTP/HTTPS URL.
 ///
 /// Requires the `remote` feature (enabled by default).
@@ -78,33 +142,7 @@ pub fn load_schema_str(content: &str) -> Result<Value, ResolveError> {
 /// or `ResolveError::InvalidJson` if the response isn't valid JSON.
 #[cfg(feature = "remote")]
 pub fn load_schema_url(url: &str) -> Result<Value, ResolveError> {
-    let client = http_client().map_err(|source| ResolveError::NetworkError {
-        url: url.to_string(),
-        source,
-    })?;
-
-    let response = client
-        .get(url)
-        .send()
-        .map_err(|source| ResolveError::NetworkError {
-            url: url.to_string(),
-            source,
-        })?;
-
-    // Check for HTTP errors before parsing
-    let response = response
-        .error_for_status()
-        .map_err(|source| ResolveError::NetworkError {
-            url: url.to_string(),
-            source,
-        })?;
-
-    response
-        .json()
-        .map_err(|source| ResolveError::NetworkError {
-            url: url.to_string(),
-            source,
-        })
+    fetch_remote_schema(url).map_err(RemoteFetchError::into_resolve_error)
 }
 
 /// Check if a string looks like an HTTP(S) URL (`http://` or `https://`,
@@ -657,7 +695,7 @@ pub(crate) fn bundle_pre_crawled(
         reject_sentinels(doc)?;
     }
     let relocated = crate::compiler::relocate_with_aliases(schema, &base_uri, resources, aliases)
-        .map_err(|e| bundle_error(format!("failed to bundle schema: {e}")))?;
+        .map_err(|e| bundle_error(e.to_string()))?;
     let mut work = relocated.document;
     prepare_document(&mut work)?;
     let mut flat = jsonschema::options()
@@ -665,7 +703,7 @@ pub(crate) fn bundle_pre_crawled(
         .with_retriever(ClosedPipeline)
         .dereference(&work)
         .map_err(|e| ResolveError::BundleError {
-            message: format!("failed to bundle schema: {e}"),
+            message: e.to_string(),
         })?;
 
     unwrap_transparent_wrappers(&mut flat);
@@ -916,8 +954,10 @@ pub(crate) fn for_each_schema_object(schema: &Value, f: &mut impl FnMut(&Map<Str
 /// `dereference` replaces the carrying object with the target, dropping
 /// siblings (43 `ucp_*` annotations ride as `$ref` siblings in the UCP
 /// corpus alone). Hoisting makes the conjunction structural before
-/// dereference; `collapse_and_strip` re-merges afterwards. Only schema
-/// positions are visited: `$ref`-shaped instance data stays untouched.
+/// dereference; `unwrap_transparent_wrappers` later unwraps pure
+/// annotation/declaration wrappers while keeping assertion-bearing
+/// conjunctions isolated. Only schema positions are visited: `$ref`-shaped
+/// instance data stays untouched.
 fn hoist_ref_siblings(value: &mut Value) {
     for_each_schema_object_mut(value, &mut |obj| {
         let has_ref = matches!(obj.get("$ref"), Some(Value::String(_)));

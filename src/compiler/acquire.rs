@@ -23,22 +23,16 @@ pub(crate) enum Origin {
     Http,
 }
 
-/// Normalize HTTP(S) URLs at policy registration and acquisition entry: strip a
-/// single trailing DNS root dot (`https://ucp.dev./...` -> `https://ucp.dev/...`)
-/// to match `namespace::validate_binding`, and reject empty/synthetic `.invalid`
-/// hosts.
+/// Normalize HTTP(S) URLs at policy registration, acquisition entry, and
+/// canonical key indexing: strip a single trailing DNS root dot
+/// (`https://ucp.dev./...` -> `https://ucp.dev/...`) to match
+/// `namespace::validate_binding` and reject empty hosts.
 pub(crate) fn normalize_http_url(url: &mut Url) -> Result<(), LinkError> {
     match url.host() {
         Some(Host::Domain(domain)) => {
             let trimmed = domain.strip_suffix('.').unwrap_or(domain);
             if trimmed.is_empty() {
                 return Err(error(format!("invalid empty host in URL: {url}")));
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if lower == SYNTHETIC_HOST || lower.ends_with(&format!(".{SYNTHETIC_HOST}")) {
-                return Err(error(format!(
-                    "access denied: synthetic internal URI cannot be retrieved: {url}"
-                )));
             }
             if trimmed.len() != domain.len() {
                 let owned = trimmed.to_owned();
@@ -49,6 +43,21 @@ pub(crate) fn normalize_http_url(url: &mut Url) -> Result<(), LinkError> {
         Some(_) => Ok(()),
         None => Err(error(format!("HTTP(S) URL missing host: {url}"))),
     }
+}
+
+fn reject_synthetic_host(url: &Url) -> Result<(), LinkError> {
+    if let Some(Host::Domain(domain)) = url.host() {
+        let lower = domain
+            .strip_suffix('.')
+            .unwrap_or(domain)
+            .to_ascii_lowercase();
+        if lower == SYNTHETIC_HOST || lower.ends_with(&format!(".{SYNTHETIC_HOST}")) {
+            return Err(error(format!(
+                "access denied: synthetic internal URI cannot be retrieved: {url}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// An explicit retrieval policy. Empty roots deny all file access; network
@@ -109,6 +118,7 @@ impl AcquisitionPolicy {
             return Err(error("mirror requires an HTTP(S) origin/path prefix"));
         }
         normalize_http_url(&mut prefix)?;
+        reject_synthetic_host(&prefix)?;
         let path = format!("{}/", prefix.path().trim_end_matches('/'));
         prefix.set_path(&path);
         let local = local.canonicalize().map_err(error)?;
@@ -195,12 +205,13 @@ enum PhysicalId {
 }
 
 /// Owned, cached source with a private canonical physical identity, origin
-/// authority class, and separate logical base.
+/// authority class, exact retrieval URI, and effective schema base identity.
 #[derive(Clone, Debug)]
 pub struct AcquiredDocument {
     id: PhysicalId,
     origin: Origin,
     logical_uri: String,
+    effective_id: String,
     value: Value,
 }
 impl AcquiredDocument {
@@ -209,9 +220,8 @@ impl AcquiredDocument {
         self.id == other.id
     }
 
-    /// Parsed bytes may be shared by physical identity; resolved graphs may
-    /// only be reused when both the logical resolution base and outgoing
-    /// authority origin agree.
+    /// Strict acquisition-provenance equality: physical identity, origin class,
+    /// and exact retrieval URI must all match.
     pub(crate) fn same_resolution(&self, other: &Self) -> bool {
         self.same_resource(other)
             && self.origin == other.origin
@@ -344,6 +354,7 @@ impl Acquirer {
                                 )));
                             }
                             normalize_http_url(&mut url)?;
+                            reject_synthetic_host(&url)?;
                             match self.policy.map_url(&url) {
                                 Mapping::Local(path) => {
                                     (PhysicalId::Local(path), Origin::Http, url.to_string())
@@ -392,14 +403,55 @@ impl Acquirer {
         origin: Origin,
         logical_uri: String,
     ) -> Result<AcquiredDocument, LinkError> {
-        let cached = self.cache.lock().map_err(error)?.docs.get(&id).cloned();
+        self.load_resolved_for_crawl(id, origin, logical_uri)
+            .map_err(EdgeError::into_link_error)
+    }
+
+    /// Two-phase fetch -> admit: only confirmed HTTP 404/410 absence maps to
+    /// `EdgeError::MissingResource`; transport/TLS/5xx failures, invalid JSON,
+    /// `file:` reference violations, and `$id` claim conflicts are `Terminal`.
+    fn load_resolved_for_crawl(
+        &self,
+        id: PhysicalId,
+        origin: Origin,
+        logical_uri: String,
+    ) -> Result<AcquiredDocument, EdgeError> {
+        let cached = self
+            .cache
+            .lock()
+            .map_err(|e| EdgeError::Terminal(error(e)))?
+            .docs
+            .get(&id)
+            .cloned();
         let candidate = match cached {
             Some(v) => v,
             None => match &id {
-                PhysicalId::Local(path) => crate::loader::load_schema(path).map_err(error)?,
-                PhysicalId::Remote(url) => crate::loader::load_schema_auto(url).map_err(error)?,
+                PhysicalId::Local(path) => {
+                    crate::loader::load_schema(path).map_err(|e| EdgeError::Terminal(error(e)))?
+                }
+                PhysicalId::Remote(url) => match crate::loader::fetch_remote_schema(url) {
+                    Ok(v) => v,
+                    #[cfg(feature = "remote")]
+                    Err(crate::loader::RemoteFetchError::AbsentStatus(e)) => {
+                        return Err(EdgeError::MissingResource(error(e)))
+                    }
+                    Err(crate::loader::RemoteFetchError::Other(e)) => {
+                        return Err(EdgeError::Terminal(error(e)))
+                    }
+                },
             },
         };
+        self.admit_resolved(id, origin, logical_uri, candidate)
+            .map_err(EdgeError::Terminal)
+    }
+
+    fn admit_resolved(
+        &self,
+        id: PhysicalId,
+        origin: Origin,
+        logical_uri: String,
+        candidate: Value,
+    ) -> Result<AcquiredDocument, LinkError> {
         if origin == Origin::Http {
             reject_http_file_references(&candidate)?;
         }
@@ -410,7 +462,8 @@ impl Acquirer {
         if origin == Origin::Http {
             reject_http_file_references(&winning)?;
         }
-        let claim = super::canonical_identity(&winning, &logical_uri)?;
+        let raw_claim = super::canonical_identity(&winning, &logical_uri)?;
+        let claim = normalize_uri_key(&raw_claim)?;
         if cache.claims.get(&claim).is_some_and(|first| first != &id) {
             return Err(error(format!(
                 "distinct sources claim logical identity {claim}"
@@ -420,13 +473,36 @@ impl Acquirer {
             .docs
             .entry(id.clone())
             .or_insert_with(|| winning.clone());
-        cache.claims.insert(claim, id.clone());
+        cache.claims.insert(claim.clone(), id.clone());
         Ok(AcquiredDocument {
             id,
             origin,
             logical_uri,
+            effective_id: claim,
             value: winning,
         })
+    }
+
+    /// Enumerate `.json` files in an authorized directory inside `policy.roots`
+    /// in deterministic sorted order. Fails closed if `directory` is outside
+    /// `policy.roots`, missing, or not a directory.
+    pub(crate) fn list_json_files(&self, directory: &Path) -> Result<Vec<PathBuf>, LinkError> {
+        let canonical = self.local_path(directory)?;
+        if !canonical.is_dir() {
+            return Err(error(format!(
+                "access denied: not a directory: {}",
+                directory.display()
+            )));
+        }
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(&canonical).map_err(error)? {
+            let path = entry.map_err(error)?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        Ok(paths)
     }
 
     fn local_path(&self, path: &Path) -> Result<PathBuf, LinkError> {
@@ -472,11 +548,9 @@ impl Acquirer {
                     };
                     cur = parent;
                 }
-                let ok_in_root = std::fs::symlink_metadata(cur)
-                    .ok()
-                    .filter(|m| !m.file_type().is_symlink())
-                    .and_then(|_| cur.canonicalize().ok())
-                    .is_some_and(|canon| self.policy.roots.iter().any(|r| canon.starts_with(r)));
+                let ok_in_root = cur
+                    .canonicalize()
+                    .is_ok_and(|canon| self.policy.roots.iter().any(|r| canon.starts_with(r)));
                 let err = error(format!("access denied: {}: {e}", path.display()));
                 if ok_in_root {
                     Err(EdgeError::MissingResource(err))
@@ -599,6 +673,7 @@ impl Acquirer {
                     ))));
                 }
                 normalize_http_url(&mut url).map_err(EdgeError::Terminal)?;
+                reject_synthetic_host(&url).map_err(EdgeError::Terminal)?;
                 match self.policy.map_url_detailed(&url) {
                     CrawlMapping::Local(path) => self
                         .load_resolved(PhysicalId::Local(path), Origin::Http, url.to_string())
@@ -618,8 +693,11 @@ impl Acquirer {
                         }
                         if self.policy.remote {
                             let u = url.to_string();
-                            self.load_resolved(PhysicalId::Remote(u.clone()), Origin::Http, u)
-                                .map_err(EdgeError::MissingResource)
+                            self.load_resolved_for_crawl(
+                                PhysicalId::Remote(u.clone()),
+                                Origin::Http,
+                                u,
+                            )
                         } else {
                             Err(EdgeError::MissingResource(error(format!(
                                 "access denied: remote retrieval disabled: {url}"
@@ -706,27 +784,37 @@ impl Acquirer {
             receipt.0.push(root_authority.clone());
         }
         let root_identity = super::canonical_identity(&root_value, &root_base)?;
-        let (root_refs, root_ids) = super::external_references(&root_value, &root_base)?;
-        // Track strictly embedded subresource `$id`s (plus seeded owners) separately
-        // from standalone retrieved documents (`by_uri`) so a deferred missing/denied
-        // edge is NEVER forgiven when another branch retrieves that URI as a standalone file.
-        let mut embedded_ids: HashSet<String> = root_ids
-            .into_iter()
-            .filter(|id| id != &root_base && id != &root_identity)
-            .collect();
-        let mut root_self_uris: HashSet<String> = HashSet::new();
-        let mut by_uri: HashMap<String, (String, AcquiredDocument)> = HashMap::new();
+        let root_identity_norm = normalize_uri_key(&root_identity)?;
+        // Track strictly embedded subresource `$id`s (normalized -> raw declared `$id`)
+        // separately from standalone retrieved documents (`by_uri`) so a deferred
+        // missing edge is NEVER forgiven when another branch retrieves that URI
+        // as a standalone file, while normalized spellings (e.g. trailing DNS dot)
+        // receive aliases to the declared embedded `$id`.
+        let mut embedded_ids: HashMap<String, String> = HashMap::new();
+        let mut seeded_self_uris: HashMap<String, (String, String)> = HashMap::new();
+        let mut by_uri: HashMap<String, (String, String, AcquiredDocument)> = HashMap::new();
         let mut claimed: HashMap<String, (PhysicalId, String)> = HashMap::new();
+        let mut aliases: Vec<(String, String)> = Vec::new();
+
         if seeded.is_empty() {
-            root_self_uris.insert(root_base.clone());
-            root_self_uris.insert(root_identity.clone());
+            let entry = (root_base.clone(), root_identity.clone());
+            seeded_self_uris.insert(root_base.clone(), entry.clone());
+            seeded_self_uris.insert(root_identity.clone(), entry.clone());
+            seeded_self_uris.insert(root_identity_norm.clone(), entry);
             claimed.insert(
-                root_identity,
+                root_identity_norm.clone(),
                 (root_authority.id.clone(), root_base.clone()),
             );
         }
+        let root_external_refs = collect_document_external_refs(
+            &root_value,
+            &root_base,
+            &root_authority.id,
+            &mut claimed,
+            &mut embedded_ids,
+            &mut aliases,
+        )?;
         let mut resources: Vec<(String, Value)> = Vec::new();
-        let mut aliases: Vec<(String, String)> = Vec::new();
         let mut deferred_missing: Vec<(String, String, LinkError)> = Vec::new();
         let mut queue: VecDeque<(AcquiredDocument, Vec<String>)> = VecDeque::new();
 
@@ -738,42 +826,52 @@ impl Acquirer {
             } else {
                 root_authority.logical_uri.clone()
             },
+            effective_id: if seeded.is_empty() {
+                root_identity_norm
+            } else {
+                root_authority.effective_id.clone()
+            },
             value: root_authority.value.clone(),
         };
-        queue.push_back((root_carrier, dedup_refs(root_refs)));
+        queue.push_back((root_carrier, root_external_refs));
 
         for doc in seeded {
-            let identity = super::canonical_identity(&doc.value, &doc.logical_uri)?;
+            let raw_identity = super::canonical_identity(&doc.value, &doc.logical_uri)?;
+            let identity = normalize_uri_key(&raw_identity)?;
+            let entry = (doc.logical_uri.clone(), raw_identity.clone());
+            seeded_self_uris.insert(doc.logical_uri.clone(), entry.clone());
+            seeded_self_uris.insert(raw_identity, entry.clone());
+            seeded_self_uris.insert(identity.clone(), entry);
             claimed.insert(identity.clone(), (doc.id.clone(), doc.logical_uri.clone()));
-            let (refs, ids) = super::external_references(&doc.value, &doc.logical_uri)?;
-            for id in ids {
-                if id != doc.logical_uri && id != identity {
-                    embedded_ids.insert(id);
-                }
-            }
-            by_uri.insert(
-                doc.logical_uri.clone(),
-                (doc.logical_uri.clone(), doc.clone()),
-            );
-            by_uri.insert(identity, (doc.logical_uri.clone(), doc.clone()));
+            let refs = collect_document_external_refs(
+                &doc.value,
+                &doc.logical_uri,
+                &doc.id,
+                &mut claimed,
+                &mut embedded_ids,
+                &mut aliases,
+            )?;
+            let node = (doc.logical_uri.clone(), identity.clone(), doc.clone());
+            by_uri.insert(doc.logical_uri.clone(), node.clone());
+            by_uri.insert(identity, node);
             resources.push((doc.logical_uri.clone(), doc.value.clone()));
             if collect_receipt && !receipt.0.iter().any(|d| d.same_resolution(doc)) {
                 receipt.0.push(doc.clone());
             }
-            queue.push_back((doc.clone(), dedup_refs(refs)));
+            queue.push_back((doc.clone(), refs));
         }
 
         while let Some((parent, refs)) = queue.pop_front() {
             for raw_uri in refs {
-                let normalized_key = match Url::parse(&raw_uri) {
-                    Ok(mut u) if matches!(u.scheme(), "http" | "https") => {
-                        u.set_fragment(None);
-                        normalize_http_url(&mut u)?;
-                        u.to_string()
+                let normalized_key = normalize_uri_key(&raw_uri)?;
+                if let Some((primary_uri, raw_identity)) = seeded_self_uris
+                    .get(&raw_uri)
+                    .or_else(|| seeded_self_uris.get(&normalized_key))
+                    .cloned()
+                {
+                    if raw_uri != primary_uri && raw_uri != raw_identity {
+                        push_unique_alias(&mut aliases, raw_uri, primary_uri);
                     }
-                    _ => raw_uri.clone(),
-                };
-                if root_self_uris.contains(&raw_uri) || root_self_uris.contains(&normalized_key) {
                     continue;
                 }
                 let doc = match self.acquire_crawled_edge(&parent, &raw_uri) {
@@ -784,49 +882,60 @@ impl Acquirer {
                         continue;
                     }
                 };
-                if let Some((primary_uri, existing)) = by_uri
+                let node_identity =
+                    normalize_uri_key(&super::canonical_identity(&doc.value, &raw_uri)?)?;
+                if let Some((primary_uri, existing_identity, existing)) = by_uri
                     .get(&raw_uri)
                     .or_else(|| by_uri.get(&normalized_key))
-                    .or_else(|| by_uri.get(&doc.logical_uri))
+                    .or_else(|| by_uri.get(&node_identity))
                     .cloned()
                 {
-                    if !doc.same_resolution(&existing) {
+                    if doc.id != existing.id
+                        || doc.origin != existing.origin
+                        || node_identity != existing_identity
+                    {
                         return Err(error(format!(
                             "conflicting resolution contexts across references for {raw_uri}"
                         )));
                     }
-                    if raw_uri != primary_uri {
-                        aliases.push((raw_uri.clone(), primary_uri.clone()));
+                    if collect_receipt && !receipt.0.iter().any(|d| d.same_resolution(&doc)) {
+                        receipt.0.push(doc.clone());
                     }
-                    by_uri.entry(raw_uri).or_insert((primary_uri, existing));
+                    if raw_uri != primary_uri {
+                        push_unique_alias(&mut aliases, raw_uri.clone(), primary_uri.clone());
+                    }
+                    let node = (primary_uri, existing_identity, existing);
+                    by_uri.entry(raw_uri).or_insert_with(|| node.clone());
+                    by_uri.entry(normalized_key).or_insert(node);
                     continue;
                 }
-                let identity = super::canonical_identity(&doc.value, &raw_uri)?;
-                if let Some((first_id, first_uri)) = claimed.get(&identity) {
+                if let Some((first_id, first_uri)) = claimed.get(&node_identity) {
                     if first_id != &doc.id {
                         return Err(error(format!(
-                            "distinct schema documents claim the same canonical $id {identity}: {first_uri} and {raw_uri}"
+                            "distinct schema documents claim the same canonical $id {node_identity}: {first_uri} and {raw_uri}"
                         )));
                     }
                 } else {
-                    claimed.insert(identity.clone(), (doc.id.clone(), raw_uri.clone()));
+                    claimed.insert(node_identity.clone(), (doc.id.clone(), raw_uri.clone()));
                 }
-                let (child_refs, child_ids) = super::external_references(&doc.value, &raw_uri)?;
-                for cid in child_ids {
-                    if cid != raw_uri && cid != doc.logical_uri && cid != identity {
-                        embedded_ids.insert(cid);
-                    }
-                }
+                let child_refs = collect_document_external_refs(
+                    &doc.value,
+                    &raw_uri,
+                    &doc.id,
+                    &mut claimed,
+                    &mut embedded_ids,
+                    &mut aliases,
+                )?;
                 let primary = raw_uri.clone();
-                by_uri.insert(raw_uri.clone(), (primary.clone(), doc.clone()));
-                by_uri.insert(normalized_key, (primary.clone(), doc.clone()));
-                by_uri.insert(doc.logical_uri.clone(), (primary.clone(), doc.clone()));
-                by_uri.insert(identity, (primary, doc.clone()));
+                let node = (primary, node_identity.clone(), doc.clone());
+                by_uri.insert(raw_uri.clone(), node.clone());
+                by_uri.insert(normalized_key, node.clone());
+                by_uri.insert(node_identity, node);
                 if collect_receipt && !receipt.0.iter().any(|d| d.same_resolution(&doc)) {
                     receipt.0.push(doc.clone());
                 }
                 resources.push((raw_uri, doc.value.clone()));
-                queue.push_back((doc, dedup_refs(child_refs)));
+                queue.push_back((doc, child_refs));
             }
         }
 
@@ -837,15 +946,85 @@ impl Acquirer {
                 return Err(err);
             }
             // Otherwise allow ONLY when satisfied by a genuine embedded `$id`
-            // inside an acquired document.
-            if !embedded_ids.contains(&raw_uri) && !embedded_ids.contains(&normalized_key) {
+            // inside an acquired document, aliasing normalized spellings if needed.
+            let Some(owner_id) = embedded_ids
+                .get(&raw_uri)
+                .or_else(|| embedded_ids.get(&normalized_key))
+                .cloned()
+            else {
                 return Err(err);
+            };
+            if raw_uri != owner_id {
+                push_unique_alias(&mut aliases, raw_uri, owner_id);
             }
         }
 
         crate::loader::bundle_pre_crawled(&mut root_value, root_base, resources, aliases)
             .map_err(error)?;
         Ok((root_value, receipt))
+    }
+}
+
+fn collect_document_external_refs(
+    value: &Value,
+    retrieval_uri: &str,
+    physical_id: &PhysicalId,
+    claimed: &mut HashMap<String, (PhysicalId, String)>,
+    embedded_ids: &mut HashMap<String, String>,
+    aliases: &mut Vec<(String, String)>,
+) -> Result<Vec<String>, LinkError> {
+    let doc_identity = super::canonical_identity(value, retrieval_uri)?;
+    let doc_identity_norm = normalize_uri_key(&doc_identity)?;
+    let (refs, ids) = super::external_references(value, retrieval_uri)?;
+    let mut own_embedded_norm: HashMap<String, String> = HashMap::new();
+    for id in ids {
+        let id_norm = normalize_uri_key(&id)?;
+        if id != retrieval_uri && id != doc_identity && id_norm != doc_identity_norm {
+            if let Some((first_id, first_uri)) = claimed.get(&id_norm) {
+                if first_id != physical_id {
+                    return Err(error(format!(
+                        "distinct schema documents claim the same canonical $id {id_norm}: {first_uri} and {retrieval_uri}"
+                    )));
+                }
+            } else {
+                claimed.insert(
+                    id_norm.clone(),
+                    (physical_id.clone(), retrieval_uri.to_owned()),
+                );
+            }
+            own_embedded_norm.insert(id_norm.clone(), id.clone());
+            embedded_ids.entry(id_norm).or_insert_with(|| id.clone());
+            embedded_ids.entry(id.clone()).or_insert(id);
+        }
+    }
+    let mut external = Vec::new();
+    for raw_ref in dedup_refs(refs) {
+        let ref_norm = normalize_uri_key(&raw_ref)?;
+        if let Some(owner_id) = own_embedded_norm.get(&ref_norm) {
+            if &raw_ref != owner_id {
+                push_unique_alias(aliases, raw_ref, owner_id.clone());
+            }
+            continue;
+        }
+        external.push(raw_ref);
+    }
+    Ok(external)
+}
+
+fn normalize_uri_key(raw_uri: &str) -> Result<String, LinkError> {
+    match Url::parse(raw_uri) {
+        Ok(mut u) if matches!(u.scheme(), "http" | "https") => {
+            u.set_fragment(None);
+            normalize_http_url(&mut u)?;
+            Ok(u.to_string())
+        }
+        _ => Ok(raw_uri.to_owned()),
+    }
+}
+
+fn push_unique_alias(aliases: &mut Vec<(String, String)>, alias: String, primary: String) {
+    if alias != primary && !aliases.iter().any(|(a, _)| a == &alias) {
+        aliases.push((alias, primary));
     }
 }
 

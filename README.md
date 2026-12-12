@@ -627,6 +627,15 @@ $ ucp-schema resolve response.json --op read --schema-local-base ./schemas --ver
 
 Verbose output goes to stderr; JSON output on stdout is unaffected.
 
+### `export` — Link a self-contained schema into document-local `$defs`
+
+Rewrites an already self-contained local Draft 2020-12 JSON Schema (e.g. from `resolve --bundle` or a container document) so all reachable references use document-local `#/$defs/*` pointers, without performing external I/O or UCP annotation resolution:
+
+```bash
+ucp-schema export resolved.json -o exported.json --pretty
+ucp-schema export mcp.openrpc.json --schema-pointer /components/schemas/Checkout -o checkout.json
+```
+
 ## More Information
 
 See [FAQ.md](./FAQ.md) for common questions about validator behavior, design decisions, and edge cases.

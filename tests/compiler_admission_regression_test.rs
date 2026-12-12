@@ -402,3 +402,90 @@ fn uppercase_schemes_and_forged_file_sources_are_rejected() {
         "HTTPS schema_url must never bind to a file: AcquiredDocument"
     );
 }
+
+#[test]
+fn discover_directory_rejects_outside_roots_and_duplicate_root_capabilities_and_preserves_error_context(
+) {
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir_all(outside.path().join("schemas/shopping")).unwrap();
+    fs::create_dir_all(outside.path().join("schemas/common")).unwrap();
+
+    // 1. Blocking #5: `discover_directory` on an empty directory outside `policy.roots` fails closed.
+    let acq = Acquirer::new(AcquisitionPolicy::new([allowed.path().into()], false).unwrap());
+    let outside_err =
+        ucp_schema::compiler::discover_directory(&acq, outside.path(), "shopping", &[], &[])
+            .err()
+            .expect("empty outside-roots directory must be denied")
+            .to_string();
+    assert!(outside_err.contains("access denied"), "{outside_err}");
+
+    // 2. Blocking #4: Duplicate root capability names across `<vertical>` and `common` fail closed.
+    fs::create_dir_all(allowed.path().join("schemas/shopping")).unwrap();
+    fs::create_dir_all(allowed.path().join("schemas/common")).unwrap();
+    save(
+        &allowed.path().join("schemas/shopping"),
+        "a.json",
+        json!({"name": "dev.ucp.shopping.checkout", "type": "object"}),
+    );
+    save(
+        &allowed.path().join("schemas/common"),
+        "b.json",
+        json!({"name": "dev.ucp.shopping.checkout", "type": "object"}),
+    );
+    let dup_err =
+        ucp_schema::compiler::discover_directory(&acq, allowed.path(), "shopping", &[], &[])
+            .err()
+            .expect("duplicate root capability across vertical and common must fail")
+            .to_string();
+    assert!(dup_err.contains("duplicate capability"), "{dup_err}");
+
+    // 3. Items #6–#8: `extract_capabilities_from_profile` preserves `profile_url`, and
+    // `compile_activation` / `bundle_refs` do not double-prefix fetch/bundle errors.
+    let bad_profile = allowed.path().join("no_caps_profile.json");
+    save(allowed.path(), "no_caps_profile.json", json!({"ucp": {}}));
+    let prof_err = ucp_schema::extract_capabilities_from_profile(
+        bad_profile.to_str().unwrap(),
+        &ucp_schema::SchemaBaseConfig::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        prof_err.contains(bad_profile.to_str().unwrap()),
+        "expected profile path in error, got: {prof_err}"
+    );
+
+    let fetch_err = ucp_schema::compiler::compile_activation(
+        &acq,
+        &[Capability {
+            name: "dev.test.missing".into(),
+            version: "2026-01-01".into(),
+            schema_url: allowed
+                .path()
+                .join("does_not_exist.json")
+                .to_str()
+                .unwrap()
+                .into(),
+            extends: None,
+        }],
+        "missing",
+        &options(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        fetch_err.matches("failed to fetch schema").count(),
+        1,
+        "double SchemaFetch prefix: {fetch_err}"
+    );
+
+    let mut broken_bundle = json!({"$ref": "missing_child.json"});
+    let bundle_err = ucp_schema::bundle_refs(&mut broken_bundle, allowed.path())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        bundle_err.matches("failed to bundle schema").count(),
+        1,
+        "double BundleError prefix: {bundle_err}"
+    );
+}

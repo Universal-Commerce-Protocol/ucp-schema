@@ -852,3 +852,411 @@ fn remote_child_cannot_launder_local_id_relocation_and_allof_order_agrees() {
         );
     }
 }
+
+#[test]
+fn local_absolute_http_id_mutual_bundle_selection_both_orders_and_root_trailing_dot_alias() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+
+    // 1. Blocking #3: local `a.json` and `b.json` with absolute HTTP `$id`s mutually
+    // referencing each other succeed under `bundle_selection` AND mixed `file:`/`$id`
+    // references in BOTH traversal orders.
+    let a_path = put(
+        &root,
+        "a.json",
+        json!({
+            "$id": "https://example.test/a.json",
+            "$defs": {
+                "Entry": {
+                    "type": "object",
+                    "properties": { "b": { "$ref": "b.json" } },
+                    "additionalProperties": false
+                },
+                "Leaf": { "type": "string", "minLength": 2 }
+            }
+        }),
+    );
+    let b_path = put(
+        &root,
+        "b.json",
+        json!({
+            "$id": "https://example.test/b.json",
+            "type": "object",
+            "properties": {
+                "leaf": { "$ref": "a.json#/$defs/Leaf" }
+            },
+            "additionalProperties": false
+        }),
+    );
+
+    let acq = reader(&root);
+    let doc_a = acq.acquire(&a_path).unwrap();
+    let selected = acq.bundle_selection(&doc_a, "/$defs/Entry").unwrap();
+    let vs = validator(&selected);
+    assert!(vs.is_valid(&json!({ "b": { "leaf": "ok" } })));
+    assert!(!vs.is_valid(&json!({ "b": { "leaf": "x" } })));
+
+    // Both `allOf` orders: `[file_ref_to_a, b.json]` AND `[b.json, file_ref_to_a]`.
+    let a_file_uri = url::Url::from_file_path(&a_path).unwrap().to_string();
+    let b_file_uri = url::Url::from_file_path(&b_path).unwrap().to_string();
+    for reversed in [false, true] {
+        let branches = if !reversed {
+            json!([
+                { "$ref": format!("{a_file_uri}#/$defs/Entry") },
+                { "type": "object", "properties": { "direct_b": { "$ref": b_file_uri } } }
+            ])
+        } else {
+            json!([
+                { "type": "object", "properties": { "direct_b": { "$ref": b_file_uri } } },
+                { "$ref": format!("{a_file_uri}#/$defs/Entry") }
+            ])
+        };
+        let mix_path = put(
+            &root,
+            &format!("mix_id_{reversed}.json"),
+            json!({ "allOf": branches }),
+        );
+        let fresh = reader(&root);
+        let bundled = fresh.bundle(&fresh.acquire(&mix_path).unwrap()).unwrap();
+        let vm = validator(&bundled);
+        assert!(
+            vm.is_valid(&json!({ "b": { "leaf": "ok" } })),
+            "reversed={reversed}"
+        );
+        assert!(
+            !vm.is_valid(&json!({ "b": { "leaf": "x" } })),
+            "reversed={reversed}"
+        );
+    }
+
+    // 2. Blocking #2: child referencing `https://ucp.dev./root.json#/$defs/Leaf`
+    // (trailing DNS dot) against a root declaring `https://ucp.dev/root.json`.
+    let td_root = put(
+        &root,
+        "td_root.json",
+        json!({
+            "$id": "https://ucp.dev/td_root.json",
+            "type": "object",
+            "properties": { "c": { "$ref": "td_child.json" } },
+            "$defs": { "Leaf": { "type": "integer", "minimum": 10 } }
+        }),
+    );
+    put(
+        &root,
+        "td_child.json",
+        json!({
+            "$id": "https://ucp.dev/td_child.json",
+            "type": "object",
+            "properties": {
+                "v": { "$ref": "https://ucp.dev./td_root.json#/$defs/Leaf" }
+            }
+        }),
+    );
+    let mirrored = Acquirer::new(
+        AcquisitionPolicy::new([root.clone()], false)
+            .unwrap()
+            .with_mirror("https://ucp.dev/", &root)
+            .unwrap(),
+    );
+    for root_src in ["https://ucp.dev/td_root.json", td_root.as_str()] {
+        let bundled_td = mirrored
+            .bundle(&mirrored.acquire(root_src).unwrap())
+            .unwrap();
+        let vtd = validator(&bundled_td);
+        assert!(vtd.is_valid(&json!({ "c": { "v": 10 } })), "{root_src}");
+        assert!(!vtd.is_valid(&json!({ "c": { "v": 3 } })), "{root_src}");
+    }
+}
+
+#[test]
+#[cfg(feature = "remote")]
+fn remote_post_fetch_integrity_errors_are_terminal_while_404_embedded_succeeds() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let mut server = mockito::Server::new();
+
+    // 1. Remote 200 with forbidden `file:` reference, 200 invalid JSON, 200 invalid UTF-8 bytes,
+    // and 500 server error are strictly `Terminal` in BOTH branch orders (`[bad_url, pack]` and
+    // `[pack, bad_url]`) and MUST NOT be forgiven or shadowed by a sibling embedded `$id`.
+    let evil_url = format!("{}/evil_emb", server.url());
+    let evil_mock = server
+        .mock("GET", "/evil_emb")
+        .with_status(200)
+        .with_body(json!({ "$ref": "file:///etc/passwd" }).to_string())
+        .expect(2)
+        .create();
+    let bad_json_url = format!("{}/bad_json_emb", server.url());
+    let bad_json_mock = server
+        .mock("GET", "/bad_json_emb")
+        .with_status(200)
+        .with_body("<html>not json</html>")
+        .expect(2)
+        .create();
+    let bad_utf8_url = format!("{}/bad_utf8_emb", server.url());
+    let bad_utf8_mock = server
+        .mock("GET", "/bad_utf8_emb")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(b"{\"const\":\"\xff\"}".as_slice())
+        .expect(2)
+        .create();
+    let err_500_url = format!("{}/err500_emb", server.url());
+    let err_500_mock = server
+        .mock("GET", "/err500_emb")
+        .with_status(500)
+        .with_body("internal error")
+        .expect(2)
+        .create();
+
+    for (idx, bad_url) in [&evil_url, &bad_json_url, &bad_utf8_url, &err_500_url]
+        .iter()
+        .enumerate()
+    {
+        let pack = put(
+            &root,
+            &format!("pack_bad_{idx}.json"),
+            json!({
+                "$defs": { "emb": { "$id": bad_url, "type": "string" } }
+            }),
+        );
+        let pack_uri = url::Url::from_file_path(&pack).unwrap().to_string();
+        for reversed in [false, true] {
+            let branches = if !reversed {
+                json!([{ "$ref": bad_url }, { "$ref": pack_uri }])
+            } else {
+                json!([{ "$ref": pack_uri }, { "$ref": bad_url }])
+            };
+            let r_doc = put(
+                &root,
+                &format!("root_bad_{idx}_{reversed}.json"),
+                json!({ "allOf": branches }),
+            );
+            let acq = Acquirer::new(AcquisitionPolicy::new([root.clone()], true).unwrap());
+            assert!(
+                acq.bundle(&acq.acquire(&r_doc).unwrap()).is_err(),
+                "post-fetch or 5xx error for {bad_url} (reversed={reversed}) must never be forgiven by embedded $id"
+            );
+        }
+    }
+    evil_mock.assert();
+    bad_json_mock.assert();
+    bad_utf8_mock.assert();
+    err_500_mock.assert();
+
+    // 2. Confirmed remote HTTP 404 absence DOES defer to a genuine embedded `$id` in both orders.
+    let emb_404_url = format!("{}/absent_emb", server.url());
+    let mock_404 = server
+        .mock("GET", "/absent_emb")
+        .with_status(404)
+        .expect(2)
+        .create();
+    let pack_ok = put(
+        &root,
+        "pack_ok.json",
+        json!({
+            "$defs": { "emb": { "$id": emb_404_url, "type": "integer", "minimum": 7 } }
+        }),
+    );
+    let pack_uri = url::Url::from_file_path(&pack_ok).unwrap().to_string();
+    for reversed in [false, true] {
+        let branches = if !reversed {
+            json!([{ "$ref": emb_404_url }, { "$ref": pack_uri }])
+        } else {
+            json!([{ "$ref": pack_uri }, { "$ref": emb_404_url }])
+        };
+        let r_ok = put(
+            &root,
+            &format!("root_ok_{reversed}.json"),
+            json!({ "allOf": branches }),
+        );
+        let acq = Acquirer::new(AcquisitionPolicy::new([root.clone()], true).unwrap());
+        let bundled = acq.bundle(&acq.acquire(&r_ok).unwrap()).unwrap();
+        let v = validator(&bundled);
+        assert!(v.is_valid(&json!(7)), "reversed={reversed}");
+        assert!(!v.is_valid(&json!(2)), "reversed={reversed}");
+    }
+    mock_404.assert();
+}
+
+#[test]
+fn order_independence_embedded_conflicts_symlinks_and_published_id_selection() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+
+    // 1. Standalone/mirror vs embedded `$id` collision fails closed in BOTH orders.
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    put(
+        &root,
+        "m/total.json",
+        json!({"$id": "https://ucp.dev/total.json", "type": "integer", "minimum": 10}),
+    );
+    let pack_mirror = put(
+        &root,
+        "pack_mirror.json",
+        json!({"$defs": {"emb": {"$id": "https://ucp.dev/total.json", "type": "integer"}}}),
+    );
+    let pack_mirror_uri = url::Url::from_file_path(&pack_mirror).unwrap().to_string();
+    for reversed in [false, true] {
+        let branches = if !reversed {
+            json!([{"$ref": "https://ucp.dev/total.json"}, {"$ref": pack_mirror_uri}])
+        } else {
+            json!([{"$ref": pack_mirror_uri}, {"$ref": "https://ucp.dev/total.json"}])
+        };
+        let r_m = put(
+            &root,
+            &format!("mirror_collision_{reversed}.json"),
+            json!({"allOf": branches}),
+        );
+        let acq = Acquirer::new(
+            AcquisitionPolicy::new([root.clone()], false)
+                .unwrap()
+                .with_mirror("https://ucp.dev/", &root.join("m"))
+                .unwrap(),
+        );
+        let err = acq
+            .bundle(&acq.acquire(&r_m).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("claim") || err.contains("duplicate"),
+            "reversed={reversed}: {err}"
+        );
+    }
+
+    put(&root, "thing.json", json!({"type": "string"}));
+    put(
+        &root,
+        "pack_thing.json",
+        json!({"$defs": {"n": {"$id": "thing.json", "type": "integer"}}}),
+    );
+    for reversed in [false, true] {
+        let branches = if !reversed {
+            json!([{"$ref": "pack_thing.json"}, {"$ref": "thing.json"}])
+        } else {
+            json!([{"$ref": "thing.json"}, {"$ref": "pack_thing.json"}])
+        };
+        let r_t = put(
+            &root,
+            &format!("thing_collision_{reversed}.json"),
+            json!({"allOf": branches}),
+        );
+        let acq = reader(&root);
+        let err = acq
+            .bundle(&acq.acquire(&r_t).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("claim") || err.contains("duplicate"),
+            "reversed={reversed}: {err}"
+        );
+    }
+
+    // 2. `bundle_selection` on a local file whose published `$id` does not match its
+    // physical filename, with no mirror and `remote = false`.
+    let b_local = put(
+        &root,
+        "b_non_mirrored.json",
+        json!({
+            "type": "object",
+            "properties": { "leaf": { "$ref": "https://example.test/published.json#/$defs/Leaf" } },
+            "required": ["leaf"]
+        }),
+    );
+    let b_local_uri = url::Url::from_file_path(&b_local).unwrap().to_string();
+    let a_local = put(
+        &root,
+        "a_physical_name.json",
+        json!({
+            "$id": "https://example.test/published.json",
+            "$defs": {
+                "Entry": { "$ref": b_local_uri },
+                "Leaf": { "type": "integer", "minimum": 42 }
+            }
+        }),
+    );
+    let acq = reader(&root);
+    let a_doc = acq.acquire(&a_local).unwrap();
+    let selected = acq.bundle_selection(&a_doc, "/$defs/Entry").unwrap();
+    let vs = validator(&selected);
+    assert!(vs.is_valid(&json!({"leaf": 42})));
+    assert!(!vs.is_valid(&json!({"leaf": 5})));
+
+    // 3. Normalized trailing-dot HTTP `$ref`s resolve against both same-document and
+    // cross-document embedded `$id`s offline.
+    let same_doc_td = put(
+        &root,
+        "same_doc_td.json",
+        json!({
+            "$defs": { "n": { "$id": "https://example.test/n", "type": "integer", "minimum": 9 } },
+            "type": "object",
+            "properties": { "x": { "$ref": "https://example.test./n" } },
+            "required": ["x"]
+        }),
+    );
+    let cross_doc_td = put(
+        &root,
+        "cross_doc_td.json",
+        json!({
+            "allOf": [
+                { "$ref": "same_doc_td.json" },
+                { "type": "object", "properties": { "y": { "$ref": "https://example.test./n" } }, "required": ["y"] }
+            ]
+        }),
+    );
+    let vsd = validator(&acq.bundle(&acq.acquire(&same_doc_td).unwrap()).unwrap());
+    assert!(vsd.is_valid(&json!({"x": 9})));
+    assert!(!vsd.is_valid(&json!({"x": 1})));
+    let vcd = validator(&acq.bundle(&acq.acquire(&cross_doc_td).unwrap()).unwrap());
+    assert!(vcd.is_valid(&json!({"x": 9, "y": 10})));
+    assert!(!vcd.is_valid(&json!({"x": 9, "y": 1})));
+
+    // 4. Symlinked ID-less schemas in distinct directories preserve each retrieval URI's
+    // relative base regardless of `allOf` branch order.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::create_dir_all(root.join("left")).unwrap();
+        std::fs::create_dir_all(root.join("right")).unwrap();
+        let shared_body = put(&root, "shared/body.json", json!({"$ref": "leaf.json"}));
+        put(&root, "left/leaf.json", json!({"const": "L"}));
+        put(&root, "right/leaf.json", json!({"const": "R"}));
+        std::os::unix::fs::symlink(&shared_body, root.join("left/body.json")).unwrap();
+        std::os::unix::fs::symlink(&shared_body, root.join("right/body.json")).unwrap();
+
+        for reversed in [false, true] {
+            let branches = if !reversed {
+                json!([
+                    {"type": "object", "properties": {"x": {"$ref": "left/body.json"}}, "required": ["x"]},
+                    {"type": "object", "properties": {"y": {"$ref": "right/body.json"}}, "required": ["y"]}
+                ])
+            } else {
+                json!([
+                    {"type": "object", "properties": {"y": {"$ref": "right/body.json"}}, "required": ["y"]},
+                    {"type": "object", "properties": {"x": {"$ref": "left/body.json"}}, "required": ["x"]}
+                ])
+            };
+            let sym_root = put(
+                &root,
+                &format!("sym_order_{reversed}.json"),
+                json!({"allOf": branches}),
+            );
+            let sym_acq = reader(&root);
+            let bundled = sym_acq
+                .bundle(&sym_acq.acquire(&sym_root).unwrap())
+                .unwrap();
+            let v = validator(&bundled);
+            assert!(
+                v.is_valid(&json!({"x": "L", "y": "R"})),
+                "reversed={reversed}: {bundled}"
+            );
+            assert!(
+                !v.is_valid(&json!({"x": "L", "y": "L"})),
+                "reversed={reversed}"
+            );
+            assert!(
+                !v.is_valid(&json!({"x": "R", "y": "R"})),
+                "reversed={reversed}"
+            );
+        }
+    }
+}

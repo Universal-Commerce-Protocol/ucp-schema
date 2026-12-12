@@ -159,18 +159,25 @@ pub fn extract_capabilities_from_profile(
     schema_base: &SchemaBaseConfig,
 ) -> Result<Vec<Capability>, ComposeError> {
     let profile = fetch_profile(profile_url, schema_base)?;
-    capabilities_from_profile(&profile)
+    capabilities_from_profile_with_label(&profile, profile_url)
 }
 
 /// Parse an already acquired profile without fetching it again.
 pub fn capabilities_from_profile(profile: &Value) -> Result<Vec<Capability>, ComposeError> {
+    capabilities_from_profile_with_label(profile, "<acquired profile>")
+}
+
+fn capabilities_from_profile_with_label(
+    profile: &Value,
+    source_label: &str,
+) -> Result<Vec<Capability>, ComposeError> {
     // Bind every entity the fetched profile declares before composing.
     verify_bindings(profile)?;
     let caps = profile
         .get("ucp")
         .and_then(|u| u.get("capabilities"))
         .ok_or_else(|| ComposeError::ProfileFetch {
-            url: "<acquired profile>".to_string(),
+            url: source_label.to_string(),
             message: "profile missing ucp.capabilities".to_string(),
         })?;
     parse_capabilities_object(caps)
@@ -428,7 +435,13 @@ pub fn compose_schema(
 ) -> Result<Value, ComposeError> {
     let session = RemoteSession::new();
     compose_schema_with_loader(capabilities, |url| {
-        resolve_schema_url(url, schema_base, &session)
+        resolve_schema_url(url, schema_base, &session).map_err(|e| match e {
+            ComposeError::SchemaFetch { .. } => e,
+            other => ComposeError::SchemaFetch {
+                url: url.to_string(),
+                message: other.to_string(),
+            },
+        })
     })
 }
 
@@ -501,19 +514,13 @@ pub fn compose_schema_with_loader(
     // namespace of `{op}_{direction}` shapes. The operation shape, if any, is
     // chosen downstream by `select_operation_schema`.
     if extensions.is_empty() {
-        return load(&root.schema_url).map_err(|e| ComposeError::SchemaFetch {
-            url: root.schema_url.clone(),
-            message: e.to_string(),
-        });
+        return load(&root.schema_url);
     }
 
     // Load the root schema to classify the capability (single-object vs
     // container) and, for a container, to seed the per-operation merge with the
     // base's `$defs`.
-    let root_schema = load(&root.schema_url).map_err(|e| ComposeError::SchemaFetch {
-        url: root.schema_url.clone(),
-        message: e.to_string(),
-    })?;
+    let root_schema = load(&root.schema_url)?;
     let container = is_container_schema(&root_schema);
 
     // Compose: for each extension, extract its self-contained `$defs[root.name]`
@@ -521,10 +528,7 @@ pub fn compose_schema_with_loader(
     let mut ext_defs = Vec::new();
 
     for ext in &extensions {
-        let ext_schema = load(&ext.schema_url).map_err(|e| ComposeError::SchemaFetch {
-            url: ext.schema_url.clone(),
-            message: e.to_string(),
-        })?;
+        let ext_schema = load(&ext.schema_url)?;
 
         // Check version constraints: if requires is declared and violated, fail.
         // No requires = backwards compat (composer asserts compatibility).

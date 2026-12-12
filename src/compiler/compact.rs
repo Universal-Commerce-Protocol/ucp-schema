@@ -213,6 +213,12 @@ fn inline_one(value: &mut Value) -> bool {
 }
 
 fn share_one(value: &mut Value) -> bool {
+    let Some(root_obj) = value.as_object() else {
+        return false;
+    };
+    if root_obj.get("$defs").is_some_and(|d| !d.is_object()) {
+        return false;
+    }
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Compute reference freedom bottom-up once per node, not by walking each
     // candidate's descendants again. The shared schema-position table owns it.
@@ -234,27 +240,38 @@ fn share_one(value: &mut Value) -> bool {
         free
     }
     collect(value, String::new(), &mut groups);
+    let mut index = 0;
+    let name = loop {
+        let name = format!("c{index}");
+        if value.get("$defs").and_then(|d| d.get(&name)).is_none() {
+            break name;
+        }
+        index += 1;
+    };
+    let reference = json!({"$ref":format!("#/$defs/{name}")});
+    let reference_size = size(&reference);
+    let overhead = match root_obj.get("$defs").and_then(Value::as_object) {
+        Some(pool) => usize::from(!pool.is_empty()),
+        None => "\"$defs\":{}".len() + usize::from(!root_obj.is_empty()),
+    };
+    let name_bytes = size(&json!(name)) + 1;
+
+    // Select the profitable candidate with largest immediate net byte savings
+    // (breaking ties deterministically by ascending canonical JSON key).
+    let mut best: Option<(usize, &Vec<String>, Value)> = None;
     for (serialized, occurrences) in groups.iter().filter(|(_, g)| g.len() > 1) {
-        let mut index = 0;
-        let name = loop {
-            let name = format!("c{index}");
-            if value.get("$defs").and_then(|d| d.get(&name)).is_none() {
-                break name;
-            }
-            index += 1;
-        };
-        let reference = json!({"$ref":format!("#/$defs/{name}")});
-        let reference_size = size(&reference);
-        // Exact local size bound, including commas, escaped declaration key,
-        // and a new pool wrapper when needed. Equal subtrees cannot contain
-        // one another in a finite JSON tree, so replacements are disjoint.
-        let entry_size = size(&json!(name)) + 1 + serialized.len();
-        let overhead = match value.get("$defs").and_then(Value::as_object) {
-            Some(pool) => usize::from(!pool.is_empty()),
-            None => "\"$defs\":{}".len() + usize::from(!value.as_object().unwrap().is_empty()),
-        };
-        if serialized.len() <= reference_size
-            || (serialized.len() - reference_size) * occurrences.len() <= entry_size + overhead
+        let entry_size = name_bytes + serialized.len();
+        if serialized.len() <= reference_size {
+            continue;
+        }
+        let gross_saved = (serialized.len() - reference_size) * occurrences.len();
+        if gross_saved <= entry_size + overhead {
+            continue;
+        }
+        let net_savings = gross_saved - (entry_size + overhead);
+        if best
+            .as_ref()
+            .is_some_and(|(prev, _, _)| net_savings <= *prev)
         {
             continue;
         }
@@ -264,6 +281,9 @@ fn share_one(value: &mut Value) -> bool {
         if 2 + json_nesting_depth(&target) > 120 {
             continue;
         }
+        best = Some((net_savings, occurrences, target));
+    }
+    if let Some((_, occurrences, target)) = best {
         for path in occurrences {
             *value.pointer_mut(path).unwrap() = reference.clone();
         }
