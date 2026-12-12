@@ -19,7 +19,7 @@ use crate::types::{
 ///
 /// Returns `ResolveError` if the schema contains invalid annotations.
 pub fn resolve(schema: &Value, options: &ResolveOptions) -> Result<Value, ResolveError> {
-    let mut resolved = resolve_value(schema, options, "")?;
+    let (mut resolved, _) = resolve_value_mode(schema, options, "", true)?;
 
     if options.strict {
         close_additional_properties(&mut resolved);
@@ -248,16 +248,37 @@ pub fn strip_annotations(schema: &Value) -> Value {
 
 // --- Internal implementation ---
 
-fn resolve_value(
+/// Bottom-up summary of property visibilities along an object's unconditional
+/// `allOf` + `properties` spine: `declared` names every property encountered,
+/// and `non_relaxed` names any property whose effective visibility in at least
+/// one declaring conjunct is `Include` or `Required` (i.e. not `Omit`/`Optional`).
+#[derive(Default)]
+struct ConjunctSummary {
+    declared: std::collections::HashSet<String>,
+    non_relaxed: std::collections::HashSet<String>,
+}
+
+impl ConjunctSummary {
+    fn merge(&mut self, other: Self) {
+        self.declared.extend(other.declared);
+        self.non_relaxed.extend(other.non_relaxed);
+    }
+}
+
+fn resolve_value_mode(
     value: &Value,
     options: &ResolveOptions,
     path: &str,
-) -> Result<Value, ResolveError> {
+    check_monotonicity: bool,
+) -> Result<(Value, ConjunctSummary), ResolveError> {
     match value {
-        Value::Object(map) => resolve_object(map, options, path),
-        Value::Array(arr) => resolve_array(arr, options, path),
+        Value::Object(map) => resolve_object(map, options, path, check_monotonicity),
+        Value::Array(arr) => Ok((
+            resolve_array(arr, options, path, check_monotonicity)?,
+            ConjunctSummary::default(),
+        )),
         // Primitives pass through unchanged
-        other => Ok(other.clone()),
+        other => Ok((other.clone(), ConjunctSummary::default())),
     }
 }
 
@@ -265,7 +286,8 @@ fn resolve_object(
     map: &Map<String, Value>,
     options: &ResolveOptions,
     path: &str,
-) -> Result<Value, ResolveError> {
+    check_monotonicity: bool,
+) -> Result<(Value, ConjunctSummary), ResolveError> {
     let mut result = Map::new();
 
     // Track required array modifications.
@@ -294,6 +316,31 @@ fn resolve_object(
 
     let mut new_required: Vec<String> = original_required.clone();
 
+    // Coordinate `allOf` branches with any sibling `properties`/`required` on
+    // the same object. Bundling hoists `$ref` + siblings into `allOf: [target]`
+    // alongside outer `properties`/`required`, and authored schemas such as
+    // `daily_hour.json` combine multi-branch `allOf` with outer `required`.
+    // Treating the `allOf` spine followed by outer `properties` as one ordered
+    // inheritance chain preserves annotation propagation, monotonicity, type
+    // conflict checks, and outer `required` relaxation without merging JSON
+    // Schema evaluation scopes.
+    let mut summary = ConjunctSummary::default();
+    let prepared_conjuncts = if let Some(arr) = map.get("allOf").and_then(Value::as_array) {
+        let prepared = prepare_object_conjuncts(
+            map,
+            arr,
+            options,
+            path,
+            well_formed_required,
+            check_monotonicity,
+            &mut new_required,
+        )?;
+        summary.merge(prepared.allof_summary);
+        Some((prepared.resolved_branches, prepared.outer_properties))
+    } else {
+        None
+    };
+
     for (key, value) in map {
         // Skip UCP annotations in output
         if UCP_ANNOTATIONS.contains(&key.as_str()) {
@@ -304,36 +351,50 @@ fn resolve_object(
 
         match key.as_str() {
             "properties" => {
-                let resolved = resolve_properties(value, options, &child_path, &mut new_required)?;
+                let props_input = prepared_conjuncts
+                    .as_ref()
+                    .and_then(|(_, outer)| outer.as_ref())
+                    .unwrap_or(value);
+                let (resolved, props_summary) = resolve_properties(
+                    props_input,
+                    options,
+                    &child_path,
+                    &mut new_required,
+                    check_monotonicity,
+                )?;
+                summary.merge(props_summary);
                 result.insert(key.clone(), resolved);
             }
             "items" => {
                 // Array items - recurse
-                let resolved = resolve_value(value, options, &child_path)?;
+                let (resolved, _) =
+                    resolve_value_mode(value, options, &child_path, check_monotonicity)?;
                 result.insert(key.clone(), resolved);
             }
             "$defs" | "definitions" => {
                 // Definitions - recurse into each definition
-                let resolved = resolve_defs(value, options, &child_path)?;
+                let resolved = resolve_defs(value, options, &child_path, check_monotonicity)?;
                 result.insert(key.clone(), resolved);
             }
             "allOf" => {
-                // allOf gets special handling: annotations from later branches
-                // propagate to earlier branches (last-writer-wins), enabling
-                // extension schemas to control visibility of inherited fields.
-                let resolved = resolve_allof(value, options, &child_path)?;
-                result.insert(key.clone(), resolved);
+                if let Some((resolved_branches, _)) = &prepared_conjuncts {
+                    result.insert(key.clone(), Value::Array(resolved_branches.clone()));
+                } else {
+                    result.insert(key.clone(), value.clone());
+                }
             }
             "anyOf" | "oneOf" => {
                 // anyOf/oneOf branches are independent alternatives —
                 // no annotation propagation across branches.
-                let resolved = resolve_composition(value, options, &child_path)?;
+                let resolved =
+                    resolve_composition(value, options, &child_path, check_monotonicity)?;
                 result.insert(key.clone(), resolved);
             }
             "additionalProperties" => {
                 // If it's a schema (object), recurse; otherwise keep as-is
                 if value.is_object() {
-                    let resolved = resolve_value(value, options, &child_path)?;
+                    let (resolved, _) =
+                        resolve_value_mode(value, options, &child_path, check_monotonicity)?;
                     result.insert(key.clone(), resolved);
                 } else {
                     result.insert(key.clone(), value.clone());
@@ -350,7 +411,8 @@ fn resolve_object(
             }
             _ => {
                 // Other keys - recurse if object/array, otherwise copy
-                let resolved = resolve_value(value, options, &child_path)?;
+                let (resolved, _) =
+                    resolve_value_mode(value, options, &child_path, check_monotonicity)?;
                 result.insert(key.clone(), resolved);
             }
         }
@@ -368,7 +430,7 @@ fn resolve_object(
         );
     }
 
-    Ok(Value::Object(result))
+    Ok((Value::Object(result), summary))
 }
 
 fn resolve_properties(
@@ -376,9 +438,11 @@ fn resolve_properties(
     options: &ResolveOptions,
     path: &str,
     required: &mut Vec<String>,
-) -> Result<Value, ResolveError> {
+    check_monotonicity: bool,
+) -> Result<(Value, ConjunctSummary), ResolveError> {
+    let mut summary = ConjunctSummary::default();
     let Some(props) = value.as_object() else {
-        return Ok(value.clone());
+        return Ok((value.clone(), summary));
     };
 
     let mut result = Map::new();
@@ -386,13 +450,18 @@ fn resolve_properties(
     for (prop_name, prop_value) in props {
         let prop_path = format!("{}/{}", path, prop_name);
 
-        // Get visibility for this property
+        // Get visibility for this property: the use site's annotation, else
+        // that of a retained reference wrapper's target.
         let (visibility, transition) = get_visibility(
-            prop_value,
+            annotation_surface(prop_value, options.direction.annotation_key()),
             options.direction,
             &options.operation,
             &prop_path,
         )?;
+        summary.declared.insert(prop_name.clone());
+        if !matches!(visibility, Visibility::Omit | Visibility::Optional) {
+            summary.non_relaxed.insert(prop_name.clone());
+        }
 
         match visibility {
             Visibility::Omit => {
@@ -403,7 +472,8 @@ fn resolve_properties(
                     options.include_future && transition.as_ref().is_some_and(|t| t.to != "omit");
 
                 if is_future {
-                    let resolved = resolve_value(prop_value, options, &prop_path)?;
+                    let (resolved, _) =
+                        resolve_value_mode(prop_value, options, &prop_path, check_monotonicity)?;
                     let mut stripped = strip_annotations(&resolved);
                     apply_transition_metadata(&mut stripped, &transition);
                     result.insert(prop_name.clone(), stripped);
@@ -413,7 +483,8 @@ fn resolve_properties(
             }
             Visibility::Required => {
                 // Keep property, ensure in required
-                let resolved = resolve_value(prop_value, options, &prop_path)?;
+                let (resolved, _) =
+                    resolve_value_mode(prop_value, options, &prop_path, check_monotonicity)?;
                 let mut stripped = strip_annotations(&resolved);
                 apply_transition_metadata(&mut stripped, &transition);
                 result.insert(prop_name.clone(), stripped);
@@ -423,7 +494,8 @@ fn resolve_properties(
             }
             Visibility::Optional => {
                 // Keep property, remove from required
-                let resolved = resolve_value(prop_value, options, &prop_path)?;
+                let (resolved, _) =
+                    resolve_value_mode(prop_value, options, &prop_path, check_monotonicity)?;
                 let mut stripped = strip_annotations(&resolved);
                 apply_transition_metadata(&mut stripped, &transition);
                 result.insert(prop_name.clone(), stripped);
@@ -431,7 +503,8 @@ fn resolve_properties(
             }
             Visibility::Include => {
                 // Keep as-is (preserve original required status)
-                let resolved = resolve_value(prop_value, options, &prop_path)?;
+                let (resolved, _) =
+                    resolve_value_mode(prop_value, options, &prop_path, check_monotonicity)?;
                 let mut stripped = strip_annotations(&resolved);
                 apply_transition_metadata(&mut stripped, &transition);
                 result.insert(prop_name.clone(), stripped);
@@ -439,13 +512,14 @@ fn resolve_properties(
         }
     }
 
-    Ok(Value::Object(result))
+    Ok((Value::Object(result), summary))
 }
 
 fn resolve_defs(
     value: &Value,
     options: &ResolveOptions,
     path: &str,
+    check_monotonicity: bool,
 ) -> Result<Value, ResolveError> {
     let Some(defs) = value.as_object() else {
         return Ok(value.clone());
@@ -454,7 +528,7 @@ fn resolve_defs(
     let mut result = Map::new();
     for (name, def) in defs {
         let def_path = format!("{}/{}", path, name);
-        let resolved = resolve_value(def, options, &def_path)?;
+        let (resolved, _) = resolve_value_mode(def, options, &def_path, check_monotonicity)?;
         result.insert(name.clone(), resolved);
     }
 
@@ -465,11 +539,12 @@ fn resolve_array(
     arr: &[Value],
     options: &ResolveOptions,
     path: &str,
+    check_monotonicity: bool,
 ) -> Result<Value, ResolveError> {
     let mut result = Vec::new();
     for (i, item) in arr.iter().enumerate() {
         let item_path = format!("{}/{}", path, i);
-        let resolved = resolve_value(item, options, &item_path)?;
+        let (resolved, _) = resolve_value_mode(item, options, &item_path, check_monotonicity)?;
         result.push(resolved);
     }
     Ok(Value::Array(result))
@@ -479,6 +554,7 @@ fn resolve_composition(
     value: &Value,
     options: &ResolveOptions,
     path: &str,
+    check_monotonicity: bool,
 ) -> Result<Value, ResolveError> {
     let Some(arr) = value.as_array() else {
         return Ok(value.clone());
@@ -487,148 +563,261 @@ fn resolve_composition(
     let mut result = Vec::new();
     for (i, item) in arr.iter().enumerate() {
         let item_path = format!("{}/{}", path, i);
-        let resolved = resolve_value(item, options, &item_path)?;
+        let (resolved, _) = resolve_value_mode(item, options, &item_path, check_monotonicity)?;
         result.push(resolved);
     }
 
     Ok(Value::Array(result))
 }
 
-/// allOf-specific resolution with cross-branch annotation propagation.
-///
-/// Three-phase approach:
-/// 1. **Collect**: scan all branches for annotations (last-writer-wins)
-/// 2. **Validate**: check for type conflicts across branches
-/// 3. **Inject + Resolve**: copy collected annotations into branches that lack them,
-///    enforcing monotonicity (extensions cannot weaken required fields), then resolve
-///
-/// Why last-writer-wins: in UCP's allOf convention, the base schema is allOf[0]
-/// and extensions follow. Later branches (extensions) should override earlier ones.
-fn resolve_allof(
-    value: &Value,
+struct PreparedConjuncts {
+    resolved_branches: Vec<Value>,
+    outer_properties: Option<Value>,
+    allof_summary: ConjunctSummary,
+}
+
+struct ConjunctLayer<'a> {
+    path: String,
+    properties: Option<&'a Map<String, Value>>,
+}
+
+/// Walk a one-branch `allOf` (`$ref`-with-siblings) wrapper chain from
+/// innermost target to outermost wrapper, without stopping early when an outer
+/// wrapper also declares sibling `properties`. Multi-branch `allOf` (`len >= 2`)
+/// is a separate composition scope and is not flattened into an enclosing `allOf`.
+fn collect_wrapper_layers<'a>(node: &'a Value, path: &str, out: &mut Vec<ConjunctLayer<'a>>) {
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    if let Some(inner) = single_allof_branch(node) {
+        collect_wrapper_layers(inner, &format!("{path}/allOf/0"), out);
+    }
+    out.push(ConjunctLayer {
+        path: path.to_owned(),
+        properties: obj.get("properties").and_then(Value::as_object),
+    });
+}
+
+/// Propagate UCP visibility annotations across `allOf` branches (and across
+/// outer sibling `properties` when `map` is a one-branch `$ref` wrapper),
+/// enforce monotonicity and property-type compatibility across those layers,
+/// and relax enclosing `required` entries whose inherited definitions resolve
+/// to `omit`/`optional`.
+fn prepare_object_conjuncts(
+    map: &Map<String, Value>,
+    allof_branches: &[Value],
     options: &ResolveOptions,
     path: &str,
-) -> Result<Value, ResolveError> {
-    let Some(arr) = value.as_array() else {
-        return Ok(value.clone());
-    };
-
+    well_formed_required: bool,
+    check_monotonicity: bool,
+    new_required: &mut Vec<String>,
+) -> Result<PreparedConjuncts, ResolveError> {
     let ann_key = options.direction.annotation_key();
-    let merged = collect_allof_annotations(arr, ann_key);
-    validate_allof_types(arr, path)?;
-
-    let mut result = Vec::new();
-    for (i, item) in arr.iter().enumerate() {
-        let item_path = format!("{}/{}", path, i);
-        let item = if !merged.is_empty() {
-            inject_annotations(item, &merged, ann_key, options, &item_path)?
-        } else {
-            item.clone()
-        };
-        let resolved = resolve_value(&item, options, &item_path)?;
-        result.push(resolved);
+    let allof_path = format!("{path}/allOf");
+    let is_ref_wrapper = allof_branches.len() == 1;
+    let mut chains: Vec<Vec<ConjunctLayer<'_>>> = Vec::new();
+    for (i, branch) in allof_branches.iter().enumerate() {
+        let mut chain = Vec::new();
+        collect_wrapper_layers(branch, &format!("{allof_path}/{i}"), &mut chain);
+        chains.push(chain);
+    }
+    if is_ref_wrapper {
+        if let Some(outer_props) = map.get("properties").and_then(Value::as_object) {
+            chains.push(vec![ConjunctLayer {
+                path: path.to_owned(),
+                properties: Some(outer_props),
+            }]);
+        }
     }
 
-    Ok(Value::Array(result))
-}
+    let flat_layers: Vec<&ConjunctLayer<'_>> = chains.iter().flatten().collect();
+    validate_layer_types(&flat_layers, &allof_path)?;
 
-/// Scan allOf branches and collect annotations per property (last-writer-wins).
-///
-/// Returns a map of property_name → annotation_value for properties that have
-/// a UCP annotation in any branch. When multiple branches annotate the same
-/// property, the last branch's annotation wins.
-fn collect_allof_annotations(branches: &[Value], ann_key: &str) -> Map<String, Value> {
     let mut merged = Map::new();
-    for branch in branches {
-        let props = branch
-            .as_object()
-            .and_then(|o| o.get("properties"))
-            .and_then(|p| p.as_object());
-        if let Some(props) = props {
+    for layer in &flat_layers {
+        if let Some(props) = layer.properties {
             for (name, prop) in props {
-                if let Some(ann) = prop.as_object().and_then(|p| p.get(ann_key)) {
+                if let Some(ann) = annotation_surface(prop, ann_key).get(ann_key) {
                     merged.insert(name.clone(), ann.clone());
                 }
             }
         }
     }
-    merged
-}
 
-/// Inject collected annotations into a branch's properties where they're missing.
-///
-/// Enforces monotonicity: if a field is `required` in a base branch's required
-/// array, an extension annotation cannot weaken it to `omit` or `optional`.
-///
-/// | base required? | extension annotation | result     |
-/// |---------------|---------------------|------------|
-/// | yes           | required            | OK         |
-/// | yes           | optional            | ERROR      |
-/// | yes           | omit                | ERROR      |
-/// | no            | any                 | OK         |
-fn inject_annotations(
-    branch: &Value,
-    annotations: &Map<String, Value>,
-    ann_key: &str,
-    options: &ResolveOptions,
-    path: &str,
-) -> Result<Value, ResolveError> {
-    let mut branch = branch.clone();
-
-    let base_required: Vec<String> = branch
-        .as_object()
-        .and_then(|o| o.get("required"))
-        .and_then(|r| r.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if let Some(props) = branch
-        .as_object_mut()
-        .and_then(|o| o.get_mut("properties"))
-        .and_then(|p| p.as_object_mut())
-    {
-        for (name, ann) in annotations {
-            if let Some(prop) = props.get_mut(name) {
-                if let Some(obj) = prop.as_object_mut() {
-                    // Skip if this property already has its own annotation
-                    if obj.contains_key(ann_key) {
-                        continue;
-                    }
-
-                    // Monotonicity check: required fields cannot be weakened
-                    if base_required.contains(name) {
-                        let (vis, _) = get_visibility_from_annotation(
-                            ann,
-                            &options.operation,
-                            &format!("{}/properties/{}", path, name),
-                        )?;
-                        if matches!(vis, Visibility::Omit | Visibility::Optional) {
-                            return Err(ResolveError::MonotonicityViolation {
-                                path: format!("{}/properties/{}", path, name),
-                                field: name.clone(),
-                                base_status: "required".into(),
-                                attempted: match vis {
-                                    Visibility::Omit => "omit",
-                                    Visibility::Optional => "optional",
-                                    Visibility::Required => "required",
-                                    Visibility::Include => "include",
-                                }
-                                .into(),
-                            });
-                        }
-                    }
-
-                    obj.insert(ann_key.to_string(), ann.clone());
-                }
+    let mut injected_branches = allof_branches.to_vec();
+    let mut branch_changed = vec![false; injected_branches.len()];
+    let mut outer_properties = map.get("properties").cloned();
+    if !merged.is_empty() {
+        for (i, branch) in injected_branches.iter_mut().enumerate() {
+            branch_changed[i] = inject_into_wrapper_chain(branch, &merged, ann_key);
+        }
+        if is_ref_wrapper {
+            if let Some(props_map) = outer_properties.as_mut().and_then(Value::as_object_mut) {
+                inject_into_properties(props_map, &merged, ann_key);
             }
         }
     }
 
-    Ok(branch)
+    // Resolve each `allOf` branch and enforce monotonicity directly against
+    // actual resolution: only branches actually mutated by injection (`branch_changed`)
+    // are compared against a non-rechecking `resolved_before` pass, keeping
+    // deeply nested wrapper/composition chains polynomial rather than O(2^d).
+    let mut resolved_branches = Vec::with_capacity(injected_branches.len());
+    let mut allof_summary = ConjunctSummary::default();
+    for (i, injected_branch) in injected_branches.iter().enumerate() {
+        let item_path = format!("{allof_path}/{i}");
+        let (resolved_after, branch_summary) =
+            resolve_value_mode(injected_branch, options, &item_path, check_monotonicity)?;
+        if check_monotonicity && branch_changed[i] && conjunct_tree_has_required(&allof_branches[i])
+        {
+            let (resolved_before, _) =
+                resolve_value_mode(&allof_branches[i], options, &item_path, false)?;
+            for (name, ann) in &merged {
+                if resolved_conjunct_requires(&resolved_before, name)
+                    && !resolved_conjunct_requires(&resolved_after, name)
+                {
+                    let base_path = chains[i]
+                        .iter()
+                        .find_map(|layer| {
+                            let prop = layer.properties?.get(name)?;
+                            (prop.is_object()
+                                && annotation_surface(prop, ann_key).get(ann_key).is_none())
+                            .then(|| layer.path.clone())
+                        })
+                        .unwrap_or_else(|| chains[i][0].path.clone());
+                    let prop_path = format!("{base_path}/properties/{name}");
+                    let (vis, _) =
+                        get_visibility_from_annotation(ann, &options.operation, &prop_path)?;
+                    return Err(ResolveError::MonotonicityViolation {
+                        path: prop_path,
+                        field: name.clone(),
+                        base_status: "required".into(),
+                        attempted: match vis {
+                            Visibility::Omit => "omit",
+                            Visibility::Optional => "optional",
+                            Visibility::Required => "required",
+                            Visibility::Include => "include",
+                        }
+                        .into(),
+                    });
+                }
+            }
+        }
+        allof_summary.merge(branch_summary);
+        resolved_branches.push(resolved_after);
+    }
+
+    // Properties declared in outer `properties` adjust `new_required` directly
+    // in `resolve_properties`. For `required` entries defined only inside
+    // `allOf` branches (including nested multi-branch `allOf` compositions),
+    // relax them in O(|new_required|) from the bottom-up `allof_summary`.
+    if well_formed_required && !new_required.is_empty() {
+        let outer_props = outer_properties.as_ref().and_then(Value::as_object);
+        new_required.retain(|req_name| {
+            outer_props.is_some_and(|p| p.contains_key(req_name))
+                || !allof_summary.declared.contains(req_name)
+                || allof_summary.non_relaxed.contains(req_name)
+        });
+    }
+
+    Ok(PreparedConjuncts {
+        resolved_branches,
+        outer_properties,
+        allof_summary,
+    })
+}
+
+fn conjunct_tree_has_required(node: &Value) -> bool {
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    obj.contains_key("required")
+        || obj
+            .get("allOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(conjunct_tree_has_required))
+}
+
+fn resolved_conjunct_requires(schema: &Value, field: &str) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    let self_req = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .filter(|arr| arr.iter().all(Value::is_string))
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(field)));
+    if self_req {
+        return true;
+    }
+    obj.get("allOf")
+        .and_then(Value::as_array)
+        .is_some_and(|branches| {
+            branches
+                .iter()
+                .any(|b| resolved_conjunct_requires(b, field))
+        })
+}
+
+fn inject_into_wrapper_chain(node: &mut Value, merged: &Map<String, Value>, ann_key: &str) -> bool {
+    let Some(obj) = node.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some([inner]) = obj
+        .get_mut("allOf")
+        .and_then(Value::as_array_mut)
+        .map(Vec::as_mut_slice)
+    {
+        if inner.is_object() {
+            changed |= inject_into_wrapper_chain(inner, merged, ann_key);
+        }
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        changed |= inject_into_properties(props, merged, ann_key);
+    }
+    changed
+}
+
+fn inject_into_properties(
+    props: &mut Map<String, Value>,
+    merged: &Map<String, Value>,
+    ann_key: &str,
+) -> bool {
+    let mut changed = false;
+    for (name, ann) in merged {
+        if let Some(prop) = props.get_mut(name) {
+            if annotation_surface(prop, ann_key).get(ann_key).is_some() {
+                continue;
+            }
+            if let Some(obj) = prop.as_object_mut() {
+                obj.insert(ann_key.to_string(), ann.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// The sole branch of a one-branch `allOf`, if `value` is such a wrapper.
+fn single_allof_branch(value: &Value) -> Option<&Value> {
+    match value.get("allOf")?.as_array()?.as_slice() {
+        [inner] if inner.is_object() => Some(inner),
+        _ => None,
+    }
+}
+
+/// The node whose `ann_key` annotation governs a property: the use site wins;
+/// without one, a retained one-branch reference wrapper's target supplies it,
+/// matching the former flattening (which merged the target under the use site).
+fn annotation_surface<'v>(mut value: &'v Value, ann_key: &str) -> &'v Value {
+    while value.get(ann_key).is_none() {
+        match single_allof_branch(value) {
+            Some(inner) => value = inner,
+            None => break,
+        }
+    }
+    value
 }
 
 /// Return the JSON instance types accepted by a `type` keyword.
@@ -667,20 +856,31 @@ fn accepted_json_types(value: &Value) -> Option<std::collections::HashSet<&'stat
     Some(types)
 }
 
-/// Validate that allOf branches don't declare disjoint types on the same property.
-fn validate_allof_types(branches: &[Value], path: &str) -> Result<(), ResolveError> {
+/// Validate that conjunct layers don't declare disjoint types on the same property.
+/// Unlike annotations (where use-site overrides target), `type` assertions across
+/// a property's single-`allOf` wrapper chain apply conjunctively, so every `type`
+/// along the wrapper chain is intersected.
+fn validate_layer_types(layers: &[&ConjunctLayer<'_>], path: &str) -> Result<(), ResolveError> {
     let mut prop_types: std::collections::HashMap<
         String,
         (std::collections::HashSet<&'static str>, String),
     > = std::collections::HashMap::new();
-    for branch in branches {
-        let props = branch
-            .as_object()
-            .and_then(|o| o.get("properties"))
-            .and_then(|p| p.as_object());
-        if let Some(props) = props {
+    for layer in layers {
+        if let Some(props) = layer.properties {
             for (name, prop) in props {
-                if let Some(type_val) = prop.as_object().and_then(|p| p.get("type")) {
+                let mut surfaces = Vec::new();
+                let mut cur = prop;
+                loop {
+                    surfaces.push(cur);
+                    match single_allof_branch(cur) {
+                        Some(inner) => cur = inner,
+                        None => break,
+                    }
+                }
+                for surface in surfaces.into_iter().rev() {
+                    let Some(type_val) = surface.as_object().and_then(|p| p.get("type")) else {
+                        continue;
+                    };
                     let Some(types) = accepted_json_types(type_val) else {
                         continue;
                     };
