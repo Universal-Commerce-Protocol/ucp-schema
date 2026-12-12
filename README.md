@@ -636,6 +636,44 @@ ucp-schema export resolved.json -o exported.json --pretty
 ucp-schema export mcp.openrpc.json --schema-pointer /components/schemas/Checkout -o checkout.json
 ```
 
+## Experimental layered type output
+
+The flat `generate-types` default is unchanged. Opt in to exact modular output
+with explicit operation/direction and a **fresh or empty, symlink-free destination
+outside the source tree** (source ancestors are also forbidden):
+
+```bash
+ucp-schema generate-types --layered --profile profile.json \
+  --op complete --request --entry Complete --out-dir /safe/fresh/exact
+ucp-schema generate-types --layered --schema-dir /path/to/spec/source \
+  --vertical shopping --capability dev.ucp.shopping.checkout \
+  --extension dev.ucp.common.payment.ap2_mandate \
+  --schema-local-base /path/to/spec/source --schema-remote-base https://ucp.dev/ \
+  --op complete --request --entry Complete --dto-view --out-dir /safe/fresh/dto
+```
+
+`--dto-view` explicitly selects separate DTO documents. It removes only `anyOf`
+whose **every** branch is exactly `{}`, `true`, or `{"properties":{}}`; manifests
+report the rule, count, and original exact-document pointers. Exact schemas and
+reuse receipts are untouched. Nothing is flattened, subtracted, or format-stripped.
+For heterogeneous multi-root profiles, repeat `--op CAPABILITY=OP` (and optionally
+`--def CAPABILITY=DEFINITION`). Entries and extension views are capability-qualified;
+all roots share one emitter, not manually merged definition pools.
+
+Pinned Python 3.13 consumer replay:
+
+```bash
+UCP_COMPILER_CORPUS=/path/to/spec/source tests/consumer/replay.sh
+```
+
+The actual generator/probe passes synthetic nested overlays, two singleton classes
+inheriting the same base, and AP2 required payment/mandate decode and exact-schema
+encode samples. Serialize with
+`model_dump(mode='json', by_alias=True, exclude_unset=True)` to avoid inserting null
+for absent optional fields. These samples are not universal generator correctness.
+Certificates remain a separate library-only validation domain. See
+[docs/COMPILER.md](docs/COMPILER.md) for APIs, preservation argument, and limits.
+
 ## More Information
 
 See [FAQ.md](./FAQ.md) for common questions about validator behavior, design decisions, and edge cases.
