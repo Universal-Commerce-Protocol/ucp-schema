@@ -72,6 +72,25 @@ Only two rewrites are implemented:
 
 Both require strict total serialized-byte reduction. Before returning, the serialized-and-reparsed output is structurally checked against the input graph via `graph::equivalent`, rejecting direct `$ref` cycles and any rewrite that changes labels, applicator positions, or resolved reference targets.
 
+## Layered output and DTO consumer
+
+`compile_layered` / `compile_layered_roots` compile complete base and singleton-extension operation views with explicit `OperationKey`s. Supported layered activations are direct-parent views; unsupported transitive ancestry diagnoses rather than guessing. `ShareDisposition::NoShare` is explicit when no complete base copy can be reused.
+
+Whole-base sharing compares a candidate from its complete owning graph only against its declared parent operation via `graph::equivalent`—never by basename, PascalCase, or heuristic field subtraction. Every emitted operation is re-registered and graph-compared against its original complete singleton view.
+
+Output layout is `manifest.json` outside `schemas/base/types.json` and `schemas/extensions/...json`. Multiple roots use capability-qualified entries and parent-qualified extension views. The writer preflights leaf, trailing-slash, and descendant symlinks, case collisions, and reserved filenames before requiring a fresh or empty destination, without walking OS ancestor directories such as `/tmp`.
+
+```bash
+ucp-schema generate-types --layered --profile profile.json --op complete --request --entry Complete --out-dir /safe/fresh/exact
+ucp-schema generate-types --layered --schema-dir /path/to/spec/source --vertical shopping --capability dev.ucp.shopping.checkout --extension dev.ucp.common.payment.ap2_mandate --schema-local-base /path/to/spec/source --schema-remote-base https://ucp.dev/ --op complete --request --entry Complete --dto-view --out-dir /safe/fresh/dto
+```
+
+`dto_view` is a separate terminal adapter whose sole bottom-up rule removes an `anyOf` when **every** branch is `{}`, `true`, or `{"properties":{}}`. Exact documents and `ReuseReceipt`s are preserved in `manifest.json` alongside each recorded DTO removal. Pinned consumer tests (`tests/consumer/replay.sh`) verify Python 3.13 / `datamodel-code-generator==0.33.0` / `pydantic==2.11.7` inheritance and round-trip encoding against `jsonschema==4.25.1` with `FORMAT_CHECKER`.
+
+## Independent validation certificates
+
+`compile_independent_layers` prepares complete base and singleton layers (regardless of base position in `Activation`) without implicitly certifying subsets. `IndependentLayers::certify` issues a snapshot-bound `IndependentValidationCertificate` only for an explicitly requested base-first ordered activation in a conservative positive, acyclic, open domain after proving normal-form equality against runtime specialization, invalidating on any raw dependency change.
+
 ## Reproduce verification
 
 ```bash
