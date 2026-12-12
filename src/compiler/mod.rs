@@ -2,7 +2,9 @@
 mod acquire;
 mod activation;
 pub use activation::Activation;
-pub(crate) use activation::{admit_binding, admitted_profile_capabilities};
+pub(crate) use activation::{
+    admit_binding, admitted_profile_capabilities, admitted_profile_mcp_services,
+};
 mod compact;
 mod discovery;
 pub use discovery::{discover_directory, discover_profile};
@@ -12,6 +14,7 @@ mod operation;
 mod relocate;
 pub(crate) mod source;
 
+pub(crate) use acquire::{normalize_uri_key, EdgeError};
 pub use acquire::{AcquiredDocument, Acquirer, AcquisitionPolicy, Mapping};
 pub use compact::{
     compact_mcp_schema, compact_schema, CompactDisposition, CompactOptions, CompactResult,
