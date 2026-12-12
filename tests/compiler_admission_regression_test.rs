@@ -1,8 +1,11 @@
 //! Foundation admission and cache-identity regressions for `compiler`.
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use ucp_schema::{
-    compiler::{compile_profile, discover_profile, Acquirer, AcquisitionPolicy, Activation},
+    compiler::{
+        compile_independent_layers, compile_layered_roots, compile_profile, discover_profile,
+        Acquirer, AcquisitionPolicy, Activation, OperationKey,
+    },
     Capability, Direction, ResolveOptions,
 };
 
@@ -11,6 +14,14 @@ fn save(root: &Path, file: &str, value: Value) {
 }
 fn options() -> ResolveOptions {
     ResolveOptions::new(Direction::Request, "complete")
+}
+fn operation(name: &str, entry: &str) -> OperationKey {
+    OperationKey {
+        capability: name.into(),
+        version: "2026-01-01".into(),
+        entry: entry.into(),
+        options: options(),
+    }
 }
 fn profile(name: &str, schema: &str) -> Value {
     json!({"ucp":{"capabilities":{name:[{"version":"2026-01-01","schema":schema}]}}})
@@ -169,7 +180,10 @@ fn valid_relative_http_and_user_selected_local_sources_still_work() {
         let a = mirrored(d.path(), "https://ucp.dev/");
         compile_profile(&a, &source, "exact", &options()).unwrap();
         let active = discover_profile(&a, &source).unwrap();
-        assert_eq!(active.len(), 1);
+        let mut layers = compile_independent_layers(&a, &active[0], &options()).unwrap();
+        layers
+            .certify(&a, &active[0], active[0].capabilities(), &options())
+            .unwrap();
     }
 }
 
@@ -487,5 +501,84 @@ fn discover_directory_rejects_outside_roots_and_duplicate_root_capabilities_and_
         bundle_err.matches("failed to bundle schema").count(),
         1,
         "double BundleError prefix: {bundle_err}"
+    );
+}
+
+fn colliding_profile(root: &Path) -> Value {
+    let mut caps = serde_json::Map::new();
+    for (i, (base, ext)) in [
+        ("dev.test.b", "dev.test.e__dev.test.a"),
+        ("dev.test.a__dev.test.b", "dev.test.e"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let b = format!("base{i}.json");
+        let e = format!("ext{i}.json");
+        save(root, &b, json!({"name":base,"type":"object"}));
+        save(
+            root,
+            &e,
+            json!({"name":ext,"$defs":{*base:{"allOf":[{"$ref":b},{"properties":{"x":{"type":"string"}}}]}}}),
+        );
+        caps.insert((*base).into(), json!([{"version":"2026-01-01","schema":b}]));
+        caps.insert(
+            (*ext).into(),
+            json!([{"version":"2026-01-01","schema":e,"extends":[base]}]),
+        );
+    }
+    json!({"ucp":{"capabilities":caps}})
+}
+
+#[test]
+fn ambiguous_layered_view_keys_fail_library_without_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let p = colliding_profile(d.path());
+    save(d.path(), "profile.json", p);
+    let a = Acquirer::new(AcquisitionPolicy::new([d.path().into()], false).unwrap());
+    let active = discover_profile(&a, d.path().join("profile.json").to_str().unwrap()).unwrap();
+    let ops = [
+        operation("dev.test.b", "First"),
+        operation("dev.test.a__dev.test.b", "Second"),
+    ];
+    let dest = d.path().canonicalize().unwrap().join("output");
+    let result = compile_layered_roots(&a, &active, &ops).and_then(|out| out.write(&dest));
+    assert!(!dest.exists(), "collision caused output writes");
+    let err = result
+        .expect_err("ambiguous view key silently replaced singleton")
+        .to_string();
+    assert!(err.contains("duplicate layered view key"), "{err}");
+}
+
+#[test]
+fn ambiguous_layered_view_keys_fail_cli_without_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let input = root.join("input");
+    fs::create_dir(&input).unwrap();
+    let p = colliding_profile(&input);
+    save(&input, "profile.json", p);
+    let dest = root.join("output");
+    let out = Command::new(env!("CARGO_BIN_EXE_ucp-schema"))
+        .current_dir(&root)
+        .args(["generate-types", "--layered", "--profile"])
+        .arg(input.join("profile.json"))
+        .args([
+            "--op",
+            "complete",
+            "--request",
+            "--entry",
+            "Complete",
+            "--out-dir",
+        ])
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(!dest.exists(), "collision caused CLI output writes");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("duplicate layered view key"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

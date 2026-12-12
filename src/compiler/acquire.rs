@@ -251,7 +251,6 @@ impl AcquiredDocument {
 /// unrelated cache entries nor unacquired filesystem contents participate.
 #[derive(Default)]
 pub(super) struct SourceReceipt(Vec<AcquiredDocument>);
-#[cfg(test)]
 impl SourceReceipt {
     pub(super) fn agrees(&self, other: &Self) -> bool {
         self.0.len() == other.0.len()
@@ -737,7 +736,6 @@ impl Acquirer {
 
     /// Bundle and retain the full acquired dependency closure, before the
     /// bundler projects referenced fragments or strips storage-only content.
-    #[cfg(test)]
     pub(super) fn bundle_snapshot(
         &self,
         document: &AcquiredDocument,
