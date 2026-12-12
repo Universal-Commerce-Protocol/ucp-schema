@@ -228,6 +228,18 @@ impl AcquiredDocument {
             && self.logical_uri == other.logical_uri
     }
 
+    /// Bundle-node equality: physical identity, origin class, and effective
+    /// schema base (`$id` or retrieval base) must all match.
+    pub(crate) fn same_bundle_node(&self, other: &Self) -> bool {
+        self.same_resource(other)
+            && self.origin == other.origin
+            && self.effective_id == other.effective_id
+    }
+
+    pub(crate) fn effective_id(&self) -> &str {
+        &self.effective_id
+    }
+
     pub(crate) fn is_file_origin(&self) -> bool {
         self.origin == Origin::File
     }
@@ -270,7 +282,7 @@ struct Cache {
     claims: HashMap<String, PhysicalId>,
 }
 
-enum EdgeError {
+pub(crate) enum EdgeError {
     Terminal(LinkError),
     MissingResource(LinkError),
 }
@@ -481,6 +493,48 @@ impl Acquirer {
             effective_id: claim,
             value: winning,
         })
+    }
+
+    /// Acquire an optional local file inside `policy.roots`: returns `Ok(None)`
+    /// ONLY on confirmed in-root `NotFound` (with no symlink escape), failing
+    /// closed on out-of-root paths, broken symlinks, permission errors, or bad JSON.
+    pub(crate) fn acquire_optional_local(
+        &self,
+        path: &Path,
+    ) -> Result<Option<AcquiredDocument>, LinkError> {
+        let canonical = match self.local_path_for_crawl(path) {
+            Ok(c) => c,
+            Err(EdgeError::MissingResource(_)) => return Ok(None),
+            Err(EdgeError::Terminal(e)) => return Err(e),
+        };
+        let uri = Url::from_file_path(&canonical)
+            .map_err(|()| error("invalid file path"))?
+            .to_string();
+        self.load_resolved(PhysicalId::Local(canonical), Origin::File, uri)
+            .map(Some)
+    }
+
+    /// Acquire an absolute schema reference URI from `parent` using the same
+    /// per-edge `$id`-relocation and origin-containment rules as `bundle`.
+    pub(crate) fn acquire_schema_reference(
+        &self,
+        parent: &AcquiredDocument,
+        reference: &str,
+    ) -> Result<(AcquiredDocument, String), LinkError> {
+        self.acquire_auxiliary_edge(parent, reference)
+            .map_err(EdgeError::into_link_error)
+    }
+
+    pub(crate) fn acquire_auxiliary_edge(
+        &self,
+        parent: &AcquiredDocument,
+        reference: &str,
+    ) -> Result<(AcquiredDocument, String), EdgeError> {
+        let mut parsed = Url::parse(reference).map_err(|e| EdgeError::Terminal(error(e)))?;
+        let fragment = parsed.fragment().unwrap_or("").to_owned();
+        parsed.set_fragment(None);
+        let doc = self.acquire_crawled_edge(parent, parsed.as_str())?;
+        Ok((doc, fragment))
     }
 
     /// Enumerate `.json` files in an authorized directory inside `policy.roots`
@@ -1011,7 +1065,7 @@ fn collect_document_external_refs(
     Ok(external)
 }
 
-fn normalize_uri_key(raw_uri: &str) -> Result<String, LinkError> {
+pub(crate) fn normalize_uri_key(raw_uri: &str) -> Result<String, LinkError> {
     match Url::parse(raw_uri) {
         Ok(mut u) if matches!(u.scheme(), "http" | "https") => {
             u.set_fragment(None);

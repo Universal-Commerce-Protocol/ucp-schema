@@ -57,6 +57,7 @@
 pub mod codegen;
 pub mod compiler;
 pub mod export;
+pub mod mcp;
 pub use export::export_schema;
 mod compose;
 mod error;

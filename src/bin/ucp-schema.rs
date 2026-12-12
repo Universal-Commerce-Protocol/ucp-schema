@@ -89,6 +89,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Compile exact MCP tools from canonical OpenRPC services.
+    GenerateMcp(McpArgs),
+
     /// Link a local, already-resolved Draft 2020-12 schema without fetching or factoring.
     Export(ExportArgs),
 
@@ -115,6 +118,36 @@ enum Commands {
         group(clap::ArgGroup::new("src").required(true).args(["profile", "schema_dir"]))
     )]
     GenerateOpenapi(GenerateOpenapiArgs),
+}
+
+#[derive(Args)]
+struct McpArgs {
+    #[arg(
+        long,
+        required_unless_present = "schema_dir",
+        conflicts_with = "schema_dir"
+    )]
+    profile: Option<String>,
+    #[arg(long, required_unless_present = "profile", requires = "vertical")]
+    schema_dir: Option<PathBuf>,
+    #[arg(long, requires = "schema_dir")]
+    vertical: Option<String>,
+    #[arg(long, requires = "schema_dir")]
+    capability: Vec<String>,
+    #[arg(long, requires = "schema_dir")]
+    extension: Vec<String>,
+    #[arg(long)]
+    schema_local_base: Option<PathBuf>,
+    #[arg(long, requires = "schema_local_base")]
+    schema_remote_base: Option<String>,
+    #[arg(long)]
+    omit_meta: bool,
+    #[arg(long)]
+    include_output_schemas: bool,
+    #[arg(long)]
+    no_compact: bool,
+    #[arg(long, short)]
+    output: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -378,6 +411,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
+        Commands::GenerateMcp(args) => run_generate_mcp(args),
         Commands::Export(args) => run_export(args),
         Commands::Resolve(args) => run_resolve(args),
         Commands::Compose(args) => run_compose(args),
@@ -391,6 +425,87 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => ExitCode::from(code),
     }
+}
+
+fn local_profile_path(source: &str) -> Result<Option<PathBuf>, &'static str> {
+    if cfg!(windows)
+        && !source.get(1..).is_some_and(|rest| rest.starts_with("://"))
+        && matches!(
+            Path::new(source).components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return Ok(Some(PathBuf::from(source)));
+    }
+    match url::Url::parse(source) {
+        Ok(uri) if uri.scheme() == "file" => Ok(Some(
+            uri.to_file_path()
+                .map_err(|()| "invalid profile file URI")?,
+        )),
+        Ok(_) => Ok(None),
+        Err(_) => Ok(Some(PathBuf::from(source))),
+    }
+}
+
+fn run_generate_mcp(args: McpArgs) -> Result<(), u8> {
+    use ucp_schema::{
+        compiler::{Acquirer, AcquisitionPolicy},
+        mcp::{generate_directory, generate_profile, GenerateMcpOptions},
+    };
+    let compile = || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let mut roots = Vec::new();
+        if let Some(base) = &args.schema_local_base {
+            roots.push(base.clone());
+        }
+        if let Some(dir) = &args.schema_dir {
+            roots.push(dir.clone());
+        }
+        if let Some(profile) = &args.profile {
+            if let Some(path) = local_profile_path(profile)? {
+                let path = path.canonicalize()?;
+                roots.push(path.parent().ok_or("profile has no parent")?.to_path_buf());
+            }
+        }
+        let mut policy = AcquisitionPolicy::new(roots, cfg!(feature = "remote"))?;
+        if let (Some(remote), Some(local)) = (&args.schema_remote_base, &args.schema_local_base) {
+            policy = policy.with_mirror(remote, local)?;
+        }
+        let acquirer = Acquirer::new(policy);
+        let options = GenerateMcpOptions {
+            omit_meta: args.omit_meta,
+            include_output_schemas: args.include_output_schemas,
+            compact: !args.no_compact,
+        };
+        Ok(if let Some(profile) = &args.profile {
+            generate_profile(&acquirer, profile, &options)?
+        } else {
+            generate_directory(
+                &acquirer,
+                args.schema_dir.as_deref().ok_or("missing directory")?,
+                args.vertical.as_deref().ok_or("missing vertical")?,
+                &args.capability,
+                &args.extension,
+                &options,
+            )?
+        })
+    };
+    let value = compile().map_err(|e| {
+        eprintln!("Error: {e}");
+        1u8
+    })?;
+    let text = serde_json::to_string_pretty(&value).map_err(|e| {
+        eprintln!("Error: {e}");
+        1u8
+    })?;
+    if let Some(path) = args.output {
+        std::fs::write(path, format!("{text}\n")).map_err(|e| {
+            eprintln!("Error: {e}");
+            1u8
+        })?;
+    } else {
+        println!("{text}");
+    }
+    Ok(())
 }
 
 fn run_export(args: ExportArgs) -> Result<(), u8> {
