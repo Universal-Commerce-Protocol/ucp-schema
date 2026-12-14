@@ -487,10 +487,11 @@ mod tests {
         let err = validate_against_schema(&schema, &json!("ok")).unwrap_err();
         assert!(
             matches!(
-                err,
-                ValidateError::Resolve(ResolveError::InvalidSchema { .. })
+                &err,
+                ValidateError::Resolve(ResolveError::InvalidSchema { message })
+                    if message.contains("external schema retrieval is disabled")
             ),
-            "expected InvalidSchema when resolving unbundled file:// ref, got {err:?}"
+            "expected OfflineRetriever InvalidSchema for unbundled file:// ref, got {err:?}"
         );
     }
 
@@ -508,10 +509,11 @@ mod tests {
         let err = validate_against_schema(&schema, &json!("ok")).unwrap_err();
         assert!(
             matches!(
-                err,
-                ValidateError::Resolve(ResolveError::InvalidSchema { .. })
+                &err,
+                ValidateError::Resolve(ResolveError::InvalidSchema { message })
+                    if message.contains("external schema retrieval is disabled")
             ),
-            "expected InvalidSchema when resolving unbundled http:// ref, got {err:?}"
+            "expected OfflineRetriever InvalidSchema for unbundled http:// ref, got {err:?}"
         );
         mock.assert();
     }
