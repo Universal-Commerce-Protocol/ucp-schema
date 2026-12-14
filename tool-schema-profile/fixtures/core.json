@@ -733,6 +733,108 @@
       }
     },
     {
+      "id": "C13-nullable-object-and-array",
+      "corpus": "core",
+      "description": "Canonical nullable object (closed with required fields) and nullable array preserving inner structure.",
+      "tool": {
+        "name": "update_delivery_window",
+        "description": "Set or clear a delivery window and optional tags.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["order_id", "window", "tags"],
+          "properties": {
+            "order_id": {
+              "type": "string",
+              "description": "Order identifier."
+            },
+            "window": {
+              "description": "Delivery window or null to clear.",
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["start"],
+                  "properties": {
+                    "start": {
+                      "type": "string",
+                      "description": "ISO start timestamp."
+                    },
+                    "end": {
+                      "type": "string",
+                      "description": "Optional ISO end timestamp."
+                    }
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "tags": {
+              "description": "Replacement labels or null to clear.",
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": [
+          "/properties/order_id",
+          "/properties/window",
+          "/properties/tags"
+        ],
+        "expected_keys_anywhere": [
+          "order_id",
+          "window",
+          "start",
+          "end",
+          "tags"
+        ],
+        "nullable_paths": ["/properties/window", "/properties/tags"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "order_id": "ord_1",
+            "window": { "start": "09:00", "end": "12:00" },
+            "tags": ["fragile"]
+          },
+          {
+            "order_id": "ord_1",
+            "window": null,
+            "tags": null
+          }
+        ],
+        "invalid": [
+          {
+            "order_id": "ord_1",
+            "window": {},
+            "tags": null
+          },
+          {
+            "order_id": "ord_1",
+            "window": { "start": "09:00", "extra": true },
+            "tags": null
+          },
+          {
+            "order_id": "ord_1",
+            "window": null,
+            "tags": [123]
+          }
+        ]
+      }
+    },
+    {
       "id": "R01-defs-use-site-desc",
       "corpus": "core",
       "capability_tag": "local-defs",
@@ -1059,6 +1161,75 @@
                 "host": "a"
               }
             }
+          }
+        ]
+      }
+    },
+    {
+      "id": "R06-nullable-ref",
+      "corpus": "core",
+      "capability_tag": "local-defs",
+      "description": "Canonical nullable union wrapping a local #/$defs reference with inner required fields.",
+      "tool": {
+        "name": "set_fallback_address",
+        "description": "Set or clear a fallback address.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["fallback"],
+          "properties": {
+            "fallback": {
+              "description": "Fallback delivery address or null to clear.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FallbackAddr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "$defs": {
+            "FallbackAddr": {
+              "type": "object",
+              "required": ["postal_code"],
+              "properties": {
+                "street": {
+                  "type": "string"
+                },
+                "postal_code": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "assertions": {
+        "required_paths": ["/properties/fallback"],
+        "expected_keys_anywhere": ["fallback", "street", "postal_code"],
+        "nullable_paths": ["/properties/fallback"]
+      },
+      "witnesses": {
+        "valid": [
+          {
+            "fallback": {
+              "street": "10 Main St",
+              "postal_code": "10001"
+            }
+          },
+          {
+            "fallback": null
+          }
+        ],
+        "invalid": [
+          {
+            "fallback": {
+              "street": "10 Main St"
+            }
+          },
+          {
+            "fallback": "10001"
           }
         ]
       }

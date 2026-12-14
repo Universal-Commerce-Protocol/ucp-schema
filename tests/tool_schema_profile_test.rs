@@ -1,16 +1,17 @@
-//! Self-tests and profile linter for the neutral `ucp-tool-core` tool schema profile suite
+//! Self-tests and profile linter for the neutral `ucp-tool-core/v1` tool schema profile suite
 //! (`tool-schema-profile/fixtures/*.json`).
 //!
 //! Verifies:
-//! 1. Every fixture compiles cleanly as Draft 2020-12 JSON Schema and passes all valid/invalid
-//!    semantic witness instances.
-//! 2. All 17 `core` positive fixtures (12 flat + 5 bounded local `$defs`) and all 3 structural
-//!    `probe-budget` fixtures pass the strict `ucp-tool-core` allowlist linter.
-//! 3. All 14 `probe-compat` / `probe-hazard` fixtures are rejected by the `ucp-tool-core` linter
+//! 1. Every fixture compiles cleanly as Draft 2020-12 JSON Schema (strictly offline) and passes
+//!    all valid/invalid semantic witness instances.
+//! 2. All 19 `core` positive fixtures (13 flat + 6 bounded local `$defs`) and all 3 structural
+//!    `probe-budget` fixtures pass the strict `ucp-tool-core/v1` allowlist linter.
+//! 3. All 14 `probe-compat` / `probe-hazard` fixtures are rejected by the `ucp-tool-core/v1` linter
 //!    with explicit diagnostics.
-//! 4. Mutation tests prove the profile linter catches every forbidden construct (root combinators,
-//!    sibling properties beside `anyOf`, `allOf`/`oneOf`/`not`/`const`/`if`-`then`, dangling or
-//!    cyclic `$ref`, validation siblings on `$ref`, undeclared `required` keys, overlong keys).
+//! 4. Mutation tests prove the profile linter catches every forbidden construct (aligned with
+//!    `validate_tool_core` in the compiler stack: canonical `[non_null, {"type": "null"}]` order,
+//!    Draft 2020-12 root `$schema`, max depth <= 128, percent-decoded `#/$defs/<Name>`, non-empty
+//!    `$defs` keys, ref count <= 16, ref-chain depth <= 2, advisory bound types, and key rules).
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -18,6 +19,17 @@ use std::path::PathBuf;
 
 const MAX_LOCAL_REF_OCCURRENCES: usize = 16;
 const MAX_LOCAL_REF_CHAIN_DEPTH: usize = 2;
+const MAX_SCHEMA_DEPTH: usize = 128;
+
+struct DenyRetriever;
+impl jsonschema::Retrieve for DenyRetriever {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(std::io::Error::other(format!("profile test denies retrieval: {uri}")).into())
+    }
+}
 
 const ALLOWED_PRIMITIVE_TYPES: &[&str] = &[
     "object", "array", "string", "integer", "number", "boolean", "null",
@@ -84,6 +96,37 @@ fn is_portable_property_key(key: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
 }
 
+fn valid_escape(token: &str) -> bool {
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn unescape_pointer_token(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
@@ -96,7 +139,50 @@ fn pointer_path(path: &str, token: &str) -> String {
     format!("{}/{}", path, escape_pointer_token(token))
 }
 
-/// Lint one JSON Schema against the `ucp-tool-core` baseline profile (including bounded
+/// Decode a URI-fragment `#/$defs/<token>` reference: percent-decode once, reject
+/// empty names (`#/$defs/`) and sub-property slashes, validate RFC 6901 `~0`/`~1`
+/// escapes, and unescape the target `$defs` key.
+fn parse_local_def_ref(r: &str) -> Option<String> {
+    let raw_fragment = r.strip_prefix('#')?;
+    let decoded_fragment = percent_decode_utf8(raw_fragment)?;
+    let token = decoded_fragment.strip_prefix("/$defs/")?;
+    if token.is_empty() || token.contains('/') || !valid_escape(token) {
+        return None;
+    }
+    Some(unescape_pointer_token(token))
+}
+
+fn is_direct_null_branch(branch: &Value, root_defs: Option<&Map<String, Value>>) -> bool {
+    let mut cur = branch;
+    let mut seen = BTreeSet::new();
+    for _ in 0..=MAX_LOCAL_REF_CHAIN_DEPTH {
+        if cur.get("type").and_then(Value::as_str) == Some("null")
+            || cur
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.contains(&Value::Null))
+        {
+            return true;
+        }
+        let Some(target_name) = cur
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(parse_local_def_ref)
+        else {
+            break;
+        };
+        if !seen.insert(target_name.clone()) {
+            break;
+        }
+        let Some(next) = root_defs.and_then(|defs| defs.get(&target_name)) else {
+            break;
+        };
+        cur = next;
+    }
+    false
+}
+
+/// Lint one JSON Schema against the `ucp-tool-core/v1` baseline profile (including bounded
 /// acyclic local `#/$defs/<escaped-name>` references). Returns a list of diagnostic strings;
 /// empty means conformant.
 fn lint_ucp_tool_core(schema: &Value) -> Vec<String> {
@@ -126,12 +212,13 @@ fn lint_ucp_tool_core(schema: &Value) -> Vec<String> {
     }
 
     let mut total_ref_count = 0usize;
-    let mut def_edges: HashMap<String, Vec<String>> = HashMap::new();
+    let mut def_edges: HashMap<String, BTreeSet<String>> = HashMap::new();
 
     lint_node(
         schema,
         "",
         true,
+        0,
         root_defs,
         &mut total_ref_count,
         None,
@@ -143,13 +230,20 @@ fn lint_ucp_tool_core(schema: &Value) -> Vec<String> {
         errors.push(format!(
             "/: `$ref` count {total_ref_count} exceeds max {MAX_LOCAL_REF_OCCURRENCES}"
         ));
+    } else if let Some(defs) = root_defs {
+        // Check acyclicity and max ref-chain depth across root `$defs`.
+        let mut states: HashMap<String, DefVisit> = HashMap::new();
+        for name in defs.keys() {
+            check_def_graph(name, &def_edges, &mut states, &mut errors);
+        }
     }
 
-    // Check acyclicity and max ref-chain depth across root `$defs`.
-    if let Some(defs) = root_defs {
-        for name in defs.keys() {
-            let mut stack = BTreeSet::new();
-            check_def_graph(name, &def_edges, &mut stack, 1, &mut errors);
+    if errors.is_empty() {
+        if let Err(e) = jsonschema::draft202012::options()
+            .with_retriever(DenyRetriever)
+            .build(schema)
+        {
+            errors.push(format!("/: invalid keyword shape or schema: {e}"));
         }
     }
 
@@ -161,13 +255,20 @@ fn lint_node(
     node: &Value,
     path: &str,
     is_root: bool,
+    depth: usize,
     root_defs: Option<&Map<String, Value>>,
     total_ref_count: &mut usize,
     enclosing_def: Option<&str>,
-    def_edges: &mut HashMap<String, Vec<String>>,
+    def_edges: &mut HashMap<String, BTreeSet<String>>,
     errors: &mut Vec<String>,
 ) {
     let loc = if path.is_empty() { "/" } else { path };
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push(format!(
+            "{loc}: schema depth exceeds max {MAX_SCHEMA_DEPTH}"
+        ));
+        return;
+    }
     let Some(obj) = node.as_object() else {
         errors.push(format!("{loc}: boolean or non-object subschema forbidden"));
         return;
@@ -194,12 +295,47 @@ fn lint_node(
         }
     }
 
+    for key in [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_number() || (key == "multipleOf" && v.as_f64().is_none_or(|n| n <= 0.0)) {
+                errors.push(format!(
+                    "{loc}: `{key}` must be numeric (multipleOf positive)"
+                ));
+            }
+        }
+    }
+    for key in ["minLength", "maxLength", "minItems", "maxItems"] {
+        if obj.get(key).is_some_and(|v| v.as_u64().is_none()) {
+            errors.push(format!("{loc}: `{key}` must be a nonnegative integer"));
+        }
+    }
+    for key in ["pattern", "format"] {
+        if obj.get(key).is_some_and(|v| !v.is_string()) {
+            errors.push(format!("{loc}: `{key}` must be a string"));
+        }
+    }
+    if obj.get("$schema").is_some_and(|v| {
+        v.as_str().map(|s| s.trim_end_matches('#'))
+            != Some("https://json-schema.org/draft/2020-12/schema")
+    }) {
+        errors.push(format!("{loc}: unsupported `$schema` dialect"));
+    }
+
     if let Some(enum_val) = obj.get("enum") {
         match enum_val.as_array() {
-            Some(arr) if !arr.is_empty() && arr.iter().all(|v| !v.is_object() && !v.is_array()) => {
-            }
+            Some(arr)
+                if !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|v| !v.is_object() && !v.is_array() && !v.is_null()) => {}
             _ => errors.push(format!(
-                "{loc}: `enum` must be a non-empty array of scalar literals"
+                "{loc}: `enum` must be a non-empty array of non-null scalar literals"
             )),
         }
     }
@@ -208,6 +344,20 @@ fn lint_node(
         match any_of.as_array() {
             Some(arr) if arr.len() >= 2 => {}
             _ => errors.push(format!("{loc}: `anyOf` must be an array of >= 2 branches")),
+        }
+        if let Some(branches) = any_of.as_array() {
+            if branches.iter().any(|b| is_direct_null_branch(b, root_defs)) {
+                let canonical = branches.len() == 2
+                    && !is_direct_null_branch(&branches[0], root_defs)
+                    && branches[1]
+                        .as_object()
+                        .is_some_and(|o| o.len() == 1 && o.get("type") == Some(&json!("null")));
+                if !canonical {
+                    errors.push(format!(
+                        "{loc}: nullable union must be [non-null schema, {{\"type\": \"null\"}}]"
+                    ));
+                }
+            }
         }
         let bad_siblings: Vec<&str> = obj
             .keys()
@@ -233,9 +383,8 @@ fn lint_node(
                 "{loc}: `$ref` forbids non-annotation siblings {bad_siblings:?}"
             ));
         }
-        match ref_val.as_str() {
-            Some(r) if r.starts_with("#/$defs/") && !r["#/$defs/".len()..].contains('/') => {
-                let target_name = unescape_pointer_token(&r["#/$defs/".len()..]);
+        match ref_val.as_str().and_then(parse_local_def_ref) {
+            Some(target_name) => {
                 let exists = root_defs.is_some_and(|defs| defs.contains_key(&target_name));
                 if !exists {
                     errors.push(format!("{loc}: unresolved `$ref` target `{target_name}`"));
@@ -244,10 +393,10 @@ fn lint_node(
                     def_edges
                         .entry(src_def.to_string())
                         .or_default()
-                        .push(target_name);
+                        .insert(target_name);
                 }
             }
-            _ => errors.push(format!(
+            None => errors.push(format!(
                 "{loc}: `$ref` must be a direct `#/$defs/<name>` pointer, got {ref_val}"
             )),
         }
@@ -287,12 +436,6 @@ fn lint_node(
         }
     }
 
-    if let Some(schema_uri) = obj.get("$schema") {
-        if !schema_uri.is_string() {
-            errors.push(format!("{loc}: `$schema` must be a string"));
-        }
-    }
-
     if let Some(ap) = obj.get("additionalProperties") {
         if !ap.is_boolean() {
             errors.push(format!("{loc}: `additionalProperties` must be boolean"));
@@ -315,6 +458,7 @@ fn lint_node(
                         pv,
                         &prop_path,
                         false,
+                        depth + 1,
                         root_defs,
                         total_ref_count,
                         enclosing_def,
@@ -331,6 +475,7 @@ fn lint_node(
             items,
             &pointer_path(path, "items"),
             false,
+            depth + 1,
             root_defs,
             total_ref_count,
             enclosing_def,
@@ -346,6 +491,7 @@ fn lint_node(
                 br,
                 &format!("{anyof_path}/{i}"),
                 false,
+                depth + 1,
                 root_defs,
                 total_ref_count,
                 enclosing_def,
@@ -358,10 +504,14 @@ fn lint_node(
     if is_root {
         if let Some(defs) = root_defs {
             for (dk, dv) in defs {
+                if dk.is_empty() {
+                    errors.push("/$defs: empty `$defs` key forbidden".to_string());
+                }
                 lint_node(
                     dv,
                     &pointer_path("/$defs", dk),
                     false,
+                    depth + 1,
                     root_defs,
                     total_ref_count,
                     Some(dk.as_str()),
@@ -373,37 +523,48 @@ fn lint_node(
     }
 }
 
+#[derive(Clone, Copy)]
+enum DefVisit {
+    Visiting,
+    Done(usize),
+}
+
 fn check_def_graph(
     def_name: &str,
-    edges: &HashMap<String, Vec<String>>,
-    visiting: &mut BTreeSet<String>,
-    depth: usize,
+    edges: &HashMap<String, BTreeSet<String>>,
+    states: &mut HashMap<String, DefVisit>,
     errors: &mut Vec<String>,
-) {
+) -> usize {
     let def_path = pointer_path("/$defs", def_name);
-    if !visiting.insert(def_name.to_string()) {
-        errors.push(format!("{def_path}: cyclic `$ref` detected"));
-        return;
+    match states.get(def_name).copied() {
+        Some(DefVisit::Visiting) => {
+            errors.push(format!("{def_path}: cyclic `$ref` detected"));
+            return MAX_LOCAL_REF_CHAIN_DEPTH + 1;
+        }
+        Some(DefVisit::Done(d)) => return d,
+        None => {}
     }
-    if depth > MAX_LOCAL_REF_CHAIN_DEPTH {
-        errors.push(format!(
-            "{def_path}: `$ref` chain depth {depth} exceeds max {MAX_LOCAL_REF_CHAIN_DEPTH}"
-        ));
-        visiting.remove(def_name);
-        return;
-    }
+    states.insert(def_name.to_string(), DefVisit::Visiting);
+    let mut max_chain = 1usize;
     if let Some(targets) = edges.get(def_name) {
         for target in targets {
-            check_def_graph(target, edges, visiting, depth + 1, errors);
+            let sub = check_def_graph(target, edges, states, errors);
+            max_chain = max_chain.max(1 + sub);
         }
     }
-    visiting.remove(def_name);
+    if max_chain > MAX_LOCAL_REF_CHAIN_DEPTH {
+        errors.push(format!(
+            "{def_path}: `$ref` chain depth {max_chain} exceeds max {MAX_LOCAL_REF_CHAIN_DEPTH}"
+        ));
+    }
+    states.insert(def_name.to_string(), DefVisit::Done(max_chain));
+    max_chain
 }
 
 #[test]
 fn host_profile_fixtures_compile_and_pass_draft_2020_12_witnesses() {
     let fixtures = load_all_fixtures();
-    assert_eq!(fixtures.len(), 34, "expected 34 neutral fixtures");
+    assert_eq!(fixtures.len(), 36, "expected 36 neutral fixtures");
 
     let mut core_count = 0usize;
     let mut compat_count = 0usize;
@@ -417,7 +578,9 @@ fn host_profile_fixtures_compile_and_pass_draft_2020_12_witnesses() {
         let corpus = fix["corpus"].as_str().expect("fixture corpus");
         let schema = &fix["tool"]["inputSchema"];
 
-        let validator = jsonschema::draft202012::new(schema)
+        let validator = jsonschema::draft202012::options()
+            .with_retriever(DenyRetriever)
+            .build(schema)
             .unwrap_or_else(|e| panic!("{id}: Draft 2020-12 compile failed: {e}"));
 
         if let Some(valid_list) = fix["witnesses"]["valid"].as_array() {
@@ -475,13 +638,13 @@ fn host_profile_fixtures_compile_and_pass_draft_2020_12_witnesses() {
     }
 
     assert_eq!(
-        core_count, 17,
-        "12 flat + 5 bounded $defs baseline fixtures"
+        core_count, 19,
+        "13 flat + 6 bounded $defs baseline fixtures"
     );
     assert_eq!(compat_count, 9);
     assert_eq!(hazard_count, 5);
     assert_eq!(budget_count, 3);
-    assert!(total_valid >= 40 && total_invalid >= 35);
+    assert!(total_valid >= 44 && total_invalid >= 40);
 }
 
 #[test]
@@ -495,6 +658,39 @@ fn host_profile_linter_mutation_checks() {
     });
     assert!(lint_ucp_tool_core(&valid_base).is_empty());
 
+    // Positive edge cases aligned with `#138` (`validate_tool_core`):
+    // percent-encoded local `$ref`, `$defs` holding `anyOf`, nested nullable `anyOf`, and `{}` open schema.
+    let valid_edge_cases = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "open": { "description": "Any JSON value." },
+            "encoded": { "$ref": "#/$defs/Choice%20One" },
+            "nested_nullable": {
+                "anyOf": [
+                    { "anyOf": [{ "type": "string" }, { "type": "integer" }] },
+                    { "type": "null" }
+                ]
+            }
+        },
+        "$defs": {
+            "Choice One": {
+                "anyOf": [{ "type": "string" }, { "type": "boolean" }]
+            }
+        }
+    });
+    assert!(
+        lint_ucp_tool_core(&valid_edge_cases).is_empty(),
+        "valid edge cases failed: {:?}",
+        lint_ucp_tool_core(&valid_edge_cases)
+    );
+
+    // Build a 130-level nested schema to verify depth <= 128 check without blowing stack.
+    let mut deep = json!({ "type": "string" });
+    for _ in 0..130 {
+        deep = json!({ "type": "object", "properties": { "a": deep } });
+    }
+
     let invalid_cases: &[(&str, Value)] = &[
         (
             "root_anyOf",
@@ -504,6 +700,39 @@ fn host_profile_linter_mutation_checks() {
             "anyOf_with_sibling_properties",
             json!({ "type": "object", "properties": { "x": { "type": "object", "properties": { "a": { "type": "string" } }, "anyOf": [{ "type": "object" }, { "type": "null" }] } } }),
         ),
+        (
+            "null_first_nullable_anyof",
+            json!({ "type": "object", "properties": { "x": { "anyOf": [{ "type": "null" }, { "type": "string" }] } } }),
+        ),
+        (
+            "ref_to_null_nullable_anyof",
+            json!({
+                "type": "object",
+                "properties": { "x": { "anyOf": [{ "type": "string" }, { "$ref": "#/$defs/N" }] } },
+                "$defs": { "N": { "type": "null" } }
+            }),
+        ),
+        (
+            "three_branch_nullable_anyof",
+            json!({ "type": "object", "properties": { "x": { "anyOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }] } } }),
+        ),
+        (
+            "null_in_enum",
+            json!({ "type": "object", "properties": { "x": { "enum": ["a", null] } } }),
+        ),
+        (
+            "non_2020_12_schema_uri",
+            json!({ "$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {} }),
+        ),
+        (
+            "empty_defs_key",
+            json!({ "type": "object", "properties": {}, "$defs": { "": { "type": "string" } } }),
+        ),
+        (
+            "invalid_tilde_escape_in_ref",
+            json!({ "type": "object", "properties": { "x": { "$ref": "#/$defs/bad~2name" } }, "$defs": { "bad~2name": { "type": "string" } } }),
+        ),
+        ("deep_schema_over_128", deep),
         (
             "const_keyword",
             json!({ "type": "object", "properties": { "v": { "type": "string", "const": "v1" } } }),

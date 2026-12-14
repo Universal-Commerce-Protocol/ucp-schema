@@ -315,6 +315,104 @@ class VerifyGraderTests(unittest.TestCase):
         self.assertEqual(res.verdict, "FAIL_SILENT_OMISSION")
         self.assertTrue(any("ANTHROPIC_400" in n for n in res.notes), res.notes)
 
+    def test_nullable_object_array_and_ref_recurse_into_non_null_branch(self) -> None:
+        # C13 passthrough passes cleanly (no false `dropped items` on nullable array!).
+        c13 = self.fixtures["C13-nullable-object-and-array"]
+        c13_raw = copy.deepcopy(c13["tool"]["inputSchema"])
+        self.assertEqual(
+            verify.grade_one(c13, "json_schema", "gemini", {"ok": True, "schema": c13_raw}).verdict,
+            "ACCEPT_EXACT",
+        )
+
+        # Mutating inner required/openness/field-type inside nullable object must fail even under gemini/stdlib.
+        opened_window = copy.deepcopy(c13_raw)
+        opened_window["properties"]["window"]["anyOf"][0]["additionalProperties"] = True
+        self.assertEqual(
+            verify.grade_one(c13, "json_schema", "gemini", {"ok": True, "schema": opened_window}).verdict,
+            "FAIL_SILENT_MUTATION",
+        )
+
+        mut_item_type = copy.deepcopy(c13_raw)
+        mut_item_type["properties"]["tags"]["anyOf"][0]["items"]["type"] = "integer"
+        self.assertEqual(
+            verify.grade_one(c13, "json_schema", "gemini", {"ok": True, "schema": mut_item_type}).verdict,
+            "FAIL_SILENT_MUTATION",
+        )
+
+        # R06 nullable $ref: dropping inner required in $defs/FallbackAddr must fail.
+        r06 = self.fixtures["R06-nullable-ref"]
+        mut_r06 = copy.deepcopy(r06["tool"]["inputSchema"])
+        mut_r06["$defs"]["FallbackAddr"]["required"] = []
+        self.assertEqual(
+            verify.grade_one(r06, "json_schema", "gemini", {"ok": True, "schema": mut_r06}).verdict,
+            "FAIL_SILENT_MUTATION",
+        )
+
+    def test_nullable_true_rejected_under_generic_even_without_jsonschema(self) -> None:
+        c05 = self.fixtures["C05-nullable-anyof"]
+        leaked = copy.deepcopy(c05["tool"]["inputSchema"])
+        leaked["properties"]["note"] = {"type": "string", "nullable": True, "description": "Optional note."}
+        res = verify.grade_one(c05, "json_schema", "generic", {"ok": True, "schema": leaked})
+        self.assertEqual(res.verdict, "FAIL_SILENT_MUTATION", res.notes)
+
+    def test_schema_valued_additional_properties_flagged_in_core_and_open_object_paths(self) -> None:
+        c08 = self.fixtures["C08-open-vs-closed-objects"]
+        narrowed = copy.deepcopy(c08["tool"]["inputSchema"])
+        narrowed["properties"]["extensions"]["additionalProperties"] = {"type": "string"}
+        res = verify.grade_one(c08, "json_schema", "gemini", {"ok": True, "schema": narrowed})
+        self.assertEqual(res.verdict, "FAIL_SILENT_MUTATION", res.notes)
+
+    def test_conformance_pass_fails_on_probe_silent_drop_and_allows_structured_probe_rejection(self) -> None:
+        fixtures = _schema.load_fixtures()
+        base_results = {
+            f["tool"]["name"]: {"ok": True, "schema": copy.deepcopy(f["tool"]["inputSchema"])}
+            for f in fixtures
+        }
+
+        # Structured probe rejection (`reason` + `pointer`) passes conformance.
+        with_reject = copy.deepcopy(base_results)
+        with_reject["legacy_search"] = {"ok": False, "pointer": "/", "reason": "root anyOf unsupported"}
+        rep_ok = verify.evaluate_submission(fixtures, {"route": "strict-diag", "kind": "json_schema", "results": with_reject}, "generic")
+        self.assertTrue(rep_ok["core_pass"])
+        self.assertTrue(rep_ok["conformance_pass"])
+
+        # Bare `{"ok": false}` missing `reason` & `pointer` fails conformance.
+        bare_reject = copy.deepcopy(base_results)
+        bare_reject["legacy_search"] = {"ok": False}
+        rep_bare = verify.evaluate_submission(fixtures, {"route": "bare-diag", "kind": "json_schema", "results": bare_reject}, "generic")
+        self.assertFalse(rep_bare["conformance_pass"])
+
+        # Non-dict submission entry reports FAIL_SILENT_MUTATION instead of crashing with AttributeError.
+        bad_entry = copy.deepcopy(base_results)
+        bad_entry["legacy_search"] = "oops"
+        rep_bad = verify.evaluate_submission(fixtures, {"route": "bad-entry", "kind": "json_schema", "results": bad_entry}, "generic")
+        self.assertFalse(rep_bad["conformance_pass"])
+
+        # Silent drop on probe P10 fails conformance_pass and CLI exit code even when core passes.
+        dropped_probe = copy.deepcopy(base_results)
+        p10 = self.fixtures["P10-hazard-nested-anyof-siblings"]
+        dropped_probe[p10["tool"]["name"]] = {
+            "ok": True,
+            "schema": {"type": "object", "properties": {"order": {"anyOf": [{"required": ["cart_id"]}]}}},
+        }
+        proc = subprocess.run(
+            [sys.executable, "-B", str(HERE / "verify.py")],
+            input=json.dumps({"route": "probe-dropper", "kind": "json_schema", "results": dropped_probe}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_demo_flag_asserts_outcomes_and_exits_zero(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(HERE / "verify.py"), "--demo"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 class ServeMcpTests(unittest.TestCase):
     def test_stdio_handles_malformed_lines_prefixed_names_and_error_flag(self) -> None:

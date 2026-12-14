@@ -117,24 +117,26 @@ def _expected_keys(fix: dict[str, Any]) -> set[str]:
     return keys
 
 
-def _unwrap_nullable_type(root: dict[str, Any], node: dict[str, Any]) -> tuple[bool, Any]:
-    """Return `(is_nullable, non_null_core_type)` for any canonical or adapted nullable spelling,
-    dereferencing local `$ref`s inside `anyOf` branches."""
+def _unwrap_nullable_node(root: dict[str, Any], node: dict[str, Any]) -> tuple[bool, Any, dict[str, Any] | None]:
+    """Return `(is_nullable, non_null_core_type, non_null_schema_node)` for any canonical
+    or adapted nullable spelling, dereferencing local `$ref`s inside `anyOf` branches."""
     t = node.get("type")
     if node.get("nullable") is True:
-        return True, t
+        return True, t, node
     if isinstance(t, list) and "null" in t:
         non_null = [x for x in t if x != "null"]
-        return True, non_null[0] if len(non_null) == 1 else sorted(str(x) for x in non_null)
+        core_t = non_null[0] if len(non_null) == 1 else sorted(str(x) for x in non_null)
+        return True, core_t, node
     any_of = node.get("anyOf")
     if isinstance(any_of, list):
         deref_branches = [deref_node(root, b) for b in any_of]
         if any(isinstance(b, dict) and b.get("type") == "null" for b in deref_branches):
             non_null_branches = [b for b in deref_branches if not (isinstance(b, dict) and b.get("type") == "null")]
             if len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
-                return True, non_null_branches[0].get("type")
-            return True, None
-    return False, t
+                inner = non_null_branches[0]
+                return True, inner.get("type"), inner
+            return True, None, None
+    return False, t, node
 
 
 def _match_anyof_branches(
@@ -228,9 +230,9 @@ def _compare_core_structure(
         mutations.append(f"mutated schema object at `{loc}` to non-object {g!r}")
         return
 
-    # Compare type + nullability
-    r_null, r_type = _unwrap_nullable_type(raw_root, r)
-    g_null, g_type = _unwrap_nullable_type(got_root, g)
+    # Compare type + nullability, unwrapping single non-null branch for container recursion
+    r_null, r_type, r_inner = _unwrap_nullable_node(raw_root, r)
+    g_null, g_type, g_inner = _unwrap_nullable_node(got_root, g)
     if r_type is not None and g_type != r_type:
         # Allow `const` -> `enum` on untyped literal nodes where type was added, otherwise flag mismatch.
         if not ("const" in r and "type" not in r):
@@ -240,22 +242,25 @@ def _compare_core_structure(
     if not r_null and g_null:
         mutations.append(f"added unexpected nullability at `{loc}`")
 
+    rc = r_inner if isinstance(r_inner, dict) else r
+    gc = g_inner if isinstance(g_inner, dict) else g
+
     # Compare typed enum sets when declared on source node (also discriminates tagged anyOf branches)
-    if isinstance(r.get("enum"), list):
-        g_enum = g.get("enum")
+    if isinstance(rc.get("enum"), list):
+        g_enum = gc.get("enum")
         if not isinstance(g_enum, list):
-            if not (len(r["enum"]) == 1 and "const" in g and json_strict_eq(r["enum"][0], g["const"])):
+            if not (len(rc["enum"]) == 1 and "const" in gc and json_strict_eq(rc["enum"][0], gc["const"])):
                 mutations.append(f"dropped/mutated `enum` at `{loc}` (got {g_enum!r})")
         else:
-            r_ms = _scalar_multiset(r["enum"])
+            r_ms = _scalar_multiset(rc["enum"])
             g_ms = _scalar_multiset(g_enum)
             if r_ms is None or g_ms is None or g_ms != r_ms:
-                mutations.append(f"mutated `enum` at `{loc}`: expected {r['enum']!r}, got {g_enum!r}")
+                mutations.append(f"mutated `enum` at `{loc}`: expected {rc['enum']!r}, got {g_enum!r}")
 
     # Compare `required` membership exactly (both removals and unexpected additions!)
-    if isinstance(r.get("properties"), dict) or isinstance(r.get("required"), list):
-        r_req = r.get("required") if isinstance(r.get("required"), list) else []
-        g_req_raw = g.get("required")
+    if isinstance(rc.get("properties"), dict) or isinstance(rc.get("required"), list):
+        r_req = rc.get("required") if isinstance(rc.get("required"), list) else []
+        g_req_raw = gc.get("required")
         if g_req_raw is None:
             g_req: list[str] = []
         elif isinstance(g_req_raw, list) and all(isinstance(x, str) for x in g_req_raw):
@@ -272,19 +277,23 @@ def _compare_core_structure(
         if added_req:
             mutations.append(f"unexpectedly made optional field(s) required {added_req} at `{loc}`")
 
-    # Compare object openness (`additionalProperties: false` vs open)
-    if r_type == "object" or isinstance(r.get("properties"), dict):
-        r_open = _effective_object_openness(r)
-        g_open = _effective_object_openness(g)
+    # Compare object openness (`additionalProperties: false` vs open vs schema-valued narrowing)
+    if r_type == "object" or isinstance(rc.get("properties"), dict):
+        r_ap = rc.get("additionalProperties")
+        g_ap = gc.get("additionalProperties")
+        if isinstance(g_ap, dict) and not isinstance(r_ap, dict):
+            mutations.append(f"narrowed open object with schema-valued `additionalProperties` at `{loc}`")
+        r_open = _effective_object_openness(rc)
+        g_open = _effective_object_openness(gc)
         if r_open and not g_open:
             mutations.append(f"silently closed open object at `{loc}`")
         elif not r_open and g_open:
             mutations.append(f"silently opened closed object at `{loc}`")
 
-    # Recurse into properties
-    r_props = r.get("properties")
+    # Recurse into properties (on unwrapped non-null branch when nullable)
+    r_props = rc.get("properties")
     if isinstance(r_props, dict):
-        g_props = g.get("properties")
+        g_props = gc.get("properties")
         if not isinstance(g_props, dict):
             if r_props:
                 omissions.append(f"dropped `properties` object at `{loc}`")
@@ -296,24 +305,24 @@ def _compare_core_structure(
                 else:
                     _compare_core_structure(raw_root, got_root, pv, g_props[pk], prop_path, omissions, mutations, depth + 1)
 
-    # Recurse into array items
-    if isinstance(r.get("items"), dict):
-        if isinstance(g.get("items"), dict):
-            _compare_core_structure(raw_root, got_root, r["items"], g["items"], f"{path}/items", omissions, mutations, depth + 1)
+    # Recurse into array items (on unwrapped non-null branch when nullable)
+    if isinstance(rc.get("items"), dict):
+        if isinstance(gc.get("items"), dict):
+            _compare_core_structure(raw_root, got_root, rc["items"], gc["items"], f"{path}/items", omissions, mutations, depth + 1)
         else:
             omissions.append(f"dropped `items` schema at `{loc}`")
 
-    # Recurse into non-nullable `anyOf` unions (order-independent branch matching)
-    if not r_null and isinstance(r.get("anyOf"), list):
-        g_anyof = g.get("anyOf")
+    # Recurse into non-nullable `anyOf` unions (including nested `anyOf` inside a nullable wrapper)
+    if isinstance(rc.get("anyOf"), list) and not _unwrap_nullable_node(raw_root, rc)[0]:
+        g_anyof = gc.get("anyOf")
         if not isinstance(g_anyof, list):
             mutations.append(f"flattened or dropped `anyOf` union at `{loc}`")
-        elif len(g_anyof) != len(r["anyOf"]):
+        elif len(g_anyof) != len(rc["anyOf"]):
             mutations.append(
-                f"mutated `anyOf` branch count at `{loc}`: expected {len(r['anyOf'])}, got {len(g_anyof)}"
+                f"mutated `anyOf` branch count at `{loc}`: expected {len(rc['anyOf'])}, got {len(g_anyof)}"
             )
         else:
-            matched, b_om, b_mut = _match_anyof_branches(raw_root, got_root, r["anyOf"], g_anyof, path, depth)
+            matched, b_om, b_mut = _match_anyof_branches(raw_root, got_root, rc["anyOf"], g_anyof, path, depth)
             if not matched:
                 omissions.extend(b_om)
                 mutations.extend(b_mut)
@@ -336,9 +345,9 @@ def _check_provider_rules(provider: str, schema: dict[str, Any]) -> tuple[list[s
         undoc = find_keywords(schema, _GEMINI_UNDOCUMENTED)
         if undoc:
             mutations.append(f"GEMINI_UNDOCUMENTED_KEYWORDS: {sorted({k for _, k in undoc})}")
-    elif provider == "openai":
+    elif provider in ("openai", "generic"):
         if find_keywords(schema, {"nullable"}):
-            mutations.append("OPENAI_MUTATION: OpenAPI `nullable:true` is not Draft 2020-12")
+            mutations.append(f"{provider.upper()}_MUTATION: OpenAPI `nullable:true` is not Draft 2020-12")
     return omissions, mutations
 
 
@@ -493,14 +502,14 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
         if not isinstance(node, dict):
             omissions.append(f"missing nullable node `{ptr}`")
             continue
-        is_null, _ = _unwrap_nullable_type(schema, node)
+        is_null, _, _ = _unwrap_nullable_node(schema, node)
         if not is_null:
             mutations.append(f"lost nullability at `{ptr}`")
         elif node.get("nullable") is True:
-            if provider in ("anthropic", "openai"):
-                mutations.append(f"leaked OpenAPI `nullable:true` at `{ptr}`")
-            else:
+            if provider == "gemini":
                 transforms.append(f"nullable:true rewrite at `{ptr}`")
+            else:
+                mutations.append(f"leaked OpenAPI `nullable:true` at `{ptr}`")
 
     for ptr, expected_desc in assertions.get("descriptions", {}).items():
         ok, node = resolve_schema_ptr(schema, ptr)
@@ -525,6 +534,8 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
             omissions.append(f"missing open object at `{ptr}`")
         elif node.get("additionalProperties") is False:
             mutations.append(f"silently closed open object at `{ptr}`")
+        elif isinstance(node.get("additionalProperties"), dict):
+            mutations.append(f"narrowed open object with schema-valued `additionalProperties` at `{ptr}`")
 
     for ptr in assertions.get("closed_object_paths", []):
         ok, node = resolve_schema_ptr(schema, ptr)
@@ -580,11 +591,25 @@ def _grade_json_schema(fix: dict[str, Any], provider: str, rec: dict[str, Any]) 
     return GradeResult("ACCEPT_EXACT", [])
 
 
-def grade_one(fix: dict[str, Any], kind: str, provider: str, rec: dict[str, Any] | None) -> GradeResult:
+def grade_one(fix: dict[str, Any], kind: str, provider: str, rec: Any) -> GradeResult:
     if rec is None:
         return GradeResult("FAIL_SILENT_OMISSION", ["tool omitted from emitted output"])
+    if not isinstance(rec, dict):
+        return GradeResult("FAIL_SILENT_MUTATION", [f"invalid non-object submission entry: {rec!r}"])
     if not rec.get("ok"):
-        return GradeResult("REJECT_DIAGNOSTIC", [rec.get("error", "rejected with diagnostic")])
+        reason = rec.get("reason")
+        pointer = rec.get("pointer")
+        missing: list[str] = []
+        if not isinstance(reason, str) or not reason.strip():
+            missing.append("non-empty string `reason`")
+        if not isinstance(pointer, str) or not pointer.strip():
+            missing.append("non-empty string `pointer`")
+        if missing:
+            return GradeResult(
+                "FAIL_SILENT_MUTATION",
+                [f"unstructured rejection missing {' and '.join(missing)}"],
+            )
+        return GradeResult("REJECT_DIAGNOSTIC", [f"{pointer}: {reason}"])
     if kind == "typescript":
         return _grade_typescript(fix, rec)
     return _grade_json_schema(fix, provider, rec)
@@ -597,10 +622,12 @@ def evaluate_submission(
 ) -> dict[str, Any]:
     route = submission.get("route", "unnamed-route")
     kind = submission.get("kind", "json_schema")
-    results = submission.get("results", {})
+    raw_results = submission.get("results", {})
+    results = raw_results if isinstance(raw_results, dict) else {}
     by_corpus: dict[str, Counter[str]] = {}
     scored: list[dict[str, Any]] = []
     core_failures = 0
+    silent_failures = 0
 
     for fix in fixtures:
         corpus = fix["corpus"]
@@ -609,6 +636,8 @@ def evaluate_submission(
         by_corpus[corpus][res.verdict] += 1
         if corpus == "core" and res.verdict not in ("ACCEPT_EXACT", "ACCEPT_ALLOWED_TRANSFORM"):
             core_failures += 1
+        if res.verdict.startswith("FAIL_SILENT_"):
+            silent_failures += 1
         scored.append({
             "id": fix["id"],
             "tool": fix["tool"]["name"],
@@ -622,6 +651,7 @@ def evaluate_submission(
         "kind": kind,
         "provider": provider,
         "core_pass": core_failures == 0,
+        "conformance_pass": core_failures == 0 and silent_failures == 0,
         "summary": {c: dict(cnt) for c, cnt in by_corpus.items()},
         "fixtures": scored,
     }
@@ -644,7 +674,10 @@ def print_report(report: dict[str, Any]) -> None:
         print("  Findings:")
         for f in fails:
             print(f"    - [{f['corpus']}] {f['id']}: {f['verdict']} -> {'; '.join(f['notes'])}")
-    print(f"  core baseline verdict: {'PASS' if report['core_pass'] else 'FAIL'}")
+    print(
+        f"  verdict: core={'PASS' if report['core_pass'] else 'FAIL'}  "
+        f"conformance={'PASS' if report['conformance_pass'] else 'FAIL'}"
+    )
 
 
 def _run_demo(fixtures: list[dict[str, Any]]) -> int:
@@ -678,6 +711,7 @@ def _run_demo(fixtures: list[dict[str, Any]]) -> int:
         ("demo/buggy-anthropic-nullable-leak", "anthropic", leak_nullable),
     )
     print(f"Running {len(demos)} built-in offline demo adapters against {len(fixtures)} fixtures...")
+    reports: dict[str, dict[str, Any]] = {}
     for route, provider, transform in demos:
         sub = {
             "route": route,
@@ -687,18 +721,65 @@ def _run_demo(fixtures: list[dict[str, Any]]) -> int:
                 for f in fixtures
             },
         }
-        print_report(evaluate_submission(fixtures, sub, provider))
+        rep = evaluate_submission(fixtures, sub, provider)
+        reports[route] = rep
+        print_report(rep)
+
+    # Assert expected outcomes so CI catches fixture or grader regressions rather than exiting 0 blindly.
+    errors: list[str] = []
+    loaded_ids = {f["id"] for f in fixtures}
+
+    passthrough = reports["demo/faithful-passthrough"]
+    non_exact = [f["id"] for f in passthrough["fixtures"] if f["verdict"] != "ACCEPT_EXACT"]
+    if not passthrough["conformance_pass"] or non_exact:
+        errors.append(f"faithful-passthrough expected all ACCEPT_EXACT, got non-exact: {non_exact}")
+
+    sibling = reports["demo/buggy-sibling-dropper"]
+    expected_sibling_drops = {
+        "P09-hazard-root-combinator",
+        "P10-hazard-nested-anyof-siblings",
+        "P11-hazard-allof-siblings",
+    } & loaded_ids
+    got_sibling_drops = {
+        f["id"] for f in sibling["fixtures"] if f["verdict"] == "FAIL_SILENT_OMISSION"
+    }
+    if expected_sibling_drops and (sibling["conformance_pass"] or got_sibling_drops != expected_sibling_drops):
+        errors.append(
+            f"buggy-sibling-dropper expected FAIL_SILENT_OMISSION on {sorted(expected_sibling_drops)}, "
+            f"got {sorted(got_sibling_drops)} (conformance_pass={sibling['conformance_pass']})"
+        )
+
+    nullable = reports["demo/buggy-anthropic-nullable-leak"]
+    expected_null_muts = {
+        "C05-nullable-anyof",
+        "C11-optional-vs-nullable",
+        "C13-nullable-object-and-array",
+        "R06-nullable-ref",
+    } & loaded_ids
+    got_null_muts = {
+        f["id"] for f in nullable["fixtures"] if f["verdict"] == "FAIL_SILENT_MUTATION"
+    }
+    if expected_null_muts and (nullable["core_pass"] or got_null_muts != expected_null_muts):
+        errors.append(
+            f"buggy-anthropic-nullable-leak expected FAIL_SILENT_MUTATION on {sorted(expected_null_muts)}, "
+            f"got {sorted(got_null_muts)} (core_pass={nullable['core_pass']})"
+        )
+
+    if errors:
+        for err in errors:
+            sys.stderr.write(f"demo assertion failed: {err}\n")
+        return 1
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Grade a Platform schema adapter against ucp-tool-core.")
+    ap = argparse.ArgumentParser(description="Grade a Platform schema adapter against ucp-tool-core/v1.")
     ap.add_argument("input", nargs="?", help="Adapter output JSON file (reads stdin if omitted).")
     ap.add_argument("--fixtures-dir", type=Path, default=DEFAULT_FIXTURES_DIR)
     ap.add_argument("--corpus", choices=(*CORPUS_ORDER, "all"), default="all")
     ap.add_argument("--provider", choices=("generic", "anthropic", "gemini", "openai"), default="generic")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON report.")
-    ap.add_argument("--demo", action="store_true", help="Run 3 built-in offline demo adapters.")
+    ap.add_argument("--demo", action="store_true", help="Run 3 built-in offline demo adapters and assert outcomes.")
     ap.add_argument("--dump-fixtures", action="store_true", help="Print combined fixtures JSON to stdout.")
     args = ap.parse_args()
 
@@ -708,7 +789,12 @@ def main() -> int:
         sys.stderr.write(f"error: {exc}\n")
         return 2
     if args.dump_fixtures:
-        print(json.dumps({"profile": "ucp-tool-core", "fixtures": fixtures}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"profile": "ucp-tool-core", "profile_version": "ucp-tool-core/v1", "fixtures": fixtures},
+                ensure_ascii=False,
+            )
+        )
         return 0
     if args.demo:
         return _run_demo(fixtures)
@@ -719,7 +805,7 @@ def main() -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print_report(report)
-    return 0 if report["core_pass"] else 1
+    return 0 if report["conformance_pass"] else 1
 
 
 if __name__ == "__main__":

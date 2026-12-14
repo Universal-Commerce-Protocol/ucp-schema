@@ -107,7 +107,7 @@ jobs:
       - name: Run Python conformance kit tests and demo
         run: |
           python3 -B -m unittest discover -s tool-schema-profile -p 'test_*.py' -v
-          python3 -B tool-schema-profile/verify.py --demo > /dev/null
+          python3 -B tool-schema-profile/verify.py --demo
 
   build:
     name: Build Release

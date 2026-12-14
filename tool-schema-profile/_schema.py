@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import unquote
 
 CORPUS_ORDER = ("core", "probe-compat", "probe-hazard", "probe-budget")
 DEFAULT_FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -106,12 +107,14 @@ def deref_node(root: dict[str, Any], node: Any, depth: int = 0) -> Any:
     ref = node["$ref"]
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return node
-    ok, target = resolve_ptr(root, ref[1:])
+    ok, target = resolve_ptr(root, unquote(ref[1:]))
     if not ok or not isinstance(target, dict):
         return node
     merged = dict(deref_node(root, target, depth + 1))
     if "description" in node:
         merged["description"] = node["description"]
+    if "nullable" in node:
+        merged["nullable"] = node["nullable"]
     return merged
 
 
@@ -138,7 +141,7 @@ def collect_property_keys(
     if isinstance(val, dict):
         ref = val.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/") and ref not in seen_refs:
-            ok, target = resolve_ptr(root, ref[1:])
+            ok, target = resolve_ptr(root, unquote(ref[1:]))
             if ok:
                 collect_property_keys(target, out, root, seen_refs | {ref})
         props = val.get("properties")
@@ -198,7 +201,7 @@ def collect_literal_values(
     if isinstance(val, dict):
         ref = val.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/") and ref not in seen_refs:
-            ok, target = resolve_ptr(root, ref[1:])
+            ok, target = resolve_ptr(root, unquote(ref[1:]))
             if ok:
                 collect_literal_values(target, out, root, seen_refs | {ref})
         if "const" in val:
@@ -230,7 +233,7 @@ def find_dangling_refs(doc: Any) -> list[str]:
             ref = node.get("$ref")
             if isinstance(ref, str):
                 if ref.startswith("#/"):
-                    ok, _ = resolve_ptr(doc, ref[1:])
+                    ok, _ = resolve_ptr(doc, unquote(ref[1:]))
                     if not ok:
                         dangling.append(ref)
                 elif ref != "#":

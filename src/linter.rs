@@ -154,24 +154,26 @@ const HYGIENE_SKIP_KEYWORDS: &[&str] = &[
     "dependentRequired",
 ];
 
-/// Safe non-validation sibling keys allowed alongside `$ref` without triggering W012.
-const REF_ANNOTATION_SIBLINGS: &[&str] = &[
-    "$ref",
-    "description",
-    "title",
-    "$comment",
-    "deprecated",
-    "readOnly",
-    "writeOnly",
-    "examples",
-    "ucp_request",
-    "ucp_response",
-    "name",
-    "version",
-];
+/// Redundant or hazardous sibling keywords alongside `$ref` that trigger W012.
+/// Valid Draft 2020-12 narrowing siblings (e.g. `minimum`, `minProperties`,
+/// `pattern`) and `x-*` extensions are intentionally allowed in authored schemas
+/// and lowered by the compiler when targeting restricted profiles.
+const REF_HAZARD_SIBLINGS: &[&str] = &["type", "default"];
 
-/// Additional root-only metadata keys allowed on top-level `$ref` alias schema files.
-const REF_ROOT_META_SIBLINGS: &[&str] = &["$schema", "$id", "$defs", "requires"];
+/// Returns true when a property schema inside an `if` guard is a string `const`
+/// or non-empty string `enum` discriminator (safe to suggest listing in `if.required`
+/// without altering absent-key semantics for range or boolean-false guards).
+fn is_string_discriminator(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if obj.get("const").is_some_and(Value::is_string) {
+        return true;
+    }
+    obj.get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string))
+}
 
 fn is_portable_property_key(key: &str) -> bool {
     let bytes = key.as_bytes();
@@ -776,15 +778,67 @@ impl<'a> LintContext<'a> {
         }
     }
 
-    /// Opinionated source-authoring hygiene checks (`W008`–`W013`) guiding UCP schema authors away
+    /// Recursively check `if.properties` for string `const`/`enum` discriminators missing
+    /// from the enclosing `required` list. Returns `true` if any discriminator exists in
+    /// this subtree so parent `if.properties` objects also require their enclosing key.
+    fn check_if_discriminator_required(
+        &mut self,
+        if_obj: &Map<String, Value>,
+        loc: &str,
+        prefix: &str,
+    ) -> bool {
+        let Some(if_props) = if_obj.get("properties").and_then(Value::as_object) else {
+            return false;
+        };
+        if if_props.is_empty() {
+            return false;
+        }
+        let req_set: HashSet<&str> = if_obj
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+
+        let mut has_discriminator = false;
+        let mut missing: Vec<String> = Vec::new();
+        for (prop_name, prop_schema) in if_props {
+            let full_name = if prefix.is_empty() {
+                prop_name.clone()
+            } else {
+                format!("{prefix}.{prop_name}")
+            };
+            let direct_disc = is_string_discriminator(prop_schema);
+            let nested_disc = prop_schema
+                .as_object()
+                .is_some_and(|sub| self.check_if_discriminator_required(sub, loc, &full_name));
+            if direct_disc || nested_disc {
+                has_discriminator = true;
+                if !req_set.contains(prop_name.as_str()) {
+                    missing.push(full_name);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            self.warn(
+                "W008",
+                loc,
+                format!(
+                    "`if` schema matches string discriminator(s) {:?} without listing them in `required` (vacuously matches absent keys and prevents compiler lowering)",
+                    missing
+                ),
+            );
+        }
+        has_discriminator
+    }
+
+    /// Opinionated source-authoring hygiene checks (`W008`–`W012`) guiding UCP schema authors away
     /// from Draft 2020-12 anti-patterns that break downstream compilers or LLM Platforms:
     ///
-    /// - W008: `if` with `properties` missing matching `required` (vacuously matches `{}` and blocks lowering)
+    /// - W008: `if` with string `const`/`enum` discriminator `properties` missing matching `required`
     /// - W009: `if`/`then` carrying an `else` branch (breaks 3P `allOf` extension composability)
     /// - W010: Property key outside portable 64-char ASCII pattern `^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$`
     /// - W011: Legacy Draft-07 `definitions` instead of Draft 2020-12 `$defs`
-    /// - W012: `$ref` carrying non-annotation validation/default siblings
-    /// - W013: `anyOf`/`oneOf` with sibling `properties` or `required`
+    /// - W012: `$ref` carrying redundant/hazardous `type` or `default` siblings
     fn check_authoring_hygiene(&mut self, root: &Value) {
         walk_schema_objects(root, HYGIENE_SKIP_KEYWORDS, &mut |obj, path| {
             let is_root = path.is_empty();
@@ -793,30 +847,7 @@ impl<'a> LintContext<'a> {
             // W008 & W009: conditional `if`/`then`/`else` discipline
             if let Some(if_val) = obj.get("if") {
                 if let Some(if_obj) = if_val.as_object() {
-                    if let Some(if_props) = if_obj.get("properties").and_then(Value::as_object) {
-                        if !if_props.is_empty() {
-                            let req_set: HashSet<&str> = if_obj
-                                .get("required")
-                                .and_then(Value::as_array)
-                                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                                .unwrap_or_default();
-                            let missing: Vec<&str> = if_props
-                                .keys()
-                                .map(String::as_str)
-                                .filter(|k| !req_set.contains(*k))
-                                .collect();
-                            if !missing.is_empty() {
-                                self.warn(
-                                    "W008",
-                                    loc,
-                                    format!(
-                                        "`if` schema constrains properties {:?} without listing them in `if.required` (vacuously matches absent keys and prevents compiler lowering)",
-                                        missing
-                                    ),
-                                );
-                            }
-                        }
-                    }
+                    self.check_if_discriminator_required(if_obj, loc, "");
                 }
                 if obj.contains_key("else") {
                     self.warn(
@@ -853,38 +884,20 @@ impl<'a> LintContext<'a> {
                 );
             }
 
-            // W012: `$ref` with validation/default siblings
+            // W012: `$ref` with redundant `type` or `default` siblings
             if obj.contains_key("$ref") {
-                let bad_siblings: Vec<&str> = obj
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|k| {
-                        !(REF_ANNOTATION_SIBLINGS.contains(k)
-                            || is_root && REF_ROOT_META_SIBLINGS.contains(k))
-                    })
+                let bad_siblings: Vec<&str> = REF_HAZARD_SIBLINGS
+                    .iter()
+                    .copied()
+                    .filter(|k| obj.contains_key(*k))
                     .collect();
                 if !bad_siblings.is_empty() {
                     self.warn(
                         "W012",
                         loc,
                         format!(
-                            "`$ref` has non-annotation sibling keyword(s) {:?} that downstream adapters and OpenAPI tools often ignore or reject",
+                            "`$ref` has redundant sibling keyword(s) {:?} that downstream adapters and OpenAPI tools often ignore or reject",
                             bad_siblings
-                        ),
-                    );
-                }
-            }
-
-            // W013: `anyOf` / `oneOf` with sibling `properties` or `required`
-            for comb in ["anyOf", "oneOf"] {
-                if obj.contains_key(comb)
-                    && (obj.contains_key("properties") || obj.contains_key("required"))
-                {
-                    self.warn(
-                        "W013",
-                        loc,
-                        format!(
-                            "`{comb}` co-located with sibling `properties`/`required` (causes silent field drops in Code Mode renderers and strict API rejections; wrap in `allOf` or isolate `{comb}`)"
                         ),
                     );
                 }
@@ -919,7 +932,7 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
     // Check that `examples` entries validate against their own (sub)schema
     ctx.check_examples(&schema);
 
-    // Check compiler- and Platform-friendly authoring hygiene (W008–W013) on JSON Schemas
+    // Check compiler- and Platform-friendly authoring hygiene (W008–W012) on JSON Schemas
     if !is_service_definition(&schema) {
         ctx.check_authoring_hygiene(&schema);
     }
@@ -1986,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn lint_authoring_hygiene_w008_to_w013() {
+    fn lint_authoring_hygiene_w008_to_w012() {
         let overlong = "k".repeat(65);
         let res = lint_json(&format!(
             r##"{{
@@ -1996,31 +2009,43 @@ mod tests {
             "$defs": {{ "Base": {{ "type": "string" }} }},
             "properties": {{
                 "{overlong}": {{ "type": "string" }},
-                "ref_with_type": {{ "$ref": "#/$defs/Base", "type": "string", "default": "x" }},
-                "sibling_union": {{
-                    "type": "object",
-                    "properties": {{ "a": {{ "type": "string" }} }},
-                    "anyOf": [{{ "required": ["a"] }}]
-                }}
+                "ref_with_type": {{ "$ref": "#/$defs/Base", "type": "string", "default": "x" }}
             }},
             "allOf": [
                 {{
                     "if": {{ "properties": {{ "kind": {{ "const": "a" }} }} }},
                     "then": {{ "properties": {{ "x": {{ "type": "string" }} }} }},
                     "else": {{ "properties": {{ "y": {{ "type": "string" }} }} }}
+                }},
+                {{
+                    "if": {{
+                        "properties": {{
+                            "eligibility": {{
+                                "properties": {{ "type": {{ "enum": ["member"] }} }}
+                            }}
+                        }}
+                    }},
+                    "then": {{ "properties": {{ "tier": {{ "type": "string" }} }} }}
                 }}
             ]
         }}"##
         ));
         let codes: std::collections::BTreeSet<&str> =
             res.diagnostics.iter().map(|d| d.code.as_str()).collect();
-        for expected in ["W008", "W009", "W010", "W011", "W012", "W013"] {
+        for expected in ["W008", "W009", "W010", "W011", "W012"] {
             assert!(
                 codes.contains(expected),
                 "expected {expected} in diagnostics: {:?}",
                 res.diagnostics
             );
         }
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "W008" && d.message.contains("eligibility.type")),
+            "expected nested discriminator W008: {:?}",
+            res.diagnostics
+        );
     }
 
     #[test]
@@ -2030,16 +2055,43 @@ mod tests {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.com/clean.json",
             "type": "object",
-            "$defs": { "Code": { "type": "string" } },
+            "$defs": {
+                "Code": { "type": "string" },
+                "Amount": { "type": "integer" },
+                "Filter": { "type": "object" }
+            },
             "properties": {
-                "idempotency-key": { "$ref": "#/$defs/Code", "description": "Use-site doc." },
+                "idempotency-key": { "$ref": "#/$defs/Code", "description": "Use-site doc.", "x-custom": true },
+                "fee": { "$ref": "#/$defs/Amount", "minimum": 0 },
+                "filter": { "$ref": "#/$defs/Filter", "minProperties": 1 },
                 "definitions": { "type": "string", "const": "ok" },
-                "else": { "type": "object", "default": { "definitions": 1, "anyOf": [] } }
+                "else": { "type": "object", "default": { "definitions": 1, "anyOf": [] } },
+                "co_located_union": {
+                    "type": "object",
+                    "properties": { "a": { "type": "string" }, "b": { "type": "string" } },
+                    "anyOf": [{ "required": ["a"] }, { "required": ["b"] }]
+                }
             },
             "allOf": [
                 {
                     "if": { "properties": { "kind": { "const": "a" } }, "required": ["kind"] },
                     "then": { "properties": { "x": { "type": "string" } } }
+                },
+                {
+                    "if": {
+                        "properties": {
+                            "eligibility": {
+                                "properties": { "type": { "enum": ["member"] } },
+                                "required": ["type"]
+                            }
+                        },
+                        "required": ["eligibility"]
+                    },
+                    "then": { "properties": { "tier": { "type": "string" } } }
+                },
+                {
+                    "if": { "properties": { "amount": { "minimum": 100 }, "enabled": { "const": false } } },
+                    "then": { "properties": { "note": { "type": "string" } } }
                 }
             ]
         }"##,
@@ -2079,11 +2131,11 @@ mod tests {
             r##"{
             "$id": "https://example.com/container.json",
             "$defs": {
+                "Base": { "type": "string" },
                 "dev.example.cap": {
                     "business_schema": {
                         "type": "object",
-                        "properties": { "a": { "type": "string" } },
-                        "anyOf": [{ "required": ["a"] }]
+                        "properties": { "a": { "$ref": "#/$defs/Base", "type": "string" } }
                     },
                     "platform_schema": {
                         "allOf": [{
@@ -2098,8 +2150,8 @@ mod tests {
         assert!(
             res.diagnostics
                 .iter()
-                .any(|d| d.code == "W013" && d.path.contains("business_schema")),
-            "expected W013 inside business_schema container: {:?}",
+                .any(|d| d.code == "W012" && d.path.contains("business_schema")),
+            "expected W012 inside business_schema container: {:?}",
             res.diagnostics
         );
         assert!(
