@@ -55,7 +55,13 @@ pub fn hoist_inline_conditional_variants(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let root_names = plan_variant_names(&root_entries, root_raw_schemas)?;
+    // Stage 5 copies every root schema into `defs`, so each plan checks both maps, and the
+    // `defs` plan also checks the names the root plan hands out.
+    let (root_names, root_variants) = plan_variant_names(
+        &root_entries,
+        &[&*root_raw_schemas, &*defs],
+        &BTreeSet::new(),
+    )?;
     for (parent_name, mut parent_schema) in root_entries {
         let hoisted =
             extract_hoisted_variants(&parent_name, &mut parent_schema, &root_names[&parent_name]);
@@ -70,7 +76,8 @@ pub fn hoist_inline_conditional_variants(
 
     let def_entries: Vec<(String, Value)> =
         defs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let def_names = plan_variant_names(&def_entries, defs)?;
+    let (def_names, _) =
+        plan_variant_names(&def_entries, &[&*defs, &*root_raw_schemas], &root_variants)?;
     for (parent_name, mut parent_schema) in def_entries {
         let hoisted =
             extract_hoisted_variants(&parent_name, &mut parent_schema, &def_names[&parent_name]);
@@ -92,17 +99,22 @@ pub fn hoist_inline_conditional_variants(
     Ok(())
 }
 
+/// Per parent, the derived variant names that were renamed; plus every final variant name.
+type VariantPlan = (BTreeMap<String, BTreeMap<String, String>>, BTreeSet<String>);
+
 /// Decide the final name of every variant each parent will hoist, so that two parents never
 /// write the same name. `derive_variant_name` drops a parent's leading word, so collision-qualified
 /// parents such as `FoodFulfillmentMethod` and `ShoppingFulfillmentMethod` both derive
 /// `PickupFulfillmentMethod`. When that happens, each colliding variant keeps the words that
 /// distinguish its parent (`FoodPickupFulfillmentMethod`, `ShoppingPickupFulfillmentMethod`).
-/// Names that do not collide are unchanged. A name that still collides, with another variant or
-/// with an existing schema, is an error rather than a silent overwrite.
+/// Names that do not collide are unchanged. A name that still collides, with another variant,
+/// with a schema in any of the `existing` maps, or with a `reserved` name, is an error rather
+/// than a silent overwrite. Returns the plan and every final variant name it hands out.
 fn plan_variant_names(
     entries: &[(String, Value)],
-    existing: &BTreeMap<String, Value>,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, CodegenError> {
+    existing: &[&BTreeMap<String, Value>],
+    reserved: &BTreeSet<String>,
+) -> Result<VariantPlan, CodegenError> {
     let mut derived: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut by_name: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (parent_name, parent_schema) in entries {
@@ -141,9 +153,9 @@ fn plan_variant_names(
                 .insert(final_name.clone(), parent)
                 .map(|other| format!("variants of '{other}' and '{parent}'"))
                 .or_else(|| {
-                    existing
-                        .contains_key(final_name)
-                        .then(|| format!("a variant of '{parent}' and an existing schema"))
+                    (existing.iter().any(|m| m.contains_key(final_name))
+                        || reserved.contains(final_name))
+                    .then(|| format!("a variant of '{parent}' and an existing schema"))
                 });
             if let Some(what) = clash {
                 return Err(CodegenError::ResolveError(ResolveError::InvalidSchema {
@@ -152,7 +164,7 @@ fn plan_variant_names(
             }
         }
     }
-    Ok(plan)
+    Ok((plan, owner.into_keys().collect()))
 }
 
 /// For parents that share a PascalCase word suffix (`FoodFulfillmentMethod`,
@@ -1305,6 +1317,45 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("'PickupMethod'"), "{err}");
+    }
+
+    #[test]
+    fn hoist_inline_conditional_variants_rejects_collisions_across_root_and_defs() {
+        let method = || method_with_pickup("destinations");
+        let schema = || json!({ "type": "object" });
+        for (root, defs, clash) in [
+            // A root variant would replace an existing `$defs` entry when Stage 5 merges.
+            (
+                vec![("FulfillmentMethod", method())],
+                vec![("PickupMethod", schema())],
+                "'PickupMethod'",
+            ),
+            // A `$defs` variant would be replaced by a root schema when Stage 5 merges.
+            (
+                vec![("PickupMethod", schema())],
+                vec![("FulfillmentMethod", method())],
+                "'PickupMethod'",
+            ),
+            // A root variant and a `$defs` variant would derive the same name.
+            (
+                vec![("ShoppingFulfillmentMethod", method())],
+                vec![("FoodFulfillmentMethod", method())],
+                "'PickupFulfillmentMethod'",
+            ),
+        ] {
+            let to_map = |v: Vec<(&str, Value)>| {
+                v.into_iter()
+                    .map(|(k, s)| (k.to_string(), s))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let err = hoist_inline_conditional_variants(
+                &mut to_map(root),
+                &mut to_map(defs),
+                &mut BTreeSet::new(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(clash), "{err}");
+        }
     }
 
     #[test]

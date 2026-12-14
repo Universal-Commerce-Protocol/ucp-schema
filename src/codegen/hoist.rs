@@ -347,7 +347,12 @@ fn ucp_vertical_prefix(item: &LoadedSchema) -> Option<String> {
         .and_then(|id| url::Url::parse(id).ok())
         .filter(|u| u.host_str() == Some("ucp.dev"))
     {
-        return first_specific(parsed.path().split('/').collect());
+        // Versioned ids (`/2026-08-25/schemas/shopping/...`) carry the vertical after `/schemas/`.
+        let path = parsed
+            .path()
+            .split_once("/schemas/")
+            .map_or(parsed.path(), |(_, rel)| rel);
+        return first_specific(path.split('/').collect());
     }
     if let Some(name) = item.name.as_deref() {
         let segs: Vec<&str> = name.split('.').collect();
@@ -701,6 +706,28 @@ mod tests {
                 json!({ "$id": "https://ucp.dev/schemas/common/types/postal_address.json" }),
             );
             assert_eq!(derive_vendor_prefix(&common), None);
+        }
+    }
+
+    #[test]
+    fn derive_vendor_prefix_reads_the_vertical_from_versioned_ucp_ids() {
+        for (id, expected) in [
+            (
+                "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+                Some("Shopping"),
+            ),
+            (
+                "https://ucp.dev/2026-08-25/schemas/food/types/fulfillment_method.json",
+                Some("Food"),
+            ),
+            (
+                "https://ucp.dev/2026-08-25/schemas/common/types/postal_address.json",
+                None,
+            ),
+        ] {
+            // The file sits outside any vertical dir, so only the $id can name the vertical.
+            let item = loaded_from_schema_dir("/work/ucp", "checkout.json", json!({ "$id": id }));
+            assert_eq!(derive_vendor_prefix(&item).as_deref(), expected, "{id}");
         }
     }
 
