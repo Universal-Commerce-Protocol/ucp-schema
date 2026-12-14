@@ -338,6 +338,7 @@ impl<'a> LintContext<'a> {
                 .as_ref()
                 .and_then(|reg| {
                     jsonschema::options()
+                        .with_retriever(crate::validator::OfflineRetriever)
                         .should_validate_formats(true)
                         .with_registry(reg)
                         .build(&serde_json::json!({
