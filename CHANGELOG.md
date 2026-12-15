@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.2.0](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.1.1...v2.2.0) (2026-12-14)
+
+
+### Features
+
+* **deps:** clear CVEs, disable jsonschema default retrievers, unify on reqwest 0.13 + rustls, bump MSRV to 1.91 ([#130](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/130)) ([6040637](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/6040637582e1e6799b94fa01e3410203168d6751))
+
+
+### Bug Fixes
+
+* **codegen:** bound vendor prefixes to the schema dir and keep colliding variants apart ([#132](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/132)) ([97d46c4](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/97d46c418481b273e3bf76438088f95802f42a85))
+* **linter:** accept cancel in VALID_OPERATIONS ([#126](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/126)) ([b3a3e6e](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/b3a3e6e5c380da98ec19dee6f5cba388d124c50e))
+
 ## [2.1.1](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.1.0...v2.1.1) (2026-12-04)
 
 
