@@ -296,7 +296,7 @@ fn resolve_object(
 
     // Properties this direction/operation omits. A conditional whose `if`
     // requires one of them reads a field the payload does not carry, so it
-    // is pruned from `allOf` below instead of constraining the payload.
+    // is pruned below instead of constraining the payload.
     let omitted = omitted_property_names(map, options, path)?;
 
     for (key, value) in map {
@@ -327,7 +327,6 @@ fn resolve_object(
                 // propagate to earlier branches (last-writer-wins), enabling
                 // extension schemas to control visibility of inherited fields.
                 let resolved = resolve_allof(value, options, &child_path)?;
-                let resolved = prune_conditionals_on_omitted(resolved, &omitted);
                 if resolved.as_array().is_some_and(|a| a.is_empty()) {
                     continue;
                 }
@@ -377,6 +376,27 @@ fn resolve_object(
         );
     }
 
+    // Prune conditionals on omitted fields: the object's own `if`/`then` and
+    // matching `allOf` branches. An `allOf` left empty is removed.
+    if !omitted.is_empty() {
+        let drop_if = is_prunable_conditional(&result, &omitted);
+        result = result
+            .into_iter()
+            .filter_map(|(key, value)| match key.as_str() {
+                "if" | "then" if drop_if => None,
+                "allOf" => {
+                    let value = prune_conditionals_on_omitted(value, &omitted);
+                    if value.as_array().is_some_and(|a| a.is_empty()) {
+                        None
+                    } else {
+                        Some((key, value))
+                    }
+                }
+                _ => Some((key, value)),
+            })
+            .collect();
+    }
+
     Ok(Value::Object(result))
 }
 
@@ -404,10 +424,26 @@ fn omitted_property_names(
     Ok(out)
 }
 
-/// Drop `allOf` branches of the form `{ "if": { "required": [..] }, ... }`
-/// whose `if` requires an omitted property, descending into branches that are
-/// pure `allOf` wrappers. Such a conditional can only fire when the payload
-/// carries a field this direction omits, so it describes the other direction.
+/// Whether `obj` holds an `if` whose `required` names an omitted property and
+/// no `else`. Such a conditional can only fire when the payload carries a
+/// field this direction omits, so it describes the other direction. With an
+/// `else`, the `else` is what applies, so the conditional is kept as written.
+fn is_prunable_conditional(obj: &Map<String, Value>, omitted: &[String]) -> bool {
+    !obj.contains_key("else")
+        && obj
+            .get("if")
+            .and_then(|i| i.get("required"))
+            .and_then(Value::as_array)
+            .is_some_and(|req| {
+                req.iter()
+                    .filter_map(Value::as_str)
+                    .any(|r| omitted.iter().any(|o| o == r))
+            })
+}
+
+/// Drop `allOf` branches that are prunable conditionals (see
+/// [`is_prunable_conditional`]), descending into branches that are pure
+/// `allOf` wrappers.
 fn prune_conditionals_on_omitted(value: Value, omitted: &[String]) -> Value {
     if omitted.is_empty() {
         return value;
@@ -421,16 +457,7 @@ fn prune_conditionals_on_omitted(value: Value, omitted: &[String]) -> Value {
             kept.push(branch);
             continue;
         };
-        let reads_omitted = obj
-            .get("if")
-            .and_then(|i| i.get("required"))
-            .and_then(Value::as_array)
-            .is_some_and(|req| {
-                req.iter()
-                    .filter_map(Value::as_str)
-                    .any(|r| omitted.iter().any(|o| o == r))
-            });
-        if reads_omitted {
+        if is_prunable_conditional(&obj, omitted) {
             continue;
         }
         if obj.len() == 1 && obj.contains_key("allOf") {
@@ -1061,6 +1088,130 @@ mod tests {
             "only the nested status conditional is pruned: {req}"
         );
         assert_eq!(all_of[0]["if"]["required"], json!(["mode"]));
+    }
+
+    #[test]
+    fn resolve_keeps_conditionals_with_else_on_omitted_fields() {
+        // The request never carries `status`, so `if` is false and `else`
+        // applies: the branch must stay as written.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "note": { "type": "string" }
+            },
+            "allOf": [
+                { "if": { "required": ["status"] }, "then": {}, "else": { "required": ["note"] } },
+                { "allOf": [ { "if": { "required": ["status"] }, "else": { "required": ["note"] } } ] }
+            ]
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert_eq!(
+            req["allOf"], schema["allOf"],
+            "else branches dropped: {req}"
+        );
+    }
+
+    #[test]
+    fn resolve_prunes_object_level_conditionals_on_omitted_fields() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "note": { "type": "string" }
+            },
+            "if": { "required": ["status"] },
+            "then": { "required": ["note"] },
+            "additionalProperties": true
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert!(
+            req.get("if").is_none() && req.get("then").is_none(),
+            "object-level conditional on omitted `status` survived: {req}"
+        );
+        let keys: Vec<&str> = req
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["type", "properties", "additionalProperties"]);
+
+        let resp = resolve(&schema, &ResolveOptions::new(Direction::Response, "create")).unwrap();
+        assert_eq!(resp["if"], schema["if"]);
+        assert_eq!(resp["then"], schema["then"]);
+    }
+
+    #[test]
+    fn resolve_prunes_all_of_conditional_naming_field_only_in_its_then() {
+        // `status` appears inside the conditional's own `then`; the branch
+        // is still pruned.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "note": { "type": "string" }
+            },
+            "allOf": [
+                {
+                    "if": { "required": ["status"] },
+                    "then": { "properties": { "status": { "const": "done" } }, "required": ["note"] }
+                }
+            ]
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert!(
+            req.get("allOf").is_none(),
+            "conditional kept alive by its own `then`: {req}"
+        );
+    }
+
+    #[test]
+    fn resolve_prunes_object_level_conditional_naming_field_only_in_its_then() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "note": { "type": "string" }
+            },
+            "if": { "required": ["status"] },
+            "then": { "required": ["status", "note"] }
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert!(
+            req.get("if").is_none() && req.get("then").is_none(),
+            "conditional kept alive by its own `then`: {req}"
+        );
+
+        let resp = resolve(&schema, &ResolveOptions::new(Direction::Response, "create")).unwrap();
+        assert_eq!(resp["if"], schema["if"]);
+        assert_eq!(resp["then"], schema["then"]);
+    }
+
+    #[test]
+    fn resolve_prunes_all_of_next_to_own_conditional_and_ref() {
+        // The object's own if/then reads a visible field and stays; the
+        // allOf's only branch is prunable, so the allOf is removed.
+        let schema = json!({
+            "type": "object",
+            "$ref": "#/$defs/base",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "mode": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "if": { "required": ["mode"] },
+            "then": { "required": ["note"] },
+            "allOf": [
+                { "if": { "required": ["status"] }, "then": { "required": ["note"] } }
+            ],
+            "$defs": { "base": { "type": "object" } }
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert!(req.get("allOf").is_none(), "allOf survived: {req}");
+        assert_eq!(req["if"], schema["if"]);
+        assert_eq!(req["then"], schema["then"]);
+        assert_eq!(req["$ref"], schema["$ref"]);
     }
 
     #[test]

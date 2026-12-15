@@ -281,6 +281,167 @@ mod validate_command {
     }
 
     #[test]
+    fn validate_keeps_else_of_a_conditional_on_an_omitted_field() {
+        let dir = TempDir::new().unwrap();
+        let schema = write_temp_file(
+            &dir,
+            "schema.json",
+            r#"{
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "ucp_request": "omit" },
+                    "note": { "type": "string" }
+                },
+                "allOf": [
+                    { "if": { "required": ["status"] }, "then": {}, "else": { "required": ["note"] } },
+                    { "required": [] }
+                ]
+            }"#,
+        );
+        let validate = |payload: &str| {
+            let payload = write_temp_file(&dir, "payload.json", payload);
+            cmd()
+                .args([
+                    "validate",
+                    payload.to_str().unwrap(),
+                    "--schema",
+                    schema.to_str().unwrap(),
+                    "--request",
+                    "--op",
+                    "create",
+                ])
+                .assert()
+        };
+        validate("{}")
+            .code(1)
+            .stderr(predicate::str::contains("note"));
+        validate(r#"{"note": "x"}"#)
+            .success()
+            .stdout(predicate::str::contains("Valid"));
+    }
+
+    #[test]
+    fn validate_schema_agrees_with_resolve_on_a_one_branch_all_of() {
+        // validate --schema bundles the schema, which moves the branch's
+        // if/then onto the object. Both paths must prune it.
+        let dir = TempDir::new().unwrap();
+        let schema = write_temp_file(
+            &dir,
+            "schema.json",
+            r#"{
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "ucp_request": "omit" },
+                    "note": { "type": "string" }
+                },
+                "allOf": [
+                    { "if": { "required": ["status"] }, "then": { "required": ["note"] } }
+                ]
+            }"#,
+        );
+        let payload = write_temp_file(&dir, "payload.json", r#"{"status": "done"}"#);
+        let output = cmd()
+            .args([
+                "resolve",
+                schema.to_str().unwrap(),
+                "--request",
+                "--op",
+                "create",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let resolved = write_temp_file(
+            &dir,
+            "resolved.json",
+            &String::from_utf8(output.stdout).unwrap(),
+        );
+
+        for s in [&schema, &resolved] {
+            cmd()
+                .args([
+                    "validate",
+                    payload.to_str().unwrap(),
+                    "--schema",
+                    s.to_str().unwrap(),
+                    "--request",
+                    "--op",
+                    "create",
+                ])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("Valid"));
+        }
+    }
+
+    #[test]
+    fn validate_schema_agrees_with_resolve_next_to_a_ref() {
+        // A `$ref` sibling keeps the allOf from being flattened; resolve and
+        // validate --schema must still give the same verdict.
+        let dir = TempDir::new().unwrap();
+        write_temp_file(
+            &dir,
+            "base.json",
+            r#"{
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string" },
+                    "note": { "type": "string" }
+                }
+            }"#,
+        );
+        let schema = write_temp_file(
+            &dir,
+            "schema.json",
+            r#"{
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "ucp_request": "omit" },
+                    "note": { "type": "string" }
+                },
+                "allOf": [
+                    { "$ref": "base.json" },
+                    { "if": { "required": ["status"] }, "then": { "required": ["note"] } }
+                ]
+            }"#,
+        );
+        let payload = write_temp_file(&dir, "payload.json", r#"{"status": "done"}"#);
+        let output = cmd()
+            .args([
+                "resolve",
+                schema.to_str().unwrap(),
+                "--request",
+                "--op",
+                "create",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        // Saved next to base.json so its `$ref` still resolves.
+        let resolved = write_temp_file(
+            &dir,
+            "resolved.json",
+            &String::from_utf8(output.stdout).unwrap(),
+        );
+
+        for s in [&schema, &resolved] {
+            cmd()
+                .args([
+                    "validate",
+                    payload.to_str().unwrap(),
+                    "--schema",
+                    s.to_str().unwrap(),
+                    "--request",
+                    "--op",
+                    "create",
+                ])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("Valid"));
+        }
+    }
+
+    #[test]
     fn validate_rejects_a_schema_whose_required_is_not_an_array() {
         // A malformed `required` used to be rewritten to an empty array during
         // resolution, so the constraint vanished and an instance missing the
