@@ -320,12 +320,14 @@ impl<'a> LintContext<'a> {
     ///
     /// A sub-schema is compiled with the root schema registered as a resource, so
     /// document-internal refs such as `#/$defs/x` still resolve from nested example
-    /// sites. If the validator still cannot be compiled, the example is reported as
+    /// sites. The root is bundled first so refs to sibling files resolve too; if
+    /// bundling fails, the unbundled root is used. If the validator still cannot be
+    /// compiled, the example is reported as
     /// W006 rather than passed over: the `$ref` checks confirm a reference
     /// *resolves*, which is a different question from whether the example was
     /// ever validated, and a schema whose refs are all healthy can still have
     /// every example silently unchecked.
-    fn check_examples(&mut self, root: &Value) {
+    fn check_examples(&mut self, root: &Value, file_dir: &Path) {
         let mut registry: Option<Option<jsonschema::Registry<'static>>> = None;
 
         walk_schema_objects(root, EXAMPLE_SKIP_KEYWORDS, &mut |map, path| {
@@ -334,7 +336,13 @@ impl<'a> LintContext<'a> {
             };
 
             let validator = registry
-                .get_or_insert_with(|| build_example_registry(root))
+                .get_or_insert_with(|| {
+                    let mut bundled = root.clone();
+                    match crate::loader::bundle_refs(&mut bundled, file_dir) {
+                        Ok(()) => build_example_registry(&bundled),
+                        Err(_) => build_example_registry(root),
+                    }
+                })
                 .as_ref()
                 .and_then(|reg| {
                     jsonschema::options()
@@ -757,7 +765,7 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
     ctx.check_requires(&schema);
 
     // Check that `examples` entries validate against their own (sub)schema
-    ctx.check_examples(&schema);
+    ctx.check_examples(&schema, file_dir);
 
     // Check for missing $id (warning). Service definitions are OpenAPI/OpenRPC
     // documents, not JSON Schemas: neither root object defines $id, so requiring
@@ -797,11 +805,6 @@ mod tests {
         lint_file(&dir.path().join(target), dir.path())
     }
 
-    // A sub-schema is compiled on its own, so a `$ref` to a sibling file or a
-    // document-level `#/$defs/...` cannot resolve and its examples go
-    // unchecked. Silence there reports a clean file while validating nothing,
-    // so the gap is surfaced as W006. The nested cases are the ones that bite:
-    // examples at the document root compile fine and are genuinely checked.
     // `ucp_` is the spec's prefix, not an extension point, so an
     // unrecognized one is inert, and inert reads exactly like working.
     // Position matters: a definition or property may legitimately be named
@@ -911,8 +914,10 @@ mod tests {
         assert!(result.diagnostics.is_empty());
     }
 
+    // Sibling files are bundled before examples are compiled, so an example
+    // behind a cross-file `$ref` is checked like any other.
     #[test]
-    fn examples_behind_an_external_ref_are_reported_not_skipped() {
+    fn invalid_example_behind_a_cross_file_ref_is_an_error() {
         let result = lint_temp_files(
             &[
                 (
@@ -934,15 +939,75 @@ mod tests {
             ],
             "main.json",
         );
+        let codes_and_paths: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.path.as_str()))
+            .collect();
         assert_eq!(
-            result.status,
-            FileStatus::Warning,
-            "unvalidated examples must not report a clean file: {:?}",
+            codes_and_paths,
+            vec![("E008", "/properties/price/examples/0")],
+            "expected only E008, got {:?}",
             result.diagnostics
+        );
+    }
+
+    #[test]
+    fn valid_example_behind_a_cross_file_ref_passes() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("types")).unwrap();
+        std::fs::write(
+            dir.path().join("defs.json"),
+            r#"{"$id": "https://example.test/defs.json",
+                "$defs": {"code": {"type": "string", "pattern": "^[A-Z]{3}$"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("types/main.json"),
+            r#"{
+                "$id": "https://example.test/types/main.json",
+                "allOf": [{ "$ref": "../defs.json" }],
+                "properties": {
+                    "currency": {
+                        "allOf": [{ "$ref": "../defs.json#/$defs/code" }],
+                        "examples": ["USD", "EUR"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let result = lint_file(&dir.path().join("types/main.json"), dir.path());
+        assert_eq!(result.status, FileStatus::Ok, "{:?}", result.diagnostics);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+
+    // When bundling fails (here, a missing sibling file), the examples stay
+    // unchecked and W006 says so instead of reporting a clean file.
+    #[test]
+    fn examples_behind_an_unresolvable_ref_are_reported_not_skipped() {
+        let result = lint_temp_files(
+            &[(
+                "main.json",
+                r#"{
+                    "$id": "https://example.test/main.json",
+                    "properties": {
+                        "price": {
+                            "allOf": [{ "$ref": "missing.json" }],
+                            "examples": ["not-an-integer"]
+                        }
+                    }
+                }"#,
+            )],
+            "main.json",
         );
         assert!(
             result.diagnostics.iter().any(|d| d.code == "W006"),
             "expected W006, got {:?}",
+            result.diagnostics
+        );
+        assert!(
+            !result.diagnostics.iter().any(|d| d.code == "E008"),
+            "unchecked examples must not be reported as invalid: {:?}",
             result.diagnostics
         );
     }
