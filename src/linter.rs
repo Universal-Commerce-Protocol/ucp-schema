@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::loader::{collect_json_files, load_schema, navigate_fragment, INSTANCE_DATA_KEYWORDS};
+use crate::loader::{collect_json_files, load_schema, INSTANCE_DATA_KEYWORDS};
 use crate::types::{
     is_valid_schema_transition, is_valid_version, json_type_name, Visibility, UCP_ANNOTATIONS,
     VALID_OPERATIONS,
@@ -217,6 +217,52 @@ fn build_example_registry(root: &Value) -> Option<jsonschema::Registry<'static>>
         .ok()
 }
 
+/// Whether a `#...` fragment resolves in `doc`: a percent-encoded JSON Pointer
+/// (RFC 6901 in a URI fragment, RFC 3986) or a plain name declared by `$anchor`
+/// or `$dynamicAnchor` in the document's own resource.
+fn fragment_resolves(doc: &Value, fragment: &str) -> bool {
+    let Some(decoded) = percent_decode(fragment.strip_prefix('#').unwrap_or(fragment)) else {
+        return false;
+    };
+    if decoded.is_empty() || decoded.starts_with('/') {
+        return doc.pointer(&decoded).is_some();
+    }
+    let mut found = false;
+    let mut embedded: Vec<String> = Vec::new();
+    walk_schema_objects(doc, INSTANCE_DATA_KEYWORDS, &mut |map, path| {
+        if embedded.iter().any(|p| path.starts_with(p.as_str())) {
+            return;
+        }
+        // A sub-schema with its own `$id` is a separate resource with its own anchors.
+        if !path.is_empty() && map.contains_key("$id") {
+            embedded.push(format!("{}/", path));
+            return;
+        }
+        found |= ["$anchor", "$dynamicAnchor"]
+            .iter()
+            .any(|k| map.get(*k).and_then(Value::as_str) == Some(decoded.as_str()));
+    });
+    found
+}
+
+/// Decode `%XX` escapes; `None` for a malformed escape or non-UTF-8 result.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 struct LintContext<'a> {
     file: &'a Path,
     diagnostics: Vec<Diagnostic>,
@@ -394,7 +440,7 @@ impl<'a> LintContext<'a> {
 
         if ref_val.starts_with('#') {
             // Internal reference - check anchor resolves
-            if ref_val != "#" && navigate_fragment(root, ref_val).is_err() {
+            if !fragment_resolves(root, ref_val) {
                 self.error("E003", path, format!("anchor not found: {}", ref_val));
             }
             return;
@@ -417,7 +463,7 @@ impl<'a> LintContext<'a> {
             if frag != "#" {
                 match load_schema(&ref_path) {
                     Ok(ref_schema) => {
-                        if navigate_fragment(&ref_schema, frag).is_err() {
+                        if !fragment_resolves(&ref_schema, frag) {
                             self.error(
                                 "E003",
                                 path,
@@ -1817,6 +1863,91 @@ mod tests {
                 && d.message.contains("cancel")),
             "{:?}",
             warn.diagnostics
+        );
+    }
+
+    // Draft 2020-12 fragments: plain-name anchors and percent-encoded pointers
+    // resolve, in the same file and in a sibling file; missing ones are E003.
+    #[test]
+    fn anchor_and_percent_encoded_refs_resolve() {
+        let result = lint_temp_files(
+            &[
+                (
+                    "b.json",
+                    r#"{"$id": "https://example.test/b.json",
+                        "$defs": {"c": {"$anchor": "cents", "type": "integer"}}}"#,
+                ),
+                (
+                    "a.json",
+                    r##"{
+                        "$id": "https://example.test/a.json",
+                        "$defs": {
+                            "money": {"$anchor": "money", "type": "integer"},
+                            "sp ace": {"type": "string"},
+                            "100%": {"type": "string"}
+                        },
+                        "properties": {
+                            "p": {"$ref": "#money"},
+                            "q": {"$ref": "#/$defs/sp%20ace"},
+                            "r": {"$ref": "b.json#cents"},
+                            "s": {"$ref": "#/$defs/100%25"}
+                        }
+                    }"##,
+                ),
+            ],
+            "a.json",
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+
+    #[test]
+    fn missing_anchors_and_bad_escapes_are_still_errors() {
+        let result = lint_temp_files(
+            &[
+                (
+                    "b.json",
+                    r#"{"$id": "https://example.test/b.json", "type": "integer"}"#,
+                ),
+                (
+                    "a.json",
+                    r##"{
+                        "$id": "https://example.test/a.json",
+                        "$defs": {
+                            "nested": {
+                                "$id": "https://example.test/nested.json",
+                                "$anchor": "inner"
+                            },
+                            "sp ace": {"type": "string"}
+                        },
+                        "properties": {
+                            "p": {"$ref": "#nomatch"},
+                            "q": {"$ref": "#/$defs/sp%2"},
+                            "r": {"$ref": "b.json#cents"},
+                            "s": {"$ref": "#inner"},
+                            "t": {"$ref": "#/$defs/sp%2520ace"}
+                        }
+                    }"##,
+                ),
+            ],
+            "a.json",
+        );
+        let paths: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E003")
+            .map(|d| d.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/properties/p",
+                "/properties/q",
+                "/properties/r",
+                "/properties/s",
+                "/properties/t"
+            ],
+            "{:?}",
+            result.diagnostics
         );
     }
 }
