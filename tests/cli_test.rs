@@ -379,6 +379,95 @@ mod validate_command {
     }
 
     #[test]
+    fn validate_schema_agrees_with_resolve_on_siblings_of_a_pruned_conditional() {
+        // Pruning strips only the branch's if/then; its `required` must hold
+        // in both resolve and validate --schema.
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path
+        };
+        let schema = write(
+            "schema.json",
+            r#"{
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "ucp_request": "omit" },
+                    "confirmation": { "type": "string" },
+                    "note": { "type": "string" }
+                },
+                "allOf": [
+                    {
+                        "required": ["note"],
+                        "if": { "required": ["status"] },
+                        "then": { "required": ["confirmation"] }
+                    }
+                ]
+            }"#,
+        );
+        let resolve = |direction: &str| {
+            let output = cmd()
+                .args([
+                    "resolve",
+                    schema.to_str().unwrap(),
+                    direction,
+                    "--op",
+                    "create",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            write(
+                &format!("resolved{direction}.json"),
+                &String::from_utf8(output.stdout).unwrap(),
+            )
+        };
+        let validate = |s: &std::path::Path, direction: &str, payload: &str| {
+            let payload = write("payload.json", payload);
+            cmd()
+                .args([
+                    "validate",
+                    payload.to_str().unwrap(),
+                    "--schema",
+                    s.to_str().unwrap(),
+                    direction,
+                    "--op",
+                    "create",
+                ])
+                .assert()
+        };
+
+        let resolved = resolve("--request");
+        for s in [&schema, &resolved] {
+            validate(s, "--request", "{}")
+                .code(1)
+                .stderr(predicate::str::contains("note"));
+            validate(s, "--request", r#"{"note": "x"}"#)
+                .success()
+                .stdout(predicate::str::contains("Valid"));
+            validate(s, "--request", r#"{"note": "x", "status": "done"}"#)
+                .success()
+                .stdout(predicate::str::contains("Valid"));
+        }
+
+        // The response keeps the conditional.
+        let resolved = resolve("--response");
+        for s in [&schema, &resolved] {
+            validate(s, "--response", r#"{"note": "x", "status": "done"}"#)
+                .code(1)
+                .stderr(predicate::str::contains("confirmation"));
+            validate(
+                s,
+                "--response",
+                r#"{"note": "x", "status": "done", "confirmation": "c"}"#,
+            )
+            .success()
+            .stdout(predicate::str::contains("Valid"));
+        }
+    }
+
+    #[test]
     fn validate_schema_agrees_with_resolve_next_to_a_ref() {
         // A `$ref` sibling keeps the allOf from being flattened; resolve and
         // validate --schema must still give the same verdict.

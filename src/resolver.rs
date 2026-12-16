@@ -327,9 +327,6 @@ fn resolve_object(
                 // propagate to earlier branches (last-writer-wins), enabling
                 // extension schemas to control visibility of inherited fields.
                 let resolved = resolve_allof(value, options, &child_path)?;
-                if resolved.as_array().is_some_and(|a| a.is_empty()) {
-                    continue;
-                }
                 result.insert(key.clone(), resolved);
             }
             "anyOf" | "oneOf" => {
@@ -377,7 +374,8 @@ fn resolve_object(
     }
 
     // Prune conditionals on omitted fields: the object's own `if`/`then` and
-    // matching `allOf` branches. An `allOf` left empty is removed.
+    // the `if`/`then` of matching `allOf` branches. An `allOf` that pruning
+    // leaves empty is removed; one authored empty is kept as written.
     if !omitted.is_empty() {
         let drop_if = is_prunable_conditional(&result, &omitted);
         result = result
@@ -385,8 +383,9 @@ fn resolve_object(
             .filter_map(|(key, value)| match key.as_str() {
                 "if" | "then" if drop_if => None,
                 "allOf" => {
+                    let authored_empty = value.as_array().is_some_and(|a| a.is_empty());
                     let value = prune_conditionals_on_omitted(value, &omitted);
-                    if value.as_array().is_some_and(|a| a.is_empty()) {
+                    if !authored_empty && value.as_array().is_some_and(|a| a.is_empty()) {
                         None
                     } else {
                         Some((key, value))
@@ -441,9 +440,10 @@ fn is_prunable_conditional(obj: &Map<String, Value>, omitted: &[String]) -> bool
             })
 }
 
-/// Drop `allOf` branches that are prunable conditionals (see
-/// [`is_prunable_conditional`]), descending into branches that are pure
-/// `allOf` wrappers.
+/// Strip `if`/`then` from `allOf` branches that are prunable conditionals
+/// (see [`is_prunable_conditional`]), keeping their other keywords; a branch
+/// left empty is dropped. Descends into branches that are pure `allOf`
+/// wrappers.
 fn prune_conditionals_on_omitted(value: Value, omitted: &[String]) -> Value {
     if omitted.is_empty() {
         return value;
@@ -458,7 +458,10 @@ fn prune_conditionals_on_omitted(value: Value, omitted: &[String]) -> Value {
             continue;
         };
         if is_prunable_conditional(&obj, omitted) {
-            continue;
+            obj.retain(|k, _| !matches!(k.as_str(), "if" | "then"));
+            if obj.is_empty() {
+                continue;
+            }
         }
         if obj.len() == 1 && obj.contains_key("allOf") {
             let inner = obj.remove("allOf").unwrap_or(Value::Null);
@@ -1212,6 +1215,85 @@ mod tests {
         assert_eq!(req["if"], schema["if"]);
         assert_eq!(req["then"], schema["then"]);
         assert_eq!(req["$ref"], schema["$ref"]);
+    }
+
+    #[test]
+    fn resolve_keeps_siblings_of_a_pruned_all_of_conditional() {
+        // Only the branch's if/then go; its own `required` still applies.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "confirmation": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "allOf": [
+                {
+                    "required": ["note"],
+                    "if": { "required": ["status"] },
+                    "then": { "required": ["confirmation"] }
+                }
+            ]
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert_eq!(
+            req["allOf"],
+            json!([{ "required": ["note"] }]),
+            "sibling of the pruned conditional lost: {req}"
+        );
+    }
+
+    #[test]
+    fn resolve_prunes_nested_all_of_of_a_stripped_conditional() {
+        // Once if/then are stripped, the branch is a pure allOf wrapper and
+        // its nested branches are pruned too.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "confirmation": { "type": "string" },
+                "note": { "type": "string" }
+            },
+            "allOf": [
+                {
+                    "if": { "required": ["status"] },
+                    "then": { "required": ["confirmation"] },
+                    "allOf": [
+                        { "if": { "required": ["status"] }, "then": { "required": ["confirmation"] } },
+                        { "required": ["note"] }
+                    ]
+                }
+            ]
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert_eq!(
+            req["allOf"],
+            json!([{ "allOf": [{ "required": ["note"] }] }]),
+            "nested allOf not pruned: {req}"
+        );
+    }
+
+    #[test]
+    fn resolve_keeps_an_authored_empty_all_of() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "note": { "type": "string" } },
+            "allOf": []
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert_eq!(req["allOf"], json!([]), "authored allOf dropped: {req}");
+
+        // Also when the object omits a field, so the pruning pass runs.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "ucp_request": "omit" },
+                "note": { "type": "string" }
+            },
+            "allOf": []
+        });
+        let req = resolve(&schema, &ResolveOptions::new(Direction::Request, "create")).unwrap();
+        assert_eq!(req["allOf"], json!([]), "authored allOf dropped: {req}");
     }
 
     #[test]
