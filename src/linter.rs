@@ -221,11 +221,13 @@ fn build_example_registry(root: &Value) -> Option<jsonschema::Registry<'static>>
 /// (RFC 6901 in a URI fragment, RFC 3986) or a plain name declared by `$anchor`
 /// or `$dynamicAnchor` in the document's own resource.
 fn fragment_resolves(doc: &Value, fragment: &str) -> bool {
-    let Some(decoded) = percent_decode(fragment.strip_prefix('#').unwrap_or(fragment)) else {
-        return false;
-    };
-    if decoded.is_empty() || decoded.starts_with('/') {
-        return doc.pointer(&decoded).is_some();
+    let raw = fragment.strip_prefix('#').unwrap_or(fragment);
+    if raw.is_empty() {
+        return true;
+    }
+    // Only pointer fragments are percent-decoded; anchor names match verbatim.
+    if raw.starts_with('/') {
+        return percent_decode(raw).is_some_and(|decoded| doc.pointer(&decoded).is_some());
     }
     let mut found = false;
     let mut embedded: Vec<String> = Vec::new();
@@ -234,13 +236,13 @@ fn fragment_resolves(doc: &Value, fragment: &str) -> bool {
             return;
         }
         // A sub-schema with its own `$id` is a separate resource with its own anchors.
-        if !path.is_empty() && map.contains_key("$id") {
+        if !path.is_empty() && map.get("$id").is_some_and(Value::is_string) {
             embedded.push(format!("{}/", path));
             return;
         }
         found |= ["$anchor", "$dynamicAnchor"]
             .iter()
-            .any(|k| map.get(*k).and_then(Value::as_str) == Some(decoded.as_str()));
+            .any(|k| map.get(*k).and_then(Value::as_str) == Some(raw));
     });
     found
 }
@@ -252,8 +254,9 @@ fn percent_decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -1884,13 +1887,15 @@ mod tests {
                         "$defs": {
                             "money": {"$anchor": "money", "type": "integer"},
                             "sp ace": {"type": "string"},
-                            "100%": {"type": "string"}
+                            "100%": {"type": "string"},
+                            "odd": {"$id": 5, "$anchor": "five", "type": "integer"}
                         },
                         "properties": {
                             "p": {"$ref": "#money"},
                             "q": {"$ref": "#/$defs/sp%20ace"},
                             "r": {"$ref": "b.json#cents"},
-                            "s": {"$ref": "#/$defs/100%25"}
+                            "s": {"$ref": "#/$defs/100%25"},
+                            "t": {"$ref": "#five"}
                         }
                     }"##,
                 ),
@@ -1917,14 +1922,19 @@ mod tests {
                                 "$id": "https://example.test/nested.json",
                                 "$anchor": "inner"
                             },
-                            "sp ace": {"type": "string"}
+                            "sp ace": {"type": "string"},
+                            "money": {"$anchor": "money", "type": "integer"},
+                            "\n": {"type": "integer"}
                         },
                         "properties": {
                             "p": {"$ref": "#nomatch"},
                             "q": {"$ref": "#/$defs/sp%2"},
                             "r": {"$ref": "b.json#cents"},
                             "s": {"$ref": "#inner"},
-                            "t": {"$ref": "#/$defs/sp%2520ace"}
+                            "t": {"$ref": "#/$defs/sp%2520ace"},
+                            "u": {"$ref": "#%2F$defs/money"},
+                            "v": {"$ref": "#%6doney"},
+                            "w": {"$ref": "#/$defs/%+a"}
                         }
                     }"##,
                 ),
@@ -1944,7 +1954,10 @@ mod tests {
                 "/properties/q",
                 "/properties/r",
                 "/properties/s",
-                "/properties/t"
+                "/properties/t",
+                "/properties/u",
+                "/properties/v",
+                "/properties/w"
             ],
             "{:?}",
             result.diagnostics
