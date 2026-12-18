@@ -823,7 +823,7 @@ impl<'a> LintContext<'a> {
                 "W008",
                 loc,
                 format!(
-                    "`if` schema matches string discriminator(s) {:?} without listing them in `required` (vacuously matches absent keys and prevents compiler lowering)",
+                    "`if` schema matches string discriminator(s) {:?} without listing them in `required` (vacuously matches objects where the discriminator is absent, e.g. on partial update schemas)",
                     missing
                 ),
             );
@@ -831,14 +831,13 @@ impl<'a> LintContext<'a> {
         has_discriminator
     }
 
-    /// Opinionated source-authoring hygiene checks (`W008`–`W012`) guiding UCP schema authors away
-    /// from Draft 2020-12 anti-patterns that break downstream compilers or LLM Platforms:
+    /// Source-authoring correctness, composability, portability, and hygiene checks (`W008`–`W012`):
     ///
-    /// - W008: `if` with string `const`/`enum` discriminator `properties` missing matching `required`
-    /// - W009: `if`/`then` carrying an `else` branch (breaks 3P `allOf` extension composability)
-    /// - W010: Property key outside portable 64-char ASCII pattern `^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$`
-    /// - W011: Legacy Draft-07 `definitions` instead of Draft 2020-12 `$defs`
-    /// - W012: `$ref` carrying redundant/hazardous `type` or `default` siblings
+    /// - W008 (Correctness): `if` with string `const`/`enum` discriminator missing matching `required`
+    /// - W009 (Composability): `if`/`then` carrying an `else` branch (breaks 3P `allOf` extensions)
+    /// - W010 (Portability): Property key outside `ucp-tool-core/v1` Rule 6 pattern `^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$`
+    /// - W011 (Hygiene): Legacy Draft-07 `definitions` instead of Draft 2020-12 `$defs`
+    /// - W012 (Hygiene): `$ref` carrying redundant `type` or `default` siblings
     fn check_authoring_hygiene(&mut self, root: &Value) {
         walk_schema_objects(root, HYGIENE_SKIP_KEYWORDS, &mut |obj, path| {
             let is_root = path.is_empty();
@@ -853,7 +852,7 @@ impl<'a> LintContext<'a> {
                     self.warn(
                         "W009",
                         loc,
-                        "`if`/`then` should avoid `else` (breaks third-party `allOf` extension composability and complicates LLM host lowering)",
+                        "`if`/`then` should avoid `else` (breaks third-party `allOf` extension composability when sibling overlays add new branches)",
                     );
                 }
             }
@@ -896,7 +895,7 @@ impl<'a> LintContext<'a> {
                         "W012",
                         loc,
                         format!(
-                            "`$ref` has redundant sibling keyword(s) {:?} that downstream adapters and OpenAPI tools often ignore or reject",
+                            "`$ref` has redundant sibling keyword(s) {:?} (can conflict with or obscure the referenced schema)",
                             bad_siblings
                         ),
                     );
@@ -932,7 +931,7 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
     // Check that `examples` entries validate against their own (sub)schema
     ctx.check_examples(&schema);
 
-    // Check compiler- and Platform-friendly authoring hygiene (W008–W012) on JSON Schemas
+    // Check source-authoring correctness, composability, portability, and hygiene rules (W008–W012) on JSON Schemas
     if !is_service_definition(&schema) {
         ctx.check_authoring_hygiene(&schema);
     }
