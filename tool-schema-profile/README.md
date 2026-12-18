@@ -1,4 +1,6 @@
-# UCP Tool Schema Profile (`ucp-tool-core/v1`) & Platform Conformance Kit
+# UCP Tool Schema Profile (`ucp-tool-core/v1`, DRAFT) & Platform Conformance Kit
+
+> **Status: Draft** — active opt-in profile and conformance kit maintained in `ucp-schema`.
 
 **An opt-in, versioned JSON Schema subset for portable LLM tool calls — plus a zero-dependency conformance kit that catches silent field drops across real Platforms and agent harnesses.**
 
