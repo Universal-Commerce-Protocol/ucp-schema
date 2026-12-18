@@ -986,6 +986,353 @@ fn auxiliary_cross_doc_embedded_ids_and_overlapping_mirror_context_mismatch_reje
     );
 }
 
+#[test]
+fn review_regressions_get_booking_output_root_type_nameless_cap_multihop_and_percent_defs() {
+    // 1. Lodging `get_booking` (`ucp#1257`) and legacy `get_booking_session` both map to `read`.
+    assert_eq!(ucp_method_context("get_booking").unwrap().operation, "read");
+    assert_eq!(
+        ucp_method_context("get_booking_session").unwrap().operation,
+        "read"
+    );
+
+    // 2. Output root with contradictory `type` (`"string"` or `["string", "null"]` alongside
+    // an `object` conjunct) fails closed instead of overwriting `"type"` to `"object"`,
+    // while `["object", "null"]` narrowed by an `object` conjunct succeeds.
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("schemas/common")).unwrap();
+    put(
+        dir.path(),
+        "schemas/test/body.json",
+        json!({"name": "dev.test.body", "type": "object"}),
+    );
+    let acq = Acquirer::new(AcquisitionPolicy::new([dir.path().into()], false).unwrap());
+    let active =
+        ucp_schema::compiler::discover_directory(&acq, dir.path(), "test", &[], &[]).unwrap();
+    for bad_result in [
+        json!({"type": "string", "allOf": [{"type": "object"}]}),
+        json!({"type": ["string", "null"], "$ref": "#/components/schemas/Obj"}),
+    ] {
+        put(
+            dir.path(),
+            "services/test/bad_out.json",
+            json!({
+                "components": { "schemas": { "Obj": { "type": "object" } } },
+                "methods": [{
+                    "name": "get_booking",
+                    "params": [],
+                    "result": { "schema": bad_result }
+                }]
+            }),
+        );
+        let svc = acq
+            .acquire(
+                dir.path()
+                    .join("services/test/bad_out.json")
+                    .to_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        let err = compile_service(
+            &acq,
+            &svc,
+            &active,
+            &std::collections::BTreeMap::from([(
+                "get_booking".into(),
+                ucp_method_context("get_booking").unwrap(),
+            )]),
+            &GenerateMcpOptions {
+                include_output_schemas: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("output root object semantics cannot be established"),
+            "{err}"
+        );
+    }
+    put(
+        dir.path(),
+        "services/test/ok_out.json",
+        json!({
+            "methods": [{
+                "name": "get_booking",
+                "params": [],
+                "result": {
+                    "schema": {
+                        "type": ["object", "null"],
+                        "allOf": [{"type": "object", "properties": {"id": {"type": "string"}}}]
+                    }
+                }
+            }]
+        }),
+    );
+    let ok_svc = acq
+        .acquire(
+            dir.path()
+                .join("services/test/ok_out.json")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+    let ok_compiled = compile_service(
+        &acq,
+        &ok_svc,
+        &active,
+        &std::collections::BTreeMap::from([(
+            "get_booking".into(),
+            ucp_method_context("get_booking").unwrap(),
+        )]),
+        &GenerateMcpOptions {
+            include_output_schemas: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok_compiled["tools"][0]["outputSchema"]["type"], "object");
+
+    // 3. Nameless active capability/extension referenced indirectly through an auxiliary
+    // schema under a different origin/mirror fails closed instead of bundling raw.
+    let ndir = tempfile::tempdir().unwrap();
+    let nroot = ndir.path().canonicalize().unwrap();
+    fs::create_dir_all(nroot.join("caps")).unwrap();
+    fs::create_dir_all(nroot.join("svc")).unwrap();
+    put(
+        &nroot,
+        "caps/nameless_root.json",
+        json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+    );
+    put(
+        &nroot,
+        "caps/nameless_ext.json",
+        json!({
+            "$defs": {
+                "test.example.body": {
+                    "allOf": [
+                        { "$ref": "https://example.test/caps/nameless_root.json" },
+                        { "properties": { "ext_only": { "type": "integer" } }, "required": ["ext_only"] }
+                    ]
+                }
+            }
+        }),
+    );
+    let raw_ext_file_uri = url::Url::from_file_path(nroot.join("caps/nameless_ext.json"))
+        .unwrap()
+        .to_string();
+    put(
+        &nroot,
+        "svc/aux_wrap.json",
+        json!({"$ref": raw_ext_file_uri}),
+    );
+    put(
+        &nroot,
+        "svc/mcp.openrpc.json",
+        json!({
+            "methods": [{
+                "name": "create_body",
+                "params": [
+                    {"name": "body", "required": true, "schema": {"$ref": "https://example.test/caps/nameless_root.json"}},
+                    {"name": "sneak", "required": true, "schema": {"$ref": "aux_wrap.json"}}
+                ],
+                "result": {"schema": {"type": "object"}}
+            }]
+        }),
+    );
+    put(
+        &nroot,
+        "profile.json",
+        json!({
+            "ucp": {
+                "capabilities": {
+                    "test.example.body": [{
+                        "version": "2026-01-01",
+                        "schema": "https://example.test/caps/nameless_root.json"
+                    }],
+                    "test.example.ext": [{
+                        "version": "2026-01-01",
+                        "schema": "https://example.test/caps/nameless_ext.json",
+                        "extends": ["test.example.body"]
+                    }]
+                },
+                "services": {
+                    "test.example.svc": [{
+                        "transport": "mcp",
+                        "schema": "svc/mcp.openrpc.json"
+                    }]
+                }
+            }
+        }),
+    );
+    let nacq = Acquirer::new(
+        AcquisitionPolicy::new([nroot.clone()], false)
+            .unwrap()
+            .with_mirror("https://example.test/caps/", &nroot.join("caps"))
+            .unwrap(),
+    );
+    let nameless_err = generate_profile(
+        &nacq,
+        nroot.join("profile.json").to_str().unwrap(),
+        &GenerateMcpOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        nameless_err.contains("known capability is not an admitted activation root"),
+        "{nameless_err}"
+    );
+
+    // 4. Multi-hop deferred embedded `$id`s in reverse order (`[emb_b, emb_a, pack_a]`, where
+    // `emb_a` inside `pack_a` loads `pack_b` declaring `emb_b`) AND `$defs` keys containing
+    // `%`, spaces, and `/` succeed in both orders.
+    let mdir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(mdir.path().join("schemas/common")).unwrap();
+    put(
+        mdir.path(),
+        "schemas/test/body.json",
+        json!({"name": "dev.test.body", "type": "object"}),
+    );
+    let pack_b_uri = url::Url::from_file_path(mdir.path().join("schemas/test/pack_b.json"))
+        .unwrap()
+        .to_string();
+    put(
+        mdir.path(),
+        "schemas/test/pack_a.json",
+        json!({
+            "$defs": {
+                "100% off / a b": {
+                    "$id": "https://example.test/emb_a",
+                    "allOf": [
+                        { "$ref": pack_b_uri },
+                        { "type": "integer", "minimum": 10 }
+                    ]
+                }
+            }
+        }),
+    );
+    put(
+        mdir.path(),
+        "schemas/test/pack_b.json",
+        json!({
+            "$defs": {
+                "pct 50%": {
+                    "$id": "https://example.test/emb_b",
+                    "type": "integer",
+                    "maximum": 20
+                }
+            }
+        }),
+    );
+    for pack_ref in [
+        "pack_a.json",
+        "pack_a.json#/$defs/100%25%20off%20~1%20a%20b",
+    ] {
+        for reversed in [false, true] {
+            let branches = if !reversed {
+                json!([
+                    { "$ref": "https://example.test/emb_b" },
+                    { "$ref": "https://example.test/emb_a" },
+                    { "$ref": pack_ref }
+                ])
+            } else {
+                json!([
+                    { "$ref": pack_ref },
+                    { "$ref": "https://example.test/emb_a" },
+                    { "$ref": "https://example.test/emb_b" }
+                ])
+            };
+            put(
+                mdir.path(),
+                "schemas/test/multi_aux.json",
+                json!({ "allOf": branches }),
+            );
+            put(
+                mdir.path(),
+                "services/test/mcp.openrpc.json",
+                json!({
+                    "methods": [{
+                        "name": "get_booking",
+                        "params": [
+                            {"name": "body", "required": true, "schema": {"$ref": "../../schemas/test/body.json"}},
+                            {"name": "n", "required": true, "schema": {"$ref": "../../schemas/test/multi_aux.json"}}
+                        ],
+                        "result": {"schema": {"type": "object"}}
+                    }]
+                }),
+            );
+            let macq = Acquirer::new(AcquisitionPolicy::new([mdir.path().into()], false).unwrap());
+            let out = generate_directory(
+                &macq,
+                mdir.path(),
+                "test",
+                &[],
+                &[],
+                &GenerateMcpOptions::default(),
+            )
+            .unwrap();
+            let v = validator(&out["tools"][0]["inputSchema"]);
+            assert!(
+                v.is_valid(&json!({"body": {}, "n": 15})),
+                "pack_ref={pack_ref} reversed={reversed}"
+            );
+            assert!(
+                !v.is_valid(&json!({"body": {}, "n": 5})),
+                "pack_ref={pack_ref} reversed={reversed}"
+            );
+            assert!(
+                !v.is_valid(&json!({"body": {}, "n": 25})),
+                "pack_ref={pack_ref} reversed={reversed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generate_profile_validates_mcp_service_bindings_before_fetching_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let caps_dir = root.join("caps");
+    fs::create_dir_all(&caps_dir).unwrap();
+    // `caps/missing_body.json` is admissible under `test.example.body`, so if
+    // `discover_profile` ran first it would fail trying to read `missing_body.json`;
+    // checking `admitted_profile_mcp_services` first fails immediately on the
+    // unauthorized MCP service host before any capability acquisition.
+    put(
+        &root,
+        "profile.json",
+        json!({
+            "ucp": {
+                "capabilities": {
+                    "test.example.body": [{
+                        "version": "2026-01-01",
+                        "schema": "https://example.test/caps/missing_body.json"
+                    }]
+                },
+                "services": {
+                    "test.example.service": [{
+                        "transport": "mcp",
+                        "schema": "https://evil.example/mcp.openrpc.json"
+                    }]
+                }
+            }
+        }),
+    );
+    let acq = Acquirer::new(
+        AcquisitionPolicy::new([root.clone()], false)
+            .unwrap()
+            .with_mirror("https://example.test/caps/", &caps_dir)
+            .unwrap(),
+    );
+    let err = generate_profile(
+        &acq,
+        root.join("profile.json").to_str().unwrap(),
+        &GenerateMcpOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not namespaced under host"), "{err}");
+}
+
 #[cfg(feature = "remote")]
 #[test]
 fn generate_mcp_cli_enables_remote_feature_for_unmirrored_http_refs() {

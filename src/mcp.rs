@@ -57,7 +57,7 @@ pub fn ucp_method_context(name: &str) -> Result<MethodContext, LinkError> {
         "get_product"
     } else if matches!(
         name,
-        "get_checkout" | "get_cart" | "get_order" | "get_booking_session"
+        "get_checkout" | "get_cart" | "get_order" | "get_booking" | "get_booking_session"
     ) {
         "read"
     } else {
@@ -114,17 +114,33 @@ pub(crate) fn compile_service_with(
     acquirer: &Acquirer,
     service: &AcquiredDocument,
     activations: &[Activation],
+    resolve_context: impl FnMut(&str) -> Result<MethodContext, LinkError>,
+    options: &GenerateMcpOptions,
+) -> Result<Value, LinkError> {
+    let mut builds = BuildCache::default();
+    compile_service_with_cache(
+        acquirer,
+        service,
+        activations,
+        resolve_context,
+        options,
+        &mut builds,
+    )
+}
+
+pub(super) fn compile_service_with_cache(
+    acquirer: &Acquirer,
+    service: &AcquiredDocument,
+    activations: &[Activation],
     mut resolve_context: impl FnMut(&str) -> Result<MethodContext, LinkError>,
     options: &GenerateMcpOptions,
+    builds: &mut BuildCache,
 ) -> Result<Value, LinkError> {
     let methods = service.value()["methods"]
         .as_array()
         .ok_or_else(|| error("OpenRPC methods must be an array"))?;
     let mut names = BTreeSet::new();
     let mut tools = Vec::new();
-    // Scoped to this immutable activation slice: the index identifies the exact
-    // acquired root AND its admitted extension set, never a basename or URL alias.
-    let mut builds = BuildCache::default();
     for (index, method) in methods.iter().enumerate() {
         let name = method["name"]
             .as_str()
@@ -235,7 +251,7 @@ pub(crate) fn compile_service_with(
                     &mut builder,
                     &mut external,
                     &mut external_documents,
-                    &mut builds,
+                    builds,
                 )?;
             }
             let transport = builder.add_document(service.logical_uri(), document);
@@ -278,7 +294,8 @@ pub(crate) fn compile_service_with(
                 linked.into_value()
             };
             if direction == Direction::Response {
-                if !object_only(&value, &value, &mut BTreeSet::new()) {
+                if !type_admits_object(&value) || !object_only(&value, &value, &mut BTreeSet::new())
+                {
                     return Err(error(format!(
                         "{name}: output root object semantics cannot be established"
                     )));
@@ -301,9 +318,33 @@ pub(crate) fn compile_service_with(
 
 type BuildKey = (usize, bool, String, bool, bool, Option<String>);
 #[derive(Default)]
-struct BuildCache {
+pub(super) struct BuildCache {
     operations: BTreeMap<BuildKey, Value>,
-    compositions: BTreeMap<usize, Value>,
+    pub(super) compositions: BTreeMap<usize, Value>,
+}
+
+pub(super) fn compose_activation(
+    acquirer: &Acquirer,
+    activation: &Activation,
+) -> Result<Value, LinkError> {
+    compose_schema_with_loader(activation.capabilities(), |source| {
+        activation
+            .sources()
+            .get(source)
+            .ok_or_else(|| crate::ComposeError::SchemaFetch {
+                url: source.into(),
+                message: "activation source not acquired".into(),
+            })
+            .and_then(|doc| {
+                acquirer
+                    .bundle(doc)
+                    .map_err(|e| crate::ComposeError::SchemaFetch {
+                        url: source.into(),
+                        message: e.to_string(),
+                    })
+            })
+    })
+    .map_err(error)
 }
 
 #[derive(Default)]
@@ -321,7 +362,7 @@ fn inspect_top_reference(
     activations: &[Activation],
 ) -> Result<bool, LinkError> {
     let (target, fragment) = acquirer.acquire_schema_reference(service, reference)?;
-    validate_target(&target, &fragment)?;
+    let pointer = resolve_fragment_pointer(&target, &fragment)?;
     let inactive = capability_status(&target, activations)?;
     let active = activations
         .iter()
@@ -331,9 +372,11 @@ fn inspect_top_reference(
     }
     let mut state = AuxiliaryInspect::default();
     let mut inactive =
-        inspect_auxiliary_node(acquirer, &target, &fragment, activations, &mut state)?;
+        inspect_auxiliary_node(acquirer, &target, &pointer, activations, &mut state)?;
     while !state.deferred.is_empty() {
         let batch = std::mem::take(&mut state.deferred);
+        let mut unresolved = Vec::new();
+        let mut progressed = false;
         for (missing_ref, err) in batch {
             let (missing_base, _) = missing_ref
                 .split_once('#')
@@ -350,13 +393,24 @@ fn inspect_top_reference(
                 .or_else(|| state.embedded.get(&missing_norm))
                 .cloned()
             else {
-                return Err(err);
+                unresolved.push((missing_ref, err));
+                continue;
             };
+            progressed = true;
             let pointer =
                 resolve_embedded_pointer(&owner_doc, missing_base, &declared_uri, &missing_ref)?;
             inactive |=
                 inspect_auxiliary_node(acquirer, &owner_doc, &pointer, activations, &mut state)?;
         }
+        if !progressed {
+            return Err(unresolved
+                .into_iter()
+                .next()
+                .expect("non-empty batch without progress")
+                .1);
+        }
+        unresolved.extend(std::mem::take(&mut state.deferred));
+        state.deferred = unresolved;
     }
     Ok(inactive)
 }
@@ -364,7 +418,7 @@ fn inspect_top_reference(
 fn inspect_auxiliary_node(
     acquirer: &Acquirer,
     target: &AcquiredDocument,
-    fragment: &str,
+    pointer: &str,
     activations: &[Activation],
     state: &mut AuxiliaryInspect,
 ) -> Result<bool, LinkError> {
@@ -384,25 +438,30 @@ fn inspect_auxiliary_node(
     if state
         .seen
         .iter()
-        .any(|(d, f)| d.same_resolution(target) && f == fragment)
+        .any(|(d, p)| d.same_resolution(target) && p == pointer)
     {
         return Ok(false);
     }
-    state.seen.push((target.clone(), fragment.to_owned()));
+    state.seen.push((target.clone(), pointer.to_owned()));
     let mut any_inactive = false;
     for (_, reference) in reachable_entries_from(
         target.value(),
         target.logical_uri(),
         &[String::new()],
         0,
-        Some(fragment),
+        Some(pointer),
     )? {
         if let Some(ReferenceTarget::MissingExternal(reference)) = reference {
             match acquirer.acquire_auxiliary_edge(target, &reference) {
                 Ok((child, child_frag)) => {
-                    validate_target(&child, &child_frag)?;
-                    any_inactive |=
-                        inspect_auxiliary_node(acquirer, &child, &child_frag, activations, state)?;
+                    let child_pointer = resolve_fragment_pointer(&child, &child_frag)?;
+                    any_inactive |= inspect_auxiliary_node(
+                        acquirer,
+                        &child,
+                        &child_pointer,
+                        activations,
+                        state,
+                    )?;
                 }
                 Err(EdgeError::Terminal(e)) => return Err(e),
                 Err(EdgeError::MissingResource(e)) => state.deferred.push((reference, e)),
@@ -462,17 +521,20 @@ fn resolve_embedded_pointer(
     })
 }
 
-fn validate_target(target: &AcquiredDocument, fragment: &str) -> Result<(), LinkError> {
+fn resolve_fragment_pointer(
+    target: &AcquiredDocument,
+    fragment: &str,
+) -> Result<String, LinkError> {
     if fragment.is_empty() {
-        return Ok(());
+        return Ok(String::new());
     }
     let mut builder = SourceStoreBuilder::new();
     let id = builder.add_document(target.logical_uri(), target.value().clone());
     builder.register_schema(id, "", target.logical_uri());
     let store = builder.build()?;
     crate::compiler::link::bind(&store, |binder| {
-        binder.resolve(store.select(id, "")?.node, &format!("#{fragment}"))?;
-        Ok(())
+        let node = binder.resolve(store.select(id, "")?.node, &format!("#{fragment}"))?;
+        Ok(store.nodes[node.0].pointer.clone())
     })
 }
 
@@ -515,6 +577,12 @@ fn capability_status(
             ));
         }
         return Ok(true);
+    }
+    if activations
+        .iter()
+        .any(|a| a.sources().values().any(|d| d.same_resource(target)))
+    {
+        return Err(error("known capability is not an admitted activation root"));
     }
     Ok(false)
 }
@@ -597,25 +665,7 @@ fn adapt_schema(
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 builds.compositions.entry(activation_index)
             {
-                let composed = compose_schema_with_loader(activation.capabilities(), |source| {
-                    activation
-                        .sources()
-                        .get(source)
-                        .ok_or_else(|| crate::ComposeError::SchemaFetch {
-                            url: source.into(),
-                            message: "activation source not acquired".into(),
-                        })
-                        .and_then(|doc| {
-                            acquirer
-                                .bundle(doc)
-                                .map_err(|e| crate::ComposeError::SchemaFetch {
-                                    url: source.into(),
-                                    message: e.to_string(),
-                                })
-                        })
-                })
-                .map_err(error)?;
-                entry.insert(composed);
+                entry.insert(compose_activation(acquirer, activation)?);
             }
             let composed = &builds.compositions[&activation_index];
             let value = compile_operation(&context.operation, composed, &opts)?
@@ -663,24 +713,28 @@ fn reachable_entries_from(
     uri: &str,
     regions: &[String],
     start: usize,
-    fragment: Option<&str>,
+    entry_pointer: Option<&str>,
 ) -> Result<Vec<(String, Option<ReferenceTarget>)>, LinkError> {
     use crate::compiler::{link::bind, source::NodeId};
-    let mut builder = SourceStoreBuilder::new();
+    let mut builder = if entry_pointer.is_some() {
+        SourceStoreBuilder::new().with_carriers()
+    } else {
+        SourceStoreBuilder::new()
+    };
     let source = builder.add_document(uri, document.clone());
     for pointer in regions {
         builder.register_schema(source, pointer, uri);
     }
     let store = builder.build()?;
     bind(&store, |binder| {
-        let mut pending = regions[start..]
-            .iter()
-            .map(|p| store.select(source, p).map(|e| e.node))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(fragment) = fragment {
-            pending =
-                vec![binder.resolve(store.select(source, "")?.node, &format!("#{fragment}"))?];
-        }
+        let mut pending = if let Some(pointer) = entry_pointer {
+            vec![store.select(source, pointer)?.node]
+        } else {
+            regions[start..]
+                .iter()
+                .map(|p| store.select(source, p).map(|e| e.node))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut seen = BTreeSet::new();
         let mut output = Vec::new();
         while let Some(node) = pending.pop() {
@@ -710,9 +764,24 @@ fn reachable_entries_from(
     })
 }
 
+fn type_admits_object(schema: &Value) -> bool {
+    match schema.get("type") {
+        None => true,
+        Some(Value::String(s)) => s == "object",
+        Some(Value::Array(items)) => {
+            items.iter().all(Value::is_string) && items.iter().any(|v| v.as_str() == Some("object"))
+        }
+        Some(_) => false,
+    }
+}
+
 // Conservative sufficient proof: intersections need one object-only conjunct;
-// unions need every branch object-only. Cycles alone are not a proof.
+// unions need every branch object-only. Nodes whose own `type` excludes
+// `"object"` cannot establish object output semantics.
 fn object_only(schema: &Value, root: &Value, visiting: &mut BTreeSet<String>) -> bool {
+    if !type_admits_object(schema) {
+        return false;
+    }
     if schema.get("type") == Some(&json!("object")) {
         return true;
     }
