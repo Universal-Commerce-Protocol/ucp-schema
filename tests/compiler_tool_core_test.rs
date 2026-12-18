@@ -1418,3 +1418,144 @@ fn empty_enum_const_enum_coexistence_root_schema_and_checker_hardening() {
         .iter()
         .any(|e| e.contains("forbidden keyword `not`")));
 }
+
+#[test]
+fn non_null_type_with_nullable_enum_via_allof_ref_or_type_array_projects_soundly() {
+    // 1. Mixed `["a", null]` enum narrowed by non-null `type: "string"` via `allOf`,
+    // `$ref` + sibling `type`, or singleton `type: ["string"]` (both inside `anyOf`
+    // and directly on a property) strips `null` without introducing `{type: "null"}`.
+    let exact_cases = [
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "anyOf": [
+                        { "allOf": [{ "type": "string" }, { "enum": ["a", null] }] },
+                        { "type": "integer" }
+                    ]
+                }
+            }
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "anyOf": [
+                        { "type": "string", "$ref": "#/$defs/Choice" },
+                        { "type": "integer" }
+                    ]
+                }
+            },
+            "$defs": { "Choice": { "enum": ["a", null] } }
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "anyOf": [
+                        { "type": ["string"], "enum": ["a", null] },
+                        { "type": "integer" }
+                    ]
+                }
+            }
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "x": { "allOf": [{ "type": "string" }, { "enum": ["a", null] }] }
+            }
+        }),
+    ];
+    for (idx, schema) in exact_cases.iter().enumerate() {
+        let proj = project(schema);
+        assert!(
+            validate_tool_core(&proj.advertised).is_empty(),
+            "case {idx}: {}",
+            proj.advertised
+        );
+        let exact_v = jsonschema::validator_for(schema).unwrap();
+        let adv_v = jsonschema::validator_for(&proj.advertised).unwrap();
+        for witness in [
+            json!({"x": "a"}),
+            json!({"x": "b"}),
+            json!({"x": 7}),
+            json!({"x": null}),
+        ] {
+            assert_eq!(
+                exact_v.is_valid(&witness),
+                adv_v.is_valid(&witness),
+                "case {idx} witness {witness}: {}",
+                proj.advertised
+            );
+        }
+    }
+
+    // 2. Unsatisfiable null-only `enum: [null]` under non-null `type` widens conservatively
+    // with an explicit diagnostic while preserving `Exact => Advertised`.
+    let unsat_cases = [
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "anyOf": [
+                        { "type": ["string"], "enum": [null] },
+                        { "type": "integer" }
+                    ]
+                }
+            }
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {
+                    "anyOf": [
+                        { "type": "string", "$ref": "#/$defs/OnlyNull" },
+                        { "type": "integer" }
+                    ]
+                }
+            },
+            "$defs": { "OnlyNull": { "enum": [null] } }
+        }),
+    ];
+    for (idx, schema) in unsat_cases.iter().enumerate() {
+        let proj = project(schema);
+        assert!(
+            validate_tool_core(&proj.advertised).is_empty(),
+            "unsat {idx}: {}",
+            proj.advertised
+        );
+        assert!(
+            !proj.diagnostics.is_empty(),
+            "unsat {idx} must record diagnostic"
+        );
+        let exact_v = jsonschema::validator_for(schema).unwrap();
+        let adv_v = jsonschema::validator_for(&proj.advertised).unwrap();
+        for witness in [json!({"x": 7}), json!({"x": "s"}), json!({"x": null})] {
+            if exact_v.is_valid(&witness) {
+                assert!(adv_v.is_valid(&witness), "unsat {idx}: {witness}");
+            }
+        }
+        assert!(
+            !adv_v.is_valid(&json!({"x": null})),
+            "unsat {idx} must not admit null: {}",
+            proj.advertised
+        );
+    }
+
+    // 3. Contradictory root `type: "string"` paired with `allOf: [{"type": "object"}]`
+    // is rejected by `object_root` rather than overwritten without diagnostic.
+    let bad_root = json!({
+        "type": "string",
+        "allOf": [{ "type": "object", "properties": { "a": { "type": "string" } } }]
+    });
+    let mut builder = SourceStoreBuilder::new();
+    let id = builder.add_document("bad_root", bad_root);
+    builder.register_schema(id, "", "urn:test:bad_root");
+    let store = builder.build().unwrap();
+    let linked = link(store.select(id, "").unwrap()).unwrap();
+    let err = project_tool_core(&linked).unwrap_err().to_string();
+    assert!(
+        err.contains("root object semantics cannot be established"),
+        "{err}"
+    );
+}
