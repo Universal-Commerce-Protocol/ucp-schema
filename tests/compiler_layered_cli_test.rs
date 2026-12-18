@@ -186,12 +186,117 @@ fn multi_root_profile_aliases_source_protection_and_stale_preflight() {
         for candidate in [
             sym_leaf.clone(),
             std::path::PathBuf::from(format!("{}/", sym_leaf.display())),
+            std::path::PathBuf::from("cli_sym_leaf/nested"),
         ] {
             let sym_res = command(&root, &source.join("profile.json"), &candidate);
             assert!(!sym_res.status.success(), "{candidate:?}");
             assert!(fs::read_dir(&victim).unwrap().next().is_none());
         }
     }
+
+    // Existing empty directory differing in case (`CaseDir` vs `--out-dir casedir`)
+    // is rejected on case-insensitive filesystems without overwriting casing, and
+    // never silently reuses a mismatched directory name.
+    let case_existing = root.join("CaseExisting");
+    fs::create_dir(&case_existing).unwrap();
+    if root.join("caseexisting").exists() {
+        let case_res = command(
+            &root,
+            &source.join("profile.json"),
+            Path::new("caseexisting"),
+        );
+        assert!(!case_res.status.success());
+        assert!(
+            String::from_utf8_lossy(&case_res.stderr).contains("case-colliding"),
+            "{}",
+            String::from_utf8_lossy(&case_res.stderr)
+        );
+    }
+
+    // Synthetic `--schema-dir ... --vertical ... --capability ... --extension ...`
+    // directory mode (plus missing `--vertical` failure).
+    let dir_corpus = root.join("dir_corpus");
+    fs::create_dir_all(dir_corpus.join("schemas/shopping")).unwrap();
+    fs::create_dir_all(dir_corpus.join("schemas/common")).unwrap();
+    save(
+        &dir_corpus.join("schemas/shopping/checkout.json"),
+        json!({
+            "name": "dev.test.shopping.checkout",
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        }),
+    );
+    save(
+        &dir_corpus.join("schemas/shopping/discount.json"),
+        json!({
+            "name": "dev.test.shopping.discount",
+            "$defs": {
+                "dev.test.shopping.checkout": {
+                    "allOf": [
+                        { "$ref": "checkout.json" },
+                        { "properties": { "code": { "type": "string" } } }
+                    ]
+                }
+            }
+        }),
+    );
+    let missing_vert_out = root.join("missing_vert_out");
+    let missing_vert = Command::new(env!("CARGO_BIN_EXE_ucp-schema"))
+        .current_dir(&root)
+        .args(["generate-types", "--layered", "--schema-dir"])
+        .arg(&dir_corpus)
+        .args([
+            "--op",
+            "complete",
+            "--request",
+            "--entry",
+            "Complete",
+            "--out-dir",
+        ])
+        .arg(&missing_vert_out)
+        .output()
+        .unwrap();
+    assert!(!missing_vert.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_vert.stderr)
+            .contains("layered directory requires --vertical"),
+        "{}",
+        String::from_utf8_lossy(&missing_vert.stderr)
+    );
+    assert!(!missing_vert_out.exists());
+
+    let dir_mode_out = root.join("dir_mode_out");
+    let dir_mode = Command::new(env!("CARGO_BIN_EXE_ucp-schema"))
+        .current_dir(&root)
+        .args(["generate-types", "--layered", "--schema-dir"])
+        .arg(&dir_corpus)
+        .args([
+            "--vertical",
+            "shopping",
+            "--capability",
+            "dev.test.shopping.checkout",
+            "--extension",
+            "dev.test.shopping.discount",
+            "--op",
+            "complete",
+            "--request",
+            "--entry",
+            "Complete",
+            "--out-dir",
+        ])
+        .arg(&dir_mode_out)
+        .output()
+        .unwrap();
+    assert!(
+        dir_mode.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dir_mode.stderr)
+    );
+    let dir_docs = documents(&dir_mode_out);
+    assert!(dir_docs
+        .iter()
+        .any(|(p, _)| p == "schemas/extensions/dev.test.shopping.discount.json"));
 
     // Colliding hyphen vs underscore capability prefixes fail cleanly without writes.
     let col_dir = t.path().join("colliding_prefixes");
