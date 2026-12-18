@@ -56,7 +56,7 @@ Consider a valid Draft 2020-12 MCP tool schema for a delivery method that closes
 - **Google Gemini (`parametersJsonSchema`):** Does not document `allOf`, `const`, `unevaluatedProperties`, or `if`/`then` — unsupported keywords are silently ignored.
 - **Anthropic (`strict: true`) & OpenAI (`strict: true`):** Reject `if`/`then`, `unevaluatedProperties`, and general `allOf` outright with `400`.
 
-### After (soundly widened to `ucp-tool-core/v1`)
+### After (illustrative sound widening to `ucp-tool-core/v1`)
 
 ```json
 {
@@ -83,7 +83,7 @@ Consider a valid Draft 2020-12 MCP tool schema for a delivery method that closes
 }
 ```
 
-**Result:** Every valid payload accepted by `Before` is still accepted by `After` ($\text{Valid}(\text{Before}) \subseteq \text{Valid}(\text{After})$, **sound widening**), and every field (`mode`, `group_id`, `destinations`, `street`, `postal_code`) survives **100% intact** across OpenAI, Anthropic, Google Gemini, Pi, OpenCode, and Hermes — while the Business keeps the original lossless Draft 2020-12 schema in its server-side wire validator to enforce exact conditional rules before any side effect.
+**Result:** Every valid payload accepted by `Before` is still accepted by `After` ($\text{Valid}(\text{Before}) \subseteq \text{Valid}(\text{After})$, **sound widening**), and every field name (`mode`, `group_id`, `destinations`, `street`, `postal_code`) survives **100% intact** across non-strict OpenAI, Anthropic, Google Gemini, Pi, OpenCode, and Hermes routes — while the Business keeps the original lossless Draft 2020-12 schema in its server-side wire validator to enforce exact conditional rules before any side effect. _(When a source schema omits `unevaluatedProperties: false` and leaves the root open, automated compilers widen conditionally introduced properties further toward `{}` to preserve soundness.)_
 
 ---
 
@@ -240,7 +240,7 @@ UCP Source Schemas (full Draft 2020-12, 1 + N extensions, if/then, ucp_request)
 
 `ucp-tool-core/v1` intentionally separates two distinct layers so UCP is never locked into today's smallest common denominator:
 
-- **Permanent architectural boundary:** Excluding validation-algebra keywords (`if`/`then`/`else`, `not`, `oneOf`, `unevaluatedProperties`, `dependentRequired`, `contains`, `propertyNames`) from advertised tool projections is a durable FSM/CFG boundary; those constraints belong on the Business's authoritative Draft 2020-12 wire validator.
+- **Durable architectural boundary:** Excluding validation-algebra keywords (`if`/`then`/`else`, `not`, `oneOf`, `unevaluatedProperties`, `dependentRequired`, `contains`, `propertyNames`) from advertised tool projections is a durable FSM/CFG boundary; those constraints belong on the Business's authoritative Draft 2020-12 wire validator.
 - **Versioned host compatibility constraints:** Restrictions driven by current provider and harness limitations (`const`, `type: [T, "null"]`, `<= 16` `$ref` occurrences, `4,900 B` compaction cliffs) live in `ucp-tool-core/v1` and are tracked in `probe-compat` / `probe-budget`. As frontier APIs and MCP harnesses converge, individual constraints graduate in subsequent profile versions (`ucp-tool-core/v2+`) while **Platform Rule 1 ("no silent drops + loud structured diagnostics")** remains the permanent conformance floor across every version.
 
 ---
@@ -249,7 +249,7 @@ UCP Source Schemas (full Draft 2020-12, 1 + N extensions, if/then, ucp_request)
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals, as shown here.
 
-Think of `ucp-tool-core/v1` as the **clean, TypeScript-shaped subset of JSON Schema** that every modern frontier provider API (OpenAI Responses/Chat, Anthropic Messages, Google Gemini `parametersJsonSchema`) and every modern Platform understands faithfully without guessing or silently dropping fields. The rules below apply identically to both `inputSchema` and `outputSchema` tool definitions.
+Think of `ucp-tool-core/v1` as the **clean, TypeScript-shaped subset of JSON Schema** that every modern non-strict frontier provider API (OpenAI Responses/Chat, Anthropic Messages, Google Gemini `parametersJsonSchema`) and every modern Platform understands faithfully without guessing or silently dropping fields. The rules below apply identically to both `inputSchema` and `outputSchema` tool definitions.
 
 ### Business / Producer Rules
 
