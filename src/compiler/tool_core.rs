@@ -102,6 +102,17 @@ fn object_root(
         return false;
     }
     *remaining -= 1;
+    let admits_object = match node.get("type") {
+        None => true,
+        Some(Value::String(s)) => s == "object",
+        Some(Value::Array(items)) => {
+            items.iter().all(Value::is_string) && items.iter().any(|v| v.as_str() == Some("object"))
+        }
+        Some(_) => false,
+    };
+    if !admits_object {
+        return false;
+    }
     if node.get("type") == Some(&json!("object")) {
         return true;
     }
@@ -435,11 +446,12 @@ impl Context<'_> {
                 .is_some_and(|o| o.len() == 1 && o.get("anyOf").is_some_and(Value::is_array))
             {
                 flat.extend(b["anyOf"].as_array().unwrap().iter().cloned());
-            } else if b.get("type").is_none()
+            } else if b.get("type").and_then(Value::as_str) != Some("null")
                 && b.get("enum")
                     .and_then(Value::as_array)
                     .is_some_and(|a| a.contains(&Value::Null))
             {
+                let has_non_null_type = b.get("type").is_some();
                 let mut copy = b.clone();
                 let obj = copy.as_object_mut().expect("enum branch object");
                 let non_null_vals: Vec<Value> = obj
@@ -451,7 +463,18 @@ impl Context<'_> {
                         _ => None,
                     })
                     .unwrap_or_default();
-                if non_null_vals.is_empty() {
+                if has_non_null_type {
+                    if non_null_vals.is_empty() {
+                        self.diag(
+                            p,
+                            "*",
+                            "whole source scope coverage: unsatisfiable null-only enum under non-null type omitted",
+                        );
+                    } else {
+                        obj.insert("enum".into(), Value::Array(non_null_vals));
+                    }
+                    flat.push(copy);
+                } else if non_null_vals.is_empty() {
                     obj.insert("type".into(), json!("null"));
                     flat.push(copy);
                 } else {
@@ -696,7 +719,43 @@ impl Context<'_> {
                 target.insert(k.clone(), v.clone());
             }
         }
+        self.reconcile_type_and_enum(&mut a, p);
         a
+    }
+
+    fn reconcile_type_and_enum(&mut self, node: &mut Value, p: &str) {
+        let Some(obj) = node.as_object_mut() else {
+            return;
+        };
+        let Some(type_str) = obj.get("type").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let Some(arr) = obj.get("enum").and_then(Value::as_array).cloned() else {
+            return;
+        };
+        if type_str == "null" {
+            let had_null = arr.contains(&Value::Null);
+            obj.remove("enum");
+            if !had_null {
+                self.diag(
+                    p,
+                    "*",
+                    "whole source scope coverage: unsatisfiable non-null enum under null type omitted",
+                );
+            }
+        } else if arr.contains(&Value::Null) {
+            let non_null: Vec<Value> = arr.into_iter().filter(|x| !x.is_null()).collect();
+            if non_null.is_empty() {
+                obj.remove("enum");
+                self.diag(
+                    p,
+                    "*",
+                    "whole source scope coverage: unsatisfiable null-only enum under non-null type omitted",
+                );
+            } else {
+                obj.insert("enum".into(), Value::Array(non_null));
+            }
+        }
     }
 
     fn hull(&mut self, schema_union: &Value, p: &str) -> Value {
