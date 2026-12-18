@@ -1,5 +1,8 @@
 //! OpenRPC MCP service discovery and multi-service emission.
-use super::{compile_service_with, error, ucp_method_context, Activation, GenerateMcpOptions};
+use super::{
+    compile_service_with_cache, compose_activation, error, ucp_method_context, Activation,
+    BuildCache, GenerateMcpOptions,
+};
 use crate::compiler::{
     admitted_profile_mcp_services, discover_directory, discover_profile, AcquiredDocument,
     Acquirer, LinkError,
@@ -13,32 +16,25 @@ fn emit(
     activations: &[Activation],
     options: &GenerateMcpOptions,
 ) -> Result<Value, LinkError> {
-    // Compose every admitted activation even if no emitted parameter references it.
-    for activation in activations {
-        crate::compose_schema_with_loader(activation.capabilities(), |source| {
-            activation
-                .sources()
-                .get(source)
-                .ok_or_else(|| crate::ComposeError::SchemaFetch {
-                    url: source.into(),
-                    message: "missing acquired source".into(),
-                })
-                .and_then(|doc| {
-                    acquirer
-                        .bundle(doc)
-                        .map_err(|e| crate::ComposeError::SchemaFetch {
-                            url: source.into(),
-                            message: e.to_string(),
-                        })
-                })
-        })
-        .map_err(error)?;
+    // Compose every admitted activation upfront (even if no emitted parameter
+    // references it) and share the populated cache across all compiled services.
+    let mut builds = BuildCache::default();
+    for (index, activation) in activations.iter().enumerate() {
+        builds
+            .compositions
+            .insert(index, compose_activation(acquirer, activation)?);
     }
     let mut tools = Vec::new();
     let mut seen = BTreeSet::new();
     for service in services {
-        let mut compiled =
-            compile_service_with(acquirer, &service, activations, ucp_method_context, options)?;
+        let mut compiled = compile_service_with_cache(
+            acquirer,
+            &service,
+            activations,
+            ucp_method_context,
+            options,
+            &mut builds,
+        )?;
         for tool in compiled["tools"]
             .as_array_mut()
             .ok_or_else(|| error("missing tools"))?
@@ -59,8 +55,8 @@ pub fn generate_profile(
     options: &GenerateMcpOptions,
 ) -> Result<Value, LinkError> {
     let profile = acquirer.acquire(source)?;
-    let active = discover_profile(acquirer, source)?;
     let mcp_sources = admitted_profile_mcp_services(&profile)?;
+    let active = discover_profile(acquirer, source)?;
     let mut services = Vec::with_capacity(mcp_sources.len());
     for service_source in mcp_sources {
         services.push(acquirer.acquire_relative(&profile, &service_source)?);
