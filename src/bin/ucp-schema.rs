@@ -1007,9 +1007,9 @@ fn run_layered_types(
         }
         let exact = compile_layered_roots(&acquirer, &active, &operations)?;
         if args.dto_view {
-            dto_view(&exact).write(&resolved)?;
+            dto_view(&exact).write(destination)?;
         } else {
-            exact.write(&resolved)?;
+            exact.write(destination)?;
         }
         Ok(())
     };

@@ -131,6 +131,12 @@ fn validate_output_root(directory: &Path) -> Result<std::path::PathBuf, LinkErro
         return Err(error("unsafe output path"));
     }
     if !directory.is_absolute() {
+        if directory
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(error("unsafe output path"));
+        }
         let mut current = std::env::current_dir().map_err(error)?;
         for component in directory.components() {
             let Component::Normal(name) = component else {
@@ -660,5 +666,16 @@ mod writer_tests {
             assert!(err.contains("reserved output basename"), "{err}");
         }
         assert!(!reserved_basename("dev.test.ext.json"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_or_root_relative_output_paths_rejected() {
+        for bad in [r"\gen", "/gen", "C:gen"] {
+            let err = validate_output_root(Path::new(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unsafe output path"), "{bad}: {err}");
+        }
     }
 }
