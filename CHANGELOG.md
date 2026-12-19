@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.0](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.2.0...v2.3.0) (2026-12-19)
+
+
+### Features
+
+* add UCP Tool Schema Profile (ucp-tool-core/v1), Platform conformance kit, and W008-W012 source lints ([#117](https://github.com/Universal-Commerce-Protocol/ucp-schema/issues/117)) ([42605a5](https://github.com/Universal-Commerce-Protocol/ucp-schema/commit/42605a5e041fbc9009d2df83786e8135ccdcf958))
+
 ## [2.2.0](https://github.com/Universal-Commerce-Protocol/ucp-schema/compare/v2.1.1...v2.2.0) (2026-12-14)
 
 
