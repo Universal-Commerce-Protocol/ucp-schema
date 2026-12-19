@@ -74,7 +74,8 @@ enum SelectMode {
 }
 
 /// Root validation at `$defs/{name}` via a `$ref` wrapper that retains the
-/// sibling `$defs` and `$schema`.
+/// sibling `$defs`, `definitions` (including the bundler's slot arena) and
+/// `$schema`.
 fn select_def(schema: &Value, name: &str, mode: SelectMode) -> Result<Value, ResolveError> {
     let defs = schema.get("$defs").and_then(|d| d.as_object());
     let present = defs.map(|d| d.contains_key(name)).unwrap_or(false);
@@ -112,8 +113,10 @@ fn select_def(schema: &Value, name: &str, mode: SelectMode) -> Result<Value, Res
         "$ref".to_string(),
         Value::String(format!("#/$defs/{}", name)),
     );
-    if let Some(defs) = schema.get("$defs") {
-        wrapper.insert("$defs".to_string(), defs.clone());
+    for pool in ["$defs", "definitions"] {
+        if let Some(defs) = schema.get(pool) {
+            wrapper.insert(pool.to_string(), defs.clone());
+        }
     }
     let mut selected = Value::Object(wrapper);
 
@@ -122,16 +125,16 @@ fn select_def(schema: &Value, name: &str, mode: SelectMode) -> Result<Value, Res
     // like `#/properties/x` — would rebind to the wrapper (whose only
     // content is the selecting `$ref`: a resolution cycle that silently
     // drops the source root's constraints). Anchor them to an embedded copy
-    // of the source document. `#/$defs/...` pointers — including the
-    // wrapper's own selecting `$ref` — keep working against the carried
-    // defs and are NOT anchored, unlike composition extraction, which loses
-    // the source defs entirely.
+    // of the source document. `#/$defs/...` and `#/definitions/...` pointers
+    // — including the wrapper's own selecting `$ref` and bundled slot refs —
+    // keep working against the carried pools and are NOT anchored, unlike
+    // composition extraction, which loses the source pools entirely.
     crate::loader::anchor_to_source(
         &mut selected,
         schema,
         &format!("urn:ucp-schema:selected:{name}"),
         "__ucp_selected_source",
-        |r| r.starts_with('#') && !r.starts_with("#/$defs/"),
+        |r| r.starts_with('#') && !r.starts_with("#/$defs/") && !r.starts_with("#/definitions/"),
     )
     .map_err(|message| ResolveError::InvalidSchema { message })?;
     Ok(selected)
