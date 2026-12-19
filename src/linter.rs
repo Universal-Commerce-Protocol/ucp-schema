@@ -143,6 +143,52 @@ const SCHEMA_MAP_KEYWORDS: &[&str] = &[
 
 const EXAMPLE_SKIP_KEYWORDS: &[&str] = &["default", "const", "examples", "example", "enum"];
 
+const HYGIENE_SKIP_KEYWORDS: &[&str] = &[
+    "const",
+    "enum",
+    "default",
+    "examples",
+    "requires",
+    "ucp_request",
+    "ucp_response",
+    "dependentRequired",
+];
+
+/// Redundant or hazardous sibling keywords alongside `$ref` that trigger W012.
+/// Valid Draft 2020-12 narrowing siblings (e.g. `minimum`, `minProperties`,
+/// `pattern`) and `x-*` extensions are intentionally allowed in authored schemas
+/// and lowered by the compiler when targeting restricted profiles.
+const REF_HAZARD_SIBLINGS: &[&str] = &["type", "default"];
+
+/// Returns true when a property schema inside an `if` guard is a string `const`
+/// or non-empty string `enum` discriminator (safe to suggest listing in `if.required`
+/// without altering absent-key semantics for range or boolean-false guards).
+fn is_string_discriminator(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if obj.get("const").is_some_and(Value::is_string) {
+        return true;
+    }
+    obj.get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string))
+}
+
+fn is_portable_property_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
 const EXAMPLE_ROOT_URI: &str = "urn:ucp-schema:lint-root";
 
 enum SchemaNode<'a> {
@@ -780,6 +826,132 @@ impl<'a> LintContext<'a> {
             }
         }
     }
+
+    /// Recursively check `if.properties` for string `const`/`enum` discriminators missing
+    /// from the enclosing `required` list. Returns `true` if any discriminator exists in
+    /// this subtree so parent `if.properties` objects also require their enclosing key.
+    fn check_if_discriminator_required(
+        &mut self,
+        if_obj: &Map<String, Value>,
+        loc: &str,
+        prefix: &str,
+    ) -> bool {
+        let Some(if_props) = if_obj.get("properties").and_then(Value::as_object) else {
+            return false;
+        };
+        if if_props.is_empty() {
+            return false;
+        }
+        let req_set: HashSet<&str> = if_obj
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+
+        let mut has_discriminator = false;
+        let mut missing: Vec<String> = Vec::new();
+        for (prop_name, prop_schema) in if_props {
+            let full_name = if prefix.is_empty() {
+                prop_name.clone()
+            } else {
+                format!("{prefix}.{prop_name}")
+            };
+            let direct_disc = is_string_discriminator(prop_schema);
+            let nested_disc = prop_schema
+                .as_object()
+                .is_some_and(|sub| self.check_if_discriminator_required(sub, loc, &full_name));
+            if direct_disc || nested_disc {
+                has_discriminator = true;
+                if !req_set.contains(prop_name.as_str()) {
+                    missing.push(full_name);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            self.warn(
+                "W008",
+                loc,
+                format!(
+                    "`if` schema matches string discriminator(s) {:?} without listing them in `required` (vacuously matches objects where the discriminator is absent, e.g. on partial update schemas)",
+                    missing
+                ),
+            );
+        }
+        has_discriminator
+    }
+
+    /// Source-authoring correctness, composability, portability, and hygiene checks (`W008`–`W012`):
+    ///
+    /// - W008 (Correctness): `if` with string `const`/`enum` discriminator missing matching `required`
+    /// - W009 (Composability): `if`/`then` carrying an `else` branch (breaks 3P `allOf` extensions)
+    /// - W010 (Portability): Property key outside `ucp-tool-core/v1` Rule 6 pattern `^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$`
+    /// - W011 (Hygiene): Legacy Draft-07 `definitions` instead of Draft 2020-12 `$defs`
+    /// - W012 (Hygiene): `$ref` carrying redundant `type` or `default` siblings
+    fn check_authoring_hygiene(&mut self, root: &Value) {
+        walk_schema_objects(root, HYGIENE_SKIP_KEYWORDS, &mut |obj, path| {
+            let is_root = path.is_empty();
+            let loc = if is_root { "/" } else { path };
+
+            // W008 & W009: conditional `if`/`then`/`else` discipline
+            if let Some(if_val) = obj.get("if") {
+                if let Some(if_obj) = if_val.as_object() {
+                    self.check_if_discriminator_required(if_obj, loc, "");
+                }
+                if obj.contains_key("else") {
+                    self.warn(
+                        "W009",
+                        loc,
+                        "`if`/`then` should avoid `else` (breaks third-party `allOf` extension composability when sibling overlays add new branches)",
+                    );
+                }
+            }
+
+            // W010: property key outside portable identifier rule
+            if let Some(Value::Object(props)) = obj.get("properties") {
+                let props_path = pointer_path(path, "properties");
+                for name in props.keys() {
+                    if !is_portable_property_key(name) {
+                        self.warn(
+                            "W010",
+                            pointer_path(&props_path, name),
+                            format!(
+                                "property key \"{}\" violates portable identifier rule ^[a-zA-Z_][a-zA-Z0-9_.-]{{0,63}}$",
+                                name
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // W011: legacy Draft-07 `definitions`
+            if obj.contains_key("definitions") {
+                self.warn(
+                    "W011",
+                    pointer_path(path, "definitions"),
+                    "use Draft 2020-12 `$defs` instead of legacy Draft-07 `definitions`",
+                );
+            }
+
+            // W012: `$ref` with redundant `type` or `default` siblings
+            if obj.contains_key("$ref") {
+                let bad_siblings: Vec<&str> = REF_HAZARD_SIBLINGS
+                    .iter()
+                    .copied()
+                    .filter(|k| obj.contains_key(*k))
+                    .collect();
+                if !bad_siblings.is_empty() {
+                    self.warn(
+                        "W012",
+                        loc,
+                        format!(
+                            "`$ref` has redundant sibling keyword(s) {:?} (can conflict with or obscure the referenced schema)",
+                            bad_siblings
+                        ),
+                    );
+                }
+            }
+        });
+    }
 }
 
 /// Lint a single schema file.
@@ -807,6 +979,11 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
 
     // Check that `examples` entries validate against their own (sub)schema
     ctx.check_examples(&schema);
+
+    // Check source-authoring correctness, composability, portability, and hygiene rules (W008–W012) on JSON Schemas
+    if !is_service_definition(&schema) {
+        ctx.check_authoring_hygiene(&schema);
+    }
 
     // Check for missing $id (warning). Service definitions are OpenAPI/OpenRPC
     // documents, not JSON Schemas: neither root object defines $id, so requiring
@@ -1961,6 +2138,171 @@ mod tests {
             ],
             "{:?}",
             result.diagnostics
+        );
+    }
+
+    #[test]
+    fn lint_authoring_hygiene_w008_to_w012() {
+        let overlong = "k".repeat(65);
+        let res = lint_json(&format!(
+            r##"{{
+            "$id": "https://example.com/hygiene.json",
+            "type": "object",
+            "definitions": {{ "Old": {{ "type": "string" }} }},
+            "$defs": {{ "Base": {{ "type": "string" }} }},
+            "properties": {{
+                "{overlong}": {{ "type": "string" }},
+                "ref_with_type": {{ "$ref": "#/$defs/Base", "type": "string", "default": "x" }}
+            }},
+            "allOf": [
+                {{
+                    "if": {{ "properties": {{ "kind": {{ "const": "a" }} }} }},
+                    "then": {{ "properties": {{ "x": {{ "type": "string" }} }} }},
+                    "else": {{ "properties": {{ "y": {{ "type": "string" }} }} }}
+                }},
+                {{
+                    "if": {{
+                        "properties": {{
+                            "eligibility": {{
+                                "properties": {{ "type": {{ "enum": ["member"] }} }}
+                            }}
+                        }}
+                    }},
+                    "then": {{ "properties": {{ "tier": {{ "type": "string" }} }} }}
+                }}
+            ]
+        }}"##
+        ));
+        let codes: std::collections::BTreeSet<&str> =
+            res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        for expected in ["W008", "W009", "W010", "W011", "W012"] {
+            assert!(
+                codes.contains(expected),
+                "expected {expected} in diagnostics: {:?}",
+                res.diagnostics
+            );
+        }
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "W008" && d.message.contains("eligibility.type")),
+            "expected nested discriminator W008: {:?}",
+            res.diagnostics
+        );
+    }
+
+    #[test]
+    fn lint_authoring_hygiene_clean_and_instance_data_no_false_positives() {
+        let res = lint_json(
+            r##"{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/clean.json",
+            "type": "object",
+            "$defs": {
+                "Code": { "type": "string" },
+                "Amount": { "type": "integer" },
+                "Filter": { "type": "object" }
+            },
+            "properties": {
+                "idempotency-key": { "$ref": "#/$defs/Code", "description": "Use-site doc.", "x-custom": true },
+                "fee": { "$ref": "#/$defs/Amount", "minimum": 0 },
+                "filter": { "$ref": "#/$defs/Filter", "minProperties": 1 },
+                "definitions": { "type": "string", "const": "ok" },
+                "else": { "type": "object", "default": { "definitions": 1, "anyOf": [] } },
+                "co_located_union": {
+                    "type": "object",
+                    "properties": { "a": { "type": "string" }, "b": { "type": "string" } },
+                    "anyOf": [{ "required": ["a"] }, { "required": ["b"] }]
+                }
+            },
+            "allOf": [
+                {
+                    "if": { "properties": { "kind": { "const": "a" } }, "required": ["kind"] },
+                    "then": { "properties": { "x": { "type": "string" } } }
+                },
+                {
+                    "if": {
+                        "properties": {
+                            "eligibility": {
+                                "properties": { "type": { "enum": ["member"] } },
+                                "required": ["type"]
+                            }
+                        },
+                        "required": ["eligibility"]
+                    },
+                    "then": { "properties": { "tier": { "type": "string" } } }
+                },
+                {
+                    "if": { "properties": { "amount": { "minimum": 100 }, "enabled": { "const": false } } },
+                    "then": { "properties": { "note": { "type": "string" } } }
+                }
+            ]
+        }"##,
+        );
+        assert_eq!(
+            res.status,
+            FileStatus::Ok,
+            "unexpected diagnostics: {:?}",
+            res.diagnostics
+        );
+
+        // Root $ref alias file with $schema/$id must not trigger W012.
+        let alias_res = lint_temp_files(
+            &[
+                (
+                    "target.json",
+                    r#"{"$id": "https://example.com/target.json", "type": "string"}"#,
+                ),
+                (
+                    "alias.json",
+                    r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://example.com/alias.json", "$ref": "target.json"}"#,
+                ),
+            ],
+            "alias.json",
+        );
+        assert_eq!(
+            alias_res.status,
+            FileStatus::Ok,
+            "unexpected alias diagnostics: {:?}",
+            alias_res.diagnostics
+        );
+    }
+
+    #[test]
+    fn lint_authoring_hygiene_descends_into_capability_containers() {
+        let res = lint_json(
+            r##"{
+            "$id": "https://example.com/container.json",
+            "$defs": {
+                "Base": { "type": "string" },
+                "dev.example.cap": {
+                    "business_schema": {
+                        "type": "object",
+                        "properties": { "a": { "$ref": "#/$defs/Base", "type": "string" } }
+                    },
+                    "platform_schema": {
+                        "allOf": [{
+                            "if": { "properties": { "mode": { "const": "x" } } },
+                            "then": { "properties": { "v": { "type": "string" } } }
+                        }]
+                    }
+                }
+            }
+        }"##,
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "W012" && d.path.contains("business_schema")),
+            "expected W012 inside business_schema container: {:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.code == "W008" && d.path.contains("platform_schema")),
+            "expected W008 inside platform_schema container: {:?}",
+            res.diagnostics
         );
     }
 }
