@@ -1201,6 +1201,7 @@ mod bundle {
 }
 
 /// Remote schema loading tests — use local mock server (no external dependencies)
+#[cfg(feature = "remote")]
 mod remote {
     use super::*;
 
@@ -2156,16 +2157,37 @@ mod url_mapping {
             .stdout(predicate::str::contains("checkout").and(predicate::str::contains("status")));
     }
 
-    // resolve --bundle without mapping fails for absolute URL refs (no network in CI)
+    // resolve --bundle without mapping falls back to remote HTTP fetch for absolute URL refs
+    #[cfg(feature = "remote")]
     #[test]
     fn resolve_bundle_absolute_url_without_mapping_uses_remote_fallback() {
-        // Without --schema-remote-base, an absolute URL ref will attempt HTTP fetch.
-        // This test uses a non-existent domain so it fails with a network error,
-        // confirming the fallback path is exercised.
+        // Without --schema-remote-base, an absolute URL ref attempts an HTTP fetch.
+        // Use a local mock server returning 404 so the test is deterministic and
+        // never depends on live external hosts.
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/schemas/shopping/checkout.json")
+            .with_status(404)
+            .expect(1)
+            .create();
+
+        let dir = TempSchemaDir::new();
+        let schema_path = dir.write_str(
+            "extension.json",
+            &format!(
+                r#"{{
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "allOf": [{{ "$ref": "{}/schemas/shopping/checkout.json" }}]
+                }}"#,
+                server.url()
+            ),
+        );
+
         cmd()
             .args([
                 "resolve",
-                "tests/fixtures/extension_with_absolute_refs.json",
+                schema_path.to_str().unwrap(),
                 "--bundle",
                 "--response",
                 "--op",
@@ -2173,12 +2195,38 @@ mod url_mapping {
             ])
             .assert()
             .failure()
-            // Should fail with a fetch/network error, not a "file not found" error
-            .stderr(
-                predicate::str::contains("fetch")
-                    .or(predicate::str::contains("network"))
-                    .or(predicate::str::contains("error")),
-            );
+            .stderr(predicate::str::contains("404").or(predicate::str::contains("fetch")));
+
+        mock.assert();
+    }
+
+    // Without the `remote` feature, URL sources are rejected locally without
+    // attempting any network fetch.
+    #[cfg(not(feature = "remote"))]
+    #[test]
+    fn resolve_rejects_url_when_remote_feature_disabled() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/schema.json")
+            .with_status(200)
+            .with_body(r#"{"type":"object"}"#)
+            .expect(0)
+            .create();
+
+        cmd()
+            .args([
+                "resolve",
+                &format!("{}/schema.json", server.url()),
+                "--request",
+                "--op",
+                "create",
+            ])
+            .assert()
+            .failure()
+            .code(3)
+            .stderr(predicate::str::contains("file not found"));
+
+        mock.assert();
     }
 
     // resolve --bundle verbose output shows mapping info
