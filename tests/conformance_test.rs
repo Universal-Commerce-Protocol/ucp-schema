@@ -743,6 +743,120 @@ fn strict_mode_closes_bundled_composition() {
     );
 }
 
+/// Strict resolution across a bundled external ref where both base and
+/// extension declare the same nested object property, and the base property
+/// references its own embedded `$defs` via a fragment `$ref`.
+#[test]
+fn strict_mode_merges_shared_object_property_across_bundled_allof_with_defs() {
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "base.json",
+        &json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/base.json",
+            "$defs": {
+                "Icon": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" }
+                    }
+                }
+            },
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "display": {
+                    "type": "object",
+                    "properties": {
+                        "icon": { "$ref": "#/$defs/Icon" }
+                    }
+                }
+            }
+        }),
+    );
+    dir.write_json(
+        "ext.json",
+        &json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/ext.json",
+            "allOf": [
+                { "$ref": "base.json" },
+                {
+                    "type": "object",
+                    "properties": {
+                        "type": { "const": "card" },
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "brand": { "type": "string" },
+                                "last_digits": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            ]
+        }),
+    );
+
+    let bundled = bundle(&dir, "ext.json");
+    let opts =
+        ucp_schema::ResolveOptions::new(ucp_schema::Direction::Response, "read").strict(true);
+    let resolved = ucp_schema::resolve(&bundled, &opts).expect("strict resolve succeeds");
+
+    assert_eq!(
+        resolved["properties"]["display"]["allOf"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "bundled base and extension branches must both be composed into parent properties.display"
+    );
+
+    assert!(
+        oracle_is_valid(
+            &resolved,
+            &json!({
+                "id": "pi_1",
+                "type": "card",
+                "display": {
+                    "icon": { "url": "https://example.test/card.png" },
+                    "brand": "mastercard",
+                    "last_digits": "5678"
+                }
+            })
+        ),
+        "strict mode must accept valid keys contributed across bundled allOf branches"
+    );
+    assert!(
+        !oracle_is_valid(
+            &resolved,
+            &json!({
+                "id": "pi_1",
+                "type": "card",
+                "display": {
+                    "icon": { "url": "https://example.test/card.png", "extra": 1 },
+                    "brand": "mastercard"
+                }
+            })
+        ),
+        "strict mode must still close $defs referenced from hoisted property"
+    );
+    assert!(
+        !oracle_is_valid(
+            &resolved,
+            &json!({
+                "id": "pi_1",
+                "type": "card",
+                "display": {
+                    "brand": "mastercard",
+                    "rich_text_description": "unexpected"
+                }
+            })
+        ),
+        "strict mode must reject undeclared keys on merged nested object"
+    );
+}
+
 /// The #744 shape over HTTP: remote bundling must preserve the fetched
 /// resource's root for its internal `$ref: "#"` exactly like local bundling.
 #[cfg(feature = "remote")]
