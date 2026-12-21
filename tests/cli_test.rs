@@ -1228,6 +1228,51 @@ mod remote {
     }
 
     #[test]
+    fn resolve_from_url_with_bundle() {
+        let mut server = mockito::Server::new();
+        let root_mock = server
+            .mock("GET", "/schema.json")
+            .with_body(
+                r#"{
+                    "type": "object",
+                    "properties": {
+                        "item": { "$ref": "types/item.json" }
+                    }
+                }"#,
+            )
+            .create();
+        let ref_mock = server
+            .mock("GET", "/types/item.json")
+            .with_body(
+                r#"{
+                    "type": "object",
+                    "properties": {
+                        "sku": { "type": "string", "ucp_request": "required" }
+                    }
+                }"#,
+            )
+            .create();
+
+        cmd()
+            .args([
+                "resolve",
+                &format!("{}/schema.json", server.url()),
+                "--request",
+                "--op",
+                "create",
+                "--bundle",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(r#""sku""#))
+            .stdout(predicate::str::contains(r#""required":["sku"]"#))
+            .stdout(predicate::str::contains("ucp_request").not());
+
+        root_mock.assert();
+        ref_mock.assert();
+    }
+
+    #[test]
     fn resolve_url_404() {
         let mut server = mockito::Server::new();
         let mock = server
