@@ -55,6 +55,9 @@
 //! ```
 
 pub mod codegen;
+pub mod compiler;
+pub mod export;
+pub use export::export_schema;
 mod compose;
 mod error;
 mod linter;
@@ -70,10 +73,11 @@ pub use codegen::{
     GenerateTypesOptions, ParsedProfile, RestServiceBinding, TypesBundleDoc,
 };
 pub use compose::{
-    capability_short_name, check_version_constraints, compose_from_payload, compose_schema,
-    detect_direction, extract_capabilities, extract_capabilities_from_profile,
-    extract_jsonrpc_payload, is_container_schema, verify_bindings, Capability, DetectedDirection,
-    SchemaBaseConfig, VersionViolation,
+    capabilities_from_profile, capability_short_name, check_version_constraints,
+    compose_from_payload, compose_schema, compose_schema_with_loader, detect_direction,
+    extract_capabilities, extract_capabilities_from_profile, extract_jsonrpc_payload,
+    is_container_schema, verify_bindings, Capability, DetectedDirection, SchemaBaseConfig,
+    VersionViolation,
 };
 pub use error::{ComposeError, ResolveError, SchemaError, ValidateError};
 pub use linter::{lint, lint_file, Diagnostic, FileResult, FileStatus, LintResult, Severity};
