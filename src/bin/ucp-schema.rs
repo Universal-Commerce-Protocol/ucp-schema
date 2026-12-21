@@ -421,7 +421,7 @@ fn run_resolve(args: ResolveArgs) -> Result<(), u8> {
                     _ => eprintln!("[bundle] inlining $ref pointers"),
                 }
             }
-            bundle_local_refs(
+            bundle_explicit_schema_refs(
                 &mut input,
                 &args.schema,
                 args.schema_local_base.as_deref(),
