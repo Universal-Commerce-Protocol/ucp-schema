@@ -79,6 +79,16 @@ Only two rewrites are implemented:
 
 Both require strict total serialized-byte reduction. Before returning, the serialized-and-reparsed output is structurally checked against the input graph via `graph::equivalent`, rejecting direct `$ref` cycles and any rewrite that changes labels, applicator positions, or resolved reference targets.
 
+## Portable `ucp-tool-core`
+
+`project_tool_core(&LinkedSchema)` returns advertised JSON and `ProjectionDiagnostic`s. `validate_tool_core` is an independent positive-language checker with bounded depth (`<= 128`) and $O(V + E)$ local `$defs` cycle/chain checking within the 16-reference budget. The CLI opt-in (`--tool-profile ucp-tool-core`) retains `tools` and adds `compilationReport`, pairing every advertised tool schema with its exact wire schema and resolving loss pointers. Default exact MCP remains unchanged.
+
+```bash
+ucp-schema generate-mcp --schema-dir /path/to/spec/source --vertical shopping --tool-profile ucp-tool-core --omit-meta -o portable-tools.json
+```
+
+Containment rules (`Exact => Advertised`) widen exclusive unions, negation, conditionals (`then`/`else`/`dependentSchemas` without promoting conditional field types), coupled `prefixItems`+`items` and `patternProperties`+`additionalProperties:false`, empty `enum: []`, and null-bearing `enum`/`const` branches conservatively while preserving root Draft 2020-12 `$schema`. The Business must validate calls against the paired exact schema **before side effects**.
+
 ## Reproduce verification
 
 ```bash
