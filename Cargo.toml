@@ -27,7 +27,7 @@ clap = { version = "4", features = ["derive"] }
 # Disable jsonschema's default `resolve-http` and `resolve-file` features so
 # validator compilation cannot silently issue HTTP or file:// fetches behind
 # UcpRetriever / the `remote` feature flag, and to avoid a duplicate TLS stack.
-jsonschema = { version = "0.49", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 url = "2.5.9"
 
 [dependencies.reqwest]
