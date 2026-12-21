@@ -249,6 +249,33 @@ fn walk_schema_objects(
     });
 }
 
+/// The unmodified root, registered under its own base URI, plus every local
+/// document it references. `None` if a referenced document is not on disk.
+fn build_cross_file_example_registry(
+    root: &Value,
+    file: &Path,
+) -> Option<(jsonschema::Registry<'static>, String)> {
+    let file_dir = file.parent().unwrap_or(Path::new("."));
+    let resources = crate::loader::crawl_local_resources(root, file_dir).ok()?;
+    let root_uri = match root.get("$id").and_then(Value::as_str) {
+        Some(id) => id.trim_end_matches('#').to_string(),
+        None => url::Url::from_file_path(file.canonicalize().ok()?)
+            .ok()?
+            .to_string(),
+    };
+    let mut registry = jsonschema::Registry::new()
+        .add(&root_uri, jsonschema::Resource::from_contents(root.clone()))
+        .ok()?;
+    for (uri, doc) in resources {
+        if uri != root_uri {
+            registry = registry
+                .add(&uri, jsonschema::Resource::from_contents(doc))
+                .ok()?;
+        }
+    }
+    Some((registry.prepare().ok()?, root_uri))
+}
+
 fn build_example_registry(root: &Value) -> Option<jsonschema::Registry<'static>> {
     let mut root = root.clone();
     if let Some(obj) = root.as_object_mut() {
@@ -366,13 +393,16 @@ impl<'a> LintContext<'a> {
     ///
     /// A sub-schema is compiled with the root schema registered as a resource, so
     /// document-internal refs such as `#/$defs/x` still resolve from nested example
-    /// sites. If the validator still cannot be compiled, the example is reported as
+    /// sites. Local files the root references are registered alongside it, read
+    /// from disk and never fetched, so refs to sibling files resolve too. If one is
+    /// missing, only the root is registered. If the validator still cannot be
+    /// compiled, the example is reported as
     /// W006 rather than passed over: the `$ref` checks confirm a reference
     /// *resolves*, which is a different question from whether the example was
     /// ever validated, and a schema whose refs are all healthy can still have
     /// every example silently unchecked.
-    fn check_examples(&mut self, root: &Value) {
-        let mut registry: Option<Option<jsonschema::Registry<'static>>> = None;
+    fn check_examples(&mut self, root: &Value, file: &Path) {
+        let mut registry: Option<Option<(jsonschema::Registry<'static>, String)>> = None;
 
         walk_schema_objects(root, EXAMPLE_SKIP_KEYWORDS, &mut |map, path| {
             let Some(Value::Array(examples)) = map.get("examples") else {
@@ -380,15 +410,19 @@ impl<'a> LintContext<'a> {
             };
 
             let validator = registry
-                .get_or_insert_with(|| build_example_registry(root))
+                .get_or_insert_with(|| {
+                    build_cross_file_example_registry(root, file).or_else(|| {
+                        build_example_registry(root).map(|r| (r, EXAMPLE_ROOT_URI.to_string()))
+                    })
+                })
                 .as_ref()
-                .and_then(|reg| {
+                .and_then(|(reg, root_uri)| {
                     jsonschema::options()
                         .with_retriever(crate::validator::OfflineRetriever)
                         .should_validate_formats(true)
                         .with_registry(reg)
                         .build(&serde_json::json!({
-                            "$ref": format!("{}#{}", EXAMPLE_ROOT_URI, path)
+                            "$ref": format!("{}#{}", root_uri, path)
                         }))
                         .ok()
                 });
@@ -929,7 +963,7 @@ pub fn lint_file(file: &Path, base_path: &Path) -> FileResult {
     ctx.check_requires(&schema);
 
     // Check that `examples` entries validate against their own (sub)schema
-    ctx.check_examples(&schema);
+    ctx.check_examples(&schema, file);
 
     // Check source-authoring correctness, composability, portability, and hygiene rules (W008–W012) on JSON Schemas
     if !is_service_definition(&schema) {
@@ -974,11 +1008,6 @@ mod tests {
         lint_file(&dir.path().join(target), dir.path())
     }
 
-    // A sub-schema is compiled on its own, so a `$ref` to a sibling file or a
-    // document-level `#/$defs/...` cannot resolve and its examples go
-    // unchecked. Silence there reports a clean file while validating nothing,
-    // so the gap is surfaced as W006. The nested cases are the ones that bite:
-    // examples at the document root compile fine and are genuinely checked.
     // `ucp_` is the spec's prefix, not an extension point, so an
     // unrecognized one is inert, and inert reads exactly like working.
     // Position matters: a definition or property may legitimately be named
@@ -1088,8 +1117,10 @@ mod tests {
         assert!(result.diagnostics.is_empty());
     }
 
+    // Sibling files are bundled before examples are compiled, so an example
+    // behind a cross-file `$ref` is checked like any other.
     #[test]
-    fn examples_behind_an_external_ref_are_reported_not_skipped() {
+    fn invalid_example_behind_a_cross_file_ref_is_an_error() {
         let result = lint_temp_files(
             &[
                 (
@@ -1111,17 +1142,149 @@ mod tests {
             ],
             "main.json",
         );
+        let codes_and_paths: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.path.as_str()))
+            .collect();
         assert_eq!(
-            result.status,
-            FileStatus::Warning,
-            "unvalidated examples must not report a clean file: {:?}",
+            codes_and_paths,
+            vec![("E008", "/properties/price/examples/0")],
+            "expected only E008, got {:?}",
             result.diagnostics
+        );
+    }
+
+    #[test]
+    fn valid_example_behind_a_cross_file_ref_passes() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("types")).unwrap();
+        std::fs::write(
+            dir.path().join("defs.json"),
+            r#"{"$id": "https://example.test/defs.json",
+                "$defs": {"code": {"type": "string", "pattern": "^[A-Z]{3}$"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("types/main.json"),
+            r#"{
+                "$id": "https://example.test/types/main.json",
+                "allOf": [{ "$ref": "../defs.json" }],
+                "properties": {
+                    "currency": {
+                        "allOf": [{ "$ref": "../defs.json#/$defs/code" }],
+                        "examples": ["USD", "EUR"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let result = lint_file(&dir.path().join("types/main.json"), dir.path());
+        assert_eq!(result.status, FileStatus::Ok, "{:?}", result.diagnostics);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+
+    // When bundling fails (here, a missing sibling file), the examples stay
+    // unchecked and W006 says so instead of reporting a clean file.
+    #[test]
+    fn examples_behind_an_unresolvable_ref_are_reported_not_skipped() {
+        let result = lint_temp_files(
+            &[(
+                "main.json",
+                r#"{
+                    "$id": "https://example.test/main.json",
+                    "properties": {
+                        "price": {
+                            "allOf": [{ "$ref": "missing.json" }],
+                            "examples": ["not-an-integer"]
+                        }
+                    }
+                }"#,
+            )],
+            "main.json",
         );
         assert!(
             result.diagnostics.iter().any(|d| d.code == "W006"),
             "expected W006, got {:?}",
             result.diagnostics
         );
+        assert!(
+            !result.diagnostics.iter().any(|d| d.code == "E008"),
+            "unchecked examples must not be reported as invalid: {:?}",
+            result.diagnostics
+        );
+    }
+
+    // The root is registered as written, so a single-branch `allOf` keeps its
+    // pointer and the example inside it is still checked.
+    #[test]
+    fn invalid_example_inside_a_single_branch_all_of_is_an_error() {
+        let result = lint_json(
+            r#"{
+                "$id": "https://example.test/single-allof.json",
+                "properties": {
+                    "count": {
+                        "allOf": [{ "type": "integer", "examples": ["not-an-integer"] }]
+                    }
+                }
+            }"#,
+        );
+        let codes_and_paths: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.path.as_str()))
+            .collect();
+        assert_eq!(
+            codes_and_paths,
+            vec![("E008", "/properties/count/allOf/0/examples/0")],
+            "{:?}",
+            result.diagnostics
+        );
+    }
+
+    // Lint is offline: neither an explicit http(s) `$ref` nor a missing sibling
+    // under an http(s) `$id` may be fetched, so both stay W006.
+    #[cfg(feature = "remote")]
+    #[test]
+    fn examples_never_fetch_remote_schemas() {
+        let mut server = mockito::Server::new();
+        let mocks: Vec<_> = ["/remote.json", "/missing.json"]
+            .iter()
+            .map(|path| {
+                server
+                    .mock("GET", *path)
+                    .with_header("content-type", "application/json")
+                    .with_body(r#"{"type":"string"}"#)
+                    .expect(0)
+                    .create()
+            })
+            .collect();
+        for (id, reference) in [
+            (
+                "https://example.test/explicit.json".to_string(),
+                format!("{}/remote.json", server.url()),
+            ),
+            (
+                format!("{}/main.json", server.url()),
+                "missing.json".to_string(),
+            ),
+        ] {
+            let schema = serde_json::json!({
+                "$id": id,
+                "properties": {
+                    "p": { "allOf": [{ "$ref": reference }], "examples": ["x"] }
+                }
+            });
+            let result = lint_json(&schema.to_string());
+            assert!(
+                result.diagnostics.iter().any(|d| d.code == "W006"),
+                "expected W006 for {reference}, got {:?}",
+                result.diagnostics
+            );
+        }
+        for mock in mocks {
+            mock.assert();
+        }
     }
 
     #[test]

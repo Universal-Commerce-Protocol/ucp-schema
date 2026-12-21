@@ -252,6 +252,8 @@ struct UcpRetriever {
     /// once instead of once per document that refers to it.
     #[cfg(feature = "remote")]
     remote_docs: Option<RemoteDocs>,
+    /// Never fetch over the network and return documents as written on disk.
+    offline: bool,
 }
 
 /// Documents fetched once per composition, keyed by their retrieval URL.
@@ -289,7 +291,9 @@ impl UcpRetriever {
     /// directory.
     fn load_and_learn(&self, path: &Path) -> Result<Value, ResolveError> {
         let mut doc = load_schema(path)?;
-        prepare_document(&mut doc)?;
+        if !self.offline {
+            prepare_document(&mut doc)?;
+        }
         if let (Some(id), Some(dir)) = (doc.get("$id").and_then(Value::as_str), path.parent()) {
             if let Some((id_dir, _)) = id.rsplit_once('/') {
                 let mut prefixes = self.prefixes.lock().expect("retriever mutex poisoned");
@@ -360,7 +364,7 @@ impl jsonschema::Retrieve for UcpRetriever {
         }
         // 4. Remote fetch, when built with the `remote` feature.
         #[cfg(feature = "remote")]
-        if is_url(uri) {
+        if !self.offline && is_url(uri) {
             let mut doc = fetch_remote(uri, self.remote_docs.as_ref())?;
             prepare_document(&mut doc)?;
             return Ok(doc);
@@ -512,6 +516,32 @@ fn crawl_external_refs(
     Ok(resources)
 }
 
+/// Every local document `root` references, transitively, keyed by the URI it
+/// resolves under, as written on disk. Never touches the network.
+pub(crate) fn crawl_local_resources(
+    root: &Value,
+    base_dir: &Path,
+) -> Result<Vec<(String, Value)>, ResolveError> {
+    let base_dir = canonical_dir(base_dir);
+    let base_uri = directory_uri(&base_dir)?;
+    let mut prefixes = Vec::new();
+    if let Some((id_dir, _)) = root
+        .get("$id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.rsplit_once('/'))
+    {
+        prefixes.push((format!("{id_dir}/"), base_dir));
+    }
+    let retriever = UcpRetriever {
+        prefixes: std::sync::Mutex::new(prefixes),
+        mapping: None,
+        #[cfg(feature = "remote")]
+        remote_docs: None,
+        offline: true,
+    };
+    crawl_external_refs(root, &base_uri, &retriever)
+}
+
 /// Bundle references using a local physical base directory.
 pub fn bundle_refs(schema: &mut Value, base_dir: &Path) -> Result<(), ResolveError> {
     let base_dir = canonical_dir(base_dir);
@@ -655,6 +685,7 @@ fn flatten_with(
         mapping,
         #[cfg(feature = "remote")]
         remote_docs,
+        offline: false,
     };
 
     // Upstream dereference resolves lazily-discovered external refs only at
