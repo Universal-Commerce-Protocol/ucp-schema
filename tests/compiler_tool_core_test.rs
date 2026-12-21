@@ -1,6 +1,5 @@
-//! Fixture provenance: copied read-only from PR #117 tool-schema-profile/fixtures
-//! at commit 83d3823ca04e81eb0fd1487f1563adc9ca812e46. Checker is native
-//! and independent of lowering.
+//! Conformance and projection tests against `tool-schema-profile/fixtures/*.json`.
+//! Checker is native and independent of lowering.
 use serde_json::{json, Map, Value};
 use ucp_schema::compiler::{link, project_tool_core, validate_tool_core, SourceStoreBuilder};
 fn load_all_fixtures() -> Vec<Value> {
@@ -8,7 +7,7 @@ fn load_all_fixtures() -> Vec<Value> {
         .iter()
         .flat_map(|name| {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("tests/fixtures/tool-core/{name}.json"));
+                .join(format!("tool-schema-profile/fixtures/{name}.json"));
             let doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             doc["fixtures"].as_array().unwrap().clone()
         })
@@ -629,7 +628,7 @@ fn all_32_tools_nonvacuous_containment() {
 #[test]
 fn host_profile_fixtures_compile_and_pass_draft_2020_12_witnesses() {
     let fixtures = load_all_fixtures();
-    assert_eq!(fixtures.len(), 34, "expected 34 neutral fixtures");
+    assert_eq!(fixtures.len(), 36, "expected 36 neutral fixtures");
 
     let mut core_count = 0usize;
     let mut compat_count = 0usize;
@@ -714,8 +713,8 @@ fn host_profile_fixtures_compile_and_pass_draft_2020_12_witnesses() {
         std::fs::write(file, serde_json::to_vec(&json!({"route":"native-tool-core-projection","kind":"json_schema","results":submission})).unwrap()).unwrap();
     }
     assert_eq!(
-        core_count, 17,
-        "12 flat + 5 bounded $defs baseline fixtures"
+        core_count, 19,
+        "13 flat + 6 bounded $defs baseline fixtures"
     );
     assert_eq!(compat_count, 9);
     assert_eq!(hazard_count, 5);
