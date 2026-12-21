@@ -1,0 +1,53 @@
+# Supply-chain, advisory, license, and dependency-graph policy enforced in CI
+# (PRs, pushes, release tags, and daily schedule) via `cargo deny check`.
+# Lives under `.github/` so repository governance classifies changes as
+# `infra_and_tooling` alongside workflows and Dependabot configuration.
+
+[graph]
+# Limit graph evaluation to our supported Tier-1 desktop targets (excludes
+# target-specific dependencies such as Android-only webpki-root-certs).
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities are denied by default; explicitly deny yanked crates too
+# (cargo-deny defaults `yanked` to warn).
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+# cargo-deny defaults `include-dev = false` (only non-dev dependencies are
+# checked against this allowlist).
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { crate = "openssl", use-instead = "reqwest (rustls)", reason = "Avoid OpenSSL C-binding CVEs; use reqwest's rustls + aws-lc-rs backend" },
+    { crate = "openssl-sys", use-instead = "reqwest (rustls)", reason = "Avoid OpenSSL C-binding CVEs; use reqwest's rustls + aws-lc-rs backend" },
+    { crate = "native-tls", use-instead = "reqwest (rustls)", reason = "Standardize on reqwest's rustls + aws-lc-rs TLS backend instead of native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
