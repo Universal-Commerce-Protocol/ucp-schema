@@ -173,6 +173,7 @@ impl SourceStoreBuilder {
             let abs_primary = referencing::Uri::parse(primary_uri.as_str()).map_err(error)?;
             let parsed_primary = uri::from_str(abs_primary.as_str()).map_err(error)?;
             if parsed_alias.as_str() != parsed_primary.as_str()
+                && !store.resources.contains_key(parsed_alias.as_str())
                 && store.resources.contains_key(parsed_primary.as_str())
             {
                 store
