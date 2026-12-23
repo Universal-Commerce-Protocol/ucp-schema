@@ -1117,7 +1117,7 @@ mod tests {
         assert!(result.diagnostics.is_empty());
     }
 
-    // Sibling files are bundled before examples are compiled, so an example
+    // Local sibling files are loaded into the example registry, so an example
     // behind a cross-file `$ref` is checked like any other.
     #[test]
     fn invalid_example_behind_a_cross_file_ref_is_an_error() {
@@ -1184,7 +1184,7 @@ mod tests {
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     }
 
-    // When bundling fails (here, a missing sibling file), the examples stay
+    // When a referenced local file cannot be loaded (here, a missing one), the examples stay
     // unchecked and W006 says so instead of reporting a clean file.
     #[test]
     fn examples_behind_an_unresolvable_ref_are_reported_not_skipped() {
