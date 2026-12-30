@@ -6,7 +6,18 @@ pub(crate) use activation::{admit_binding, admitted_profile_capabilities};
 mod compact;
 mod discovery;
 pub use discovery::{discover_directory, discover_profile};
+mod dto;
+pub use dto::{dto_view, DtoRemoval, DtoSchemas, DTO_NEUTRAL_ANY_OF_RULE};
 mod graph;
+mod layer_certificate;
+pub use layer_certificate::{
+    compile_independent_layers, IndependentLayers, IndependentValidationCertificate,
+};
+mod layered;
+pub use layered::{
+    compile_layered, compile_layered_roots, LayeredSchemas, OperationKey, ReuseReceipt,
+    ShareDisposition,
+};
 pub(crate) mod link;
 mod operation;
 mod relocate;

@@ -361,7 +361,6 @@ impl Binder<'_, '_> {
 
 /// Internal multi-document layout. External bindings must have been checked
 /// against their declared parent; this is not a public identity constructor.
-#[cfg(test)]
 pub(crate) struct LinkLayout<'a> {
     pub entries: &'a [(String, NodeId)],
     pub external: HashMap<NodeId, String>,
@@ -369,7 +368,6 @@ pub(crate) struct LinkLayout<'a> {
 
 /// Emit named operation entries and checked whole-node substitutions. All
 /// coordinates belong to this binder's store; names never determine ownership.
-#[cfg(test)]
 pub(crate) fn link_roots(
     binder: &Binder<'_, '_>,
     layout: LinkLayout<'_>,
