@@ -28,7 +28,7 @@ clap = { version = "4", features = ["derive"] }
 # validator compilation cannot silently issue HTTP or file:// fetches behind
 # UcpRetriever / the `remote` feature flag, and to avoid a duplicate TLS stack.
 jsonschema = { version = "0.49", default-features = false }
-referencing = "0.49"
+referencing = "0.67"
 percent-encoding = "2"
 url = "2.5.9"
 
