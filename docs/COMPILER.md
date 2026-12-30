@@ -59,9 +59,16 @@ Strict linking exposed an existing bundler defect (`#104`): dereference duplicat
 
 Materialization no longer merges assertion-bearing reference conjunctions merely because their keyword names differ. Retaining those conjunctions required bounded wrapper-aware UCP annotation handling across single-`allOf` (`$ref`-with-siblings) wrapper chains and visibility-driven `required` relaxation across single- and multi-branch `allOf` conjunctions (`daily_hour.json`, `exception_hour.json`) without merging validation scopes. Selection carries both declaration pools.
 
-## Exact operations and compaction
+## Exact operations, MCP, and compaction
 
 `compile_operation` resolves and selects an already composed runtime schema, then links it. `compile_activation` and `compile_profile` use the runtime composer with the checked acquisition boundary. **Composition precedes resolution.**
+
+The MCP adapter (`ucp-schema generate-mcp`, `mcp::{generate_profile, generate_directory, compile_service}`) discovers profile/directory sources, validates effective service namespace authority before retrieval, binds capabilities by acquired resource identity, and registers OpenRPC components/parameter/result regions explicitly. Owned references are classified before I/O so embedded component `$id`s beat unrelated filesystem decoys, and missing fragments in owned resources fail rather than fetching. Known inactive capability methods are omitted as whole methods before standard UCP method-name resolution; unknown active custom methods require explicit `MethodContext`. Synthetic argument envelopes stay open by default, and output objectness is established conservatively before declaring `outputSchema`.
+
+```bash
+ucp-schema generate-mcp --schema-dir /path/to/spec/source --vertical shopping --omit-meta --include-output-schemas -o exact-tools.json
+ucp-schema generate-mcp --profile profile.json --schema-local-base /path/to/spec/source --schema-remote-base https://ucp.dev/ --no-compact
+```
 
 `compact_schema` accepts a checked link; `compact_mcp_schema` first checks a supplied static schema through the linker. Unsupported or invalid schemas return errors; `Unchanged` means the original JSON value is returned unchanged.
 
