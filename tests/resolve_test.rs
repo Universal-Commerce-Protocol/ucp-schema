@@ -1824,4 +1824,721 @@ mod strict_mode {
 
         assert_eq!(result["additionalProperties"], json!(false));
     }
+
+    #[test]
+    fn strict_allof_shared_object_property_empty_base_and_extended_branch() {
+        // Exact repro from #143: base declares display as {"type": "object"} with no
+        // properties, extension declares display.brand / last_digits / description.
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "type": "object",
+                    "required": ["id", "handler_id", "type"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "handler_id": { "type": "string" },
+                        "type": { "type": "string" },
+                        "display": { "type": "object" }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "type": { "const": "card" },
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "brand": { "type": "string" },
+                                "last_digits": { "type": "string" },
+                                "description": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let strict_opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &strict_opts).unwrap();
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+
+        assert!(validator.is_valid(&json!({
+            "id": "pi_1",
+            "handler_id": "gpay_1234",
+            "type": "card",
+            "display": {
+                "brand": "mastercard",
+                "last_digits": "5678",
+                "description": "Google Pay 5678"
+            }
+        })));
+
+        assert!(!validator.is_valid(&json!({
+            "id": "pi_1",
+            "handler_id": "gpay_1234",
+            "type": "card",
+            "display": {
+                "brand": "mastercard",
+                "last_digits": "5678",
+                "description": "Google Pay 5678",
+                "rich_text_description": "<b>5678</b>"
+            }
+        })));
+
+        assert!(!validator.is_valid(&json!({
+            "id": "pi_1",
+            "handler_id": "gpay_1234",
+            "type": "card",
+            "display": { "brand": "mastercard" },
+            "unexpected": true
+        })));
+
+        // Non-strict mode must leave the schema completely untouched
+        let non_strict_opts = ResolveOptions::new(Direction::Response, "read").strict(false);
+        let non_strict = resolve(&schema, &non_strict_opts).unwrap();
+        assert_eq!(non_strict, schema);
+
+        // Resolving strict output a second time must be idempotent
+        let resolved_twice = resolve(&resolved, &strict_opts).unwrap();
+        assert_eq!(resolved_twice, resolved);
+    }
+
+    #[test]
+    fn strict_allof_shared_object_property_union_of_both_branches() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "required": ["description"],
+                            "properties": {
+                                "description": { "type": "string" }
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "brand": { "type": "string" },
+                                "last_digits": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+
+        assert!(validator.is_valid(&json!({
+            "display": {
+                "description": "Primary card",
+                "brand": "visa",
+                "last_digits": "4242"
+            }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "display": { "brand": "visa" }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "display": {
+                "description": "Primary card",
+                "brand": "visa",
+                "extra": 1
+            }
+        })));
+    }
+
+    #[test]
+    fn strict_nested_allof_and_deeply_nested_shared_object_properties() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "display": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string" },
+                                        "meta": {
+                                            "type": "object",
+                                            "properties": {
+                                                "locale": { "type": "string" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "display": {
+                                    "type": "object",
+                                    "properties": {
+                                        "brand": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "last_digits": { "type": "string" },
+                                "meta": {
+                                    "type": "object",
+                                    "properties": {
+                                        "network": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+
+        assert!(validator.is_valid(&json!({
+            "id": "pi_1",
+            "display": {
+                "label": "Personal",
+                "brand": "visa",
+                "last_digits": "4242",
+                "meta": {
+                    "locale": "en-US",
+                    "network": "visa"
+                }
+            }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "id": "pi_1",
+            "display": {
+                "label": "Personal",
+                "meta": {
+                    "locale": "en-US",
+                    "network": "visa",
+                    "unknown_meta": true
+                }
+            }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "id": "pi_1",
+            "display": {
+                "label": "Personal",
+                "unknown_display": true
+            }
+        })));
+        assert_eq!(resolve(&resolved, &opts).unwrap(), resolved);
+    }
+
+    #[test]
+    fn strict_parent_properties_and_allof_branch_preserves_parent_property_in_place() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "display": {
+                    "$anchor": "ParentDisplay",
+                    "type": "object",
+                    "properties": {
+                        "brand": { "type": "string" }
+                    }
+                },
+                "brand_copy": {
+                    "$ref": "#/properties/display/properties/brand"
+                },
+                "parent_display_ref": {
+                    "$ref": "#ParentDisplay"
+                }
+            },
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "description": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+
+        assert!(validator.is_valid(&json!({
+            "display": { "brand": "visa", "description": "Card" },
+            "brand_copy": "visa",
+            "parent_display_ref": { "brand": "visa" }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "display": { "brand": "visa", "description": "Card", "extra": 1 }
+        })));
+        // JSON Pointer into parent.properties.display.properties.brand still resolves
+        assert!(!validator.is_valid(&json!({
+            "brand_copy": 123
+        })));
+        assert_eq!(resolve(&resolved, &opts).unwrap(), resolved);
+    }
+
+    #[test]
+    fn strict_oneof_branches_stay_isolated_while_inner_allof_merges() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "oneOf": [
+                {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "const": "card" },
+                                "display": { "type": "object" }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "display": {
+                                    "type": "object",
+                                    "properties": { "brand": { "type": "string" } }
+                                }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "bank" },
+                        "display": {
+                            "type": "object",
+                            "properties": { "iban_last4": { "type": "string" } }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+
+        assert!(validator.is_valid(&json!({
+            "kind": "card",
+            "display": { "brand": "visa" }
+        })));
+        assert!(validator.is_valid(&json!({
+            "kind": "bank",
+            "display": { "iban_last4": "1234" }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "kind": "card",
+            "display": { "brand": "visa", "iban_last4": "1234" }
+        })));
+    }
+
+    #[test]
+    fn strict_allof_shared_object_respects_explicit_additional_properties() {
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+
+        // 1. additionalProperties: true on a branch's nested object is stripped in strict mode
+        let schema_open = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "properties": { "a": { "type": "string" } }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": { "b": { "type": "string" } }
+                        }
+                    }
+                }
+            ]
+        });
+        let resolved_open = resolve(&schema_open, &opts).unwrap();
+        let validator_open = jsonschema::validator_for(&resolved_open).unwrap();
+        assert!(validator_open.is_valid(&json!({ "display": { "a": "1", "b": "2" } })));
+        assert!(!validator_open.is_valid(&json!({ "display": { "a": "1", "b": "2", "c": "3" } })));
+
+        // 2. Custom additionalProperties schema on a branch's nested object is preserved
+        let schema_custom = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": { "a": { "type": "integer" } },
+                            "additionalProperties": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": { "b": { "type": "string" } }
+                        }
+                    }
+                }
+            ]
+        });
+        let resolved_custom = resolve(&schema_custom, &opts).unwrap();
+        let validator_custom = jsonschema::validator_for(&resolved_custom).unwrap();
+        assert!(validator_custom.is_valid(&json!({
+            "display": { "a": 1, "b": "ok", "extra": "allowed_string" }
+        })));
+        assert!(!validator_custom.is_valid(&json!({
+            "display": { "a": 1, "b": "ok", "extra": 999 }
+        })));
+
+        // 3. Explicit additionalProperties: false on a branch keeps display valid
+        let schema_closed_branch = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "id": { "type": "string" },
+                        "display": { "type": "object" }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": { "brand": { "type": "string" } }
+                        }
+                    }
+                }
+            ]
+        });
+        let resolved_cb = resolve(&schema_closed_branch, &opts).unwrap();
+        let validator_cb = jsonschema::validator_for(&resolved_cb).unwrap();
+        assert!(validator_cb.is_valid(&json!({
+            "id": "1",
+            "display": { "brand": "visa" }
+        })));
+        assert!(!validator_cb.is_valid(&json!({
+            "id": "1",
+            "display": { "brand": "visa", "unknown": 1 }
+        })));
+
+        // 4. Explicit additionalProperties: false on parent without display in
+        // parent.properties must not be bypassed by hoisting (and remains idempotent)
+        let schema_closed_parent = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "id": { "type": "string" } },
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": { "display": { "type": "object" } }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": { "brand": { "type": "string" } }
+                        }
+                    }
+                }
+            ]
+        });
+        let resolved_cp = resolve(&schema_closed_parent, &opts).unwrap();
+        let validator_cp = jsonschema::validator_for(&resolved_cp).unwrap();
+        assert!(validator_cp.is_valid(&json!({ "id": "1" })));
+        assert!(!validator_cp.is_valid(&json!({ "id": "1", "display": { "brand": "visa" } })));
+        assert_eq!(resolve(&resolved_cp, &opts).unwrap(), resolved_cp);
+    }
+
+    #[test]
+    fn strict_allof_preserves_pointer_refs_anchors_nested_ids_and_closes_nested_defs() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/schemas/card.json",
+            "allOf": [
+                {
+                    "$id": "sub/base.json",
+                    "$defs": {
+                        "Badge": {
+                            "type": "object",
+                            "properties": { "code": { "type": "string" } }
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "$anchor": "BaseDisplay",
+                            "x-custom": { "$ref": "#untouched", "$id": "untouched" },
+                            "properties": {
+                                "badge": { "$ref": "#/$defs/Badge" },
+                                "inline_only_base": {
+                                    "type": "object",
+                                    "properties": { "tag": { "type": "string" } }
+                                },
+                                "icon": {
+                                    "$id": "icon.json",
+                                    "$defs": {
+                                        "Glyph": {
+                                            "type": "object",
+                                            "required": ["src"],
+                                            "properties": {
+                                                "src": { "type": "string", "minLength": 1 }
+                                            }
+                                        }
+                                    },
+                                    "$ref": "#/$defs/Glyph"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "brand": { "type": "string" }
+                            }
+                        },
+                        "fallback_display": {
+                            "$ref": "#/allOf/1/properties/display"
+                        },
+                        "anchor_ref": {
+                            "$ref": "sub/base.json#BaseDisplay"
+                        },
+                        "icon_ref": {
+                            "$ref": "sub/icon.json"
+                        },
+                        "inline_nested_ref": {
+                            "$ref": "#/allOf/0/properties/display/properties/inline_only_base"
+                        }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+
+        assert!(validator.is_valid(&json!({
+            "display": {
+                "badge": { "code": "gold" },
+                "icon": { "src": "https://example.test/i.png" },
+                "brand": "visa"
+            },
+            "fallback_display": { "brand": "visa" },
+            "anchor_ref": { "badge": { "code": "silver" } },
+            "icon_ref": { "src": "https://example.test/j.png" }
+        })));
+        // JSON Pointer ref into branch property still enforces brand's type
+        assert!(!validator.is_valid(&json!({
+            "fallback_display": { "brand": 123 }
+        })));
+        // $anchor ref into original branch property still resolves and enforces Badge
+        assert!(!validator.is_valid(&json!({
+            "anchor_ref": { "badge": { "code": 42 } }
+        })));
+        // Nested $id resource's $defs/Glyph stays closed both via display.icon and direct ref
+        assert!(!validator.is_valid(&json!({
+            "display": { "icon": { "src": "ok", "extra": 1 } }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "icon_ref": { "src": "ok", "extra": 1 }
+        })));
+        // Non-shared inline nested object inside a skipped branch copy stays closed via pointer ref
+        assert!(validator.is_valid(&json!({
+            "inline_nested_ref": { "tag": "primary" }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "inline_nested_ref": { "tag": "primary", "extra": 1 }
+        })));
+        // Vendor x-custom metadata inside cloned schema is not altered
+        assert_eq!(
+            resolved["properties"]["display"]["allOf"][0]["x-custom"],
+            json!({ "$ref": "#untouched", "$id": "untouched" })
+        );
+    }
+
+    #[test]
+    fn strict_allof_relative_root_id_does_not_double_base_uri() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "schemas/card.json",
+            "allOf": [
+                {
+                    "$id": "base.json",
+                    "$defs": {
+                        "Badge": {
+                            "type": "object",
+                            "properties": { "code": { "type": "string" } }
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "badge": { "$ref": "#/$defs/Badge" }
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "display": {
+                            "type": "object",
+                            "properties": {
+                                "brand": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        assert_eq!(
+            resolved["properties"]["display"]["allOf"][0]["properties"]["badge"]["$ref"],
+            json!("base.json#/$defs/Badge")
+        );
+        let validator = jsonschema::options()
+            .with_base_uri("https://example.test/")
+            .build(&resolved)
+            .unwrap();
+
+        assert!(validator.is_valid(&json!({
+            "display": { "badge": { "code": "gold" }, "brand": "visa" }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "display": { "badge": { "code": 1 }, "brand": "visa" }
+        })));
+        assert!(!validator.is_valid(&json!({
+            "display": { "badge": { "code": "gold", "extra": 1 }, "brand": "visa" }
+        })));
+    }
+
+    #[test]
+    fn strict_allof_ucp_visibility_omit_propagates_before_closing() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "secret": {
+                            "type": "object",
+                            "ucp_request": "omit",
+                            "properties": { "a": { "type": "string" } }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "secret": {
+                            "type": "object",
+                            "properties": { "b": { "type": "string" } }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Request, "create").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        assert!(resolved["allOf"][0]["properties"].get("secret").is_none());
+        assert!(resolved["allOf"][1]["properties"].get("secret").is_none());
+        assert!(resolved.get("properties").is_none());
+
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+        assert!(!validator.is_valid(&json!({ "secret": { "b": "y" } })));
+    }
+
+    #[test]
+    fn strict_allof_preserves_single_branch_objects_and_non_object_shared_props() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "only_base": {
+                            "type": "object",
+                            "properties": { "x": { "type": "string" } }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "minLength": 3 }
+                    }
+                }
+            ]
+        });
+
+        let opts = ResolveOptions::new(Direction::Response, "read").strict(true);
+        let resolved = resolve(&schema, &opts).unwrap();
+        assert!(resolved.get("properties").is_none());
+
+        let validator = jsonschema::validator_for(&resolved).unwrap();
+        assert!(validator.is_valid(&json!({ "id": "abc", "only_base": { "x": "ok" } })));
+        assert!(!validator.is_valid(&json!({ "id": "ab", "only_base": { "x": "ok" } })));
+        assert!(!validator.is_valid(&json!({
+            "id": "abc",
+            "only_base": { "x": "ok", "unexpected": 1 }
+        })));
+    }
 }
